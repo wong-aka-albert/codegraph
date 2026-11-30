@@ -293,7 +293,7 @@ pub struct IndexManifest {
     /// 被排除模式忽略的单个文件数。
     #[serde(default)]
     pub excluded_files: usize,
-    /// 被 `.gitignore` 忽略、但因为被 git 跟踪而救回来的文件数。
+    /// 被隐藏项或 `.gitignore` 跳过、但因为被 git 跟踪而救回来的文件数。
     #[serde(default)]
     pub restored_files: usize,
 }
@@ -361,7 +361,7 @@ pub struct ScanOutcome {
     pub excluded_files: usize,
     /// 按证据保留下来的目录(原本会被目录名规则剪掉)。
     pub kept_dirs: Vec<String>,
-    /// 被 `.gitignore` 忽略、但因为被 git 跟踪而救回来的文件数。
+    /// 被隐藏项或 `.gitignore` 跳过、但因为被 git 跟踪而救回来的文件数。
     pub restored_files: usize,
     /// 是否因为 `max_files` 截断。
     pub truncated: bool,
@@ -1392,7 +1392,7 @@ pub struct IndexStatus {
     /// 被排除模式忽略的单个文件数。
     #[serde(default)]
     pub excluded_files: usize,
-    /// 被 `.gitignore` 忽略、但因为被 git 跟踪而救回来的文件数。
+    /// 被隐藏项或 `.gitignore` 跳过、但因为被 git 跟踪而救回来的文件数。
     #[serde(default)]
     pub restored_files: usize,
 }

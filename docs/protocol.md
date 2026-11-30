@@ -268,7 +268,7 @@ src — 5 files, 30 symbols
 - 包级语言（Java/Go）会多出 `module` 种类的节点：`dir:pkg/util` 代表一个包，
   `imports` 边指向它，它再用 `contains` 指向包内文件。`impact` / `import_cycles`
   会按需展开回文件；
-- `restored_files`：被 `.gitignore` 忽略、但因为被 git 跟踪而救回来的文件数（其余
+- `restored_files`：被隐藏项或 `.gitignore` 跳过、但因为被 git 跟踪而救回来的文件数（其余
   排除痕迹见下一条）；
 - `pruned_dirs` / `kept_dirs` / `excluded_files`：文件发现的排除痕迹。`pruned_dirs` 是
   按规则整目录剪掉的目录（`build`/`dist`/`vendor` 三个名字会先看产物标记与 git

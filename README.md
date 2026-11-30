@@ -50,7 +50,7 @@ codegraph index .
 # `status` reports pruned_dirs / kept_dirs / excluded_files / restored_files so
 # "not scanned" is distinguishable from "not in the code". build/dist/vendor are
 # only pruned on evidence (artifact markers or no git-tracked files inside), and
-# files git still tracks are kept even when .gitignore would drop them.
+# files git still tracks are kept even when a hidden-name or .gitignore rule drops them.
 codegraph index . --exclude '**/*.min.js' --include build
 
 # Inspect the index

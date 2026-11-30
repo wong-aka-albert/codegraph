@@ -453,9 +453,9 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
 
 | 层 | 规则 | 能否关 |
 | --- | --- | --- |
-| 隐藏项 | `.` 开头的文件/目录 | 否 |
+| 隐藏项 | `.` 开头的文件/目录(被 git 跟踪的会救回来) | 否 |
 | 目录名 | `.git` `.codegraph` `.venv` `target` `node_modules` `dist` `build` `vendor`(任意层级) | 否(但可 `--include` 覆盖) |
-| 忽略文件 | `.gitignore`(仅在 git 仓库内生效);被忽略但**被 git 跟踪**的文件会救回来 | `--no-gitignore` |
+| 忽略文件 | `.gitignore`(仅在 git 仓库内生效) | `--no-gitignore` |
 | 排除模式 | `--exclude <PATTERN>` 与 `<root>/.codegraphignore`(gitignore 语法) | 清空即可 |
 | 证据门控 | `build`/`dist`/`vendor` 三个名字先看证据再决定 | 否 |
 
@@ -474,11 +474,14 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
 > 目录名默认表**。用户显式排除的目录不再走门控——否则 `--exclude dist/` 会被
 "dist 里有 git 跟踪的文件"救回来,这是意图被启发式覆盖。
 
-**tracked 豁免**(与门控共用同一次 `git ls-files`):遍历阶段被 `.gitignore` 忽略的
-文件根本不会被产出,所以遍历结束后按 tracked 列表补一遍——只补真正是代码、尺寸
-合格、且没被用户显式排除、也没落在被剪目录下的那些。命中数量记在
-`status.restored_files`,并产生一条 warning。典型场景:`.gitignore` 里写了
-`src/gen/` 却又用 `git add -f` 提交了生成代码,或者手滑把源码目录写进了忽略规则。
+**tracked 豁免**(与门控共用同一次 `git ls-files`):遍历阶段被**忽略规则**——
+隐藏项(`.github/` 这类点目录)或 `.gitignore`——跳过的文件根本不会被产出,所以
+遍历结束后按 tracked 列表补一遍:只补真正是代码、尺寸合格、且没被用户显式排除、
+也没落在被剪目录下的那些。命中数量记在 `status.restored_files`,并产生一条 warning。
+
+覆盖的是**两条**忽略来源,不只是 `.gitignore`:实测 bevy 0.20 的仓库版比 tarball 版
+多出 5 个文件,全部是 `.github/` 下被 git 跟踪的脚本/测试;
+易错场景还有 `.gitignore` 里写了 `src/gen/` 却用 `git add -f` 提交了生成代码。
 
 **被跳过的东西一律报告**(这是本节的重点):
 
