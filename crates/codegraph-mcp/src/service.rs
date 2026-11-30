@@ -1,0 +1,376 @@
+//! 图服务:加载图文件、维护可热重载的内存图与状态。
+//!
+//! 本文件包含:
+//! - [`GraphService`] —一个 server 进程服务一份图(按 `--graph` 绑定);
+//! - [`ServiceStatus`] —给 MCP `status`/`refresh` 工具的状态快照。
+//!
+//! v0.1 是单图服务:多 workspace 路由(`root` 参数分桶)在 P2 接入;
+//! 现在工具收到 `root` 会校验是否与当前图一致,避免悄悄查错仓库。
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use codegraph_core::{
+    CodeGraphError, Graph, GraphFile, IndexManifest, IndexOptions, IndexStatus, Result,
+    StaleReport, detect_stale,
+};
+use serde::Serialize;
+
+/// 一个 server 进程的图服务。
+pub struct GraphService {
+    root: RwLock<String>,
+    graph_path: Option<PathBuf>,
+    graph: RwLock<Option<Arc<Graph>>>,
+    manifest: RwLock<Option<IndexManifest>>,
+    /// 图文件存在但加载失败的原因;`None` = 没失败。
+    failure: RwLock<Option<String>>,
+    /// 上次检查时源码相对索引变了多少;`None` = 没检查/不知道。
+    stale: RwLock<Option<StaleReport>>,
+}
+
+/// 服务状态(扁平化索引状态,外加图文件路径)。
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceStatus {
+    /// 索引状态。
+    #[serde(flatten)]
+    pub index: IndexStatus,
+    /// 图文件路径(展示用);`None` = 纯内存图。
+    pub graph_path: Option<String>,
+}
+
+impl GraphService {
+    /// 打开图文件;文件缺失也成功返回(状态为 `missing`),让 server 能先起来
+    /// 并在工具调用时给出明确错误。
+    ///
+    /// 图文件损坏(JSON 坏、悬空边、schema 不兼容)同样不阻断启动:状态变
+    /// `failed`,原因进 `warnings`,查询返回明确错误。宿主不该因为索引坏了就失去
+    /// 整个工具面——它应该能读到这个错误然后退回 grep/read。
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let manifest = IndexManifest::load(&path.with_file_name("manifest.json")).ok();
+        let root = manifest
+            .as_ref()
+            .map(|manifest| manifest.root.clone())
+            .filter(|root| !root.is_empty())
+            .or_else(|| path.parent().map(codegraph_core::store::display_path))
+            .unwrap_or_default();
+
+        match GraphFile::load(&path) {
+            Ok(file) => match file.to_graph() {
+                Ok(graph) => {
+                    let service = Self {
+                        root: RwLock::new(if file.root.is_empty() {
+                            root
+                        } else {
+                            file.root
+                        }),
+                        graph_path: Some(path),
+                        graph: RwLock::new(Some(Arc::new(graph))),
+                        manifest: RwLock::new(manifest),
+                        failure: RwLock::new(None),
+                        stale: RwLock::new(None),
+                    };
+                    service.refresh_stale();
+                    Ok(service)
+                }
+                Err(error) => Ok(Self::degraded(path, root, manifest, None, error)),
+            },
+            Err(CodeGraphError::NotFound(_)) => Ok(Self {
+                root: RwLock::new(root),
+                graph_path: Some(path),
+                graph: RwLock::new(None),
+                manifest: RwLock::new(manifest),
+                failure: RwLock::new(None),
+                stale: RwLock::new(None),
+            }),
+            Err(error) => Ok(Self::degraded(path, root, manifest, None, error)),
+        }
+    }
+
+    /// 起一个"没有图但能报错"的服务。
+    fn degraded(
+        path: PathBuf,
+        root: String,
+        manifest: Option<IndexManifest>,
+        graph: Option<Arc<Graph>>,
+        error: CodeGraphError,
+    ) -> Self {
+        Self {
+            root: RwLock::new(root),
+            graph_path: Some(path),
+            graph: RwLock::new(graph),
+            manifest: RwLock::new(manifest),
+            failure: RwLock::new(Some(error.to_string())),
+            stale: RwLock::new(None),
+        }
+    }
+
+    /// 重新检查"源码是否比索引新";扫描口径与索引一致(gitignore、语言过滤)。
+    ///
+    /// 只比 size+mtime,不读内容,所以可以放心在 open/reload 时跑。
+    pub fn refresh_stale(&self) {
+        let root = self.root();
+        let manifest = self
+            .manifest
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        let report = match manifest {
+            Some(manifest) if !root.is_empty() => detect_stale(
+                std::path::Path::new(&root),
+                &IndexOptions::default(),
+                &manifest,
+            )
+            .ok(),
+            _ => None,
+        };
+        if let Ok(mut guard) = self.stale.write() {
+            *guard = report;
+        }
+    }
+
+    /// 从内存图构造(测试/嵌入式使用)。
+    pub fn from_graph(graph: Graph, root: impl Into<String>) -> Self {
+        Self {
+            root: RwLock::new(root.into()),
+            graph_path: None,
+            graph: RwLock::new(Some(Arc::new(graph))),
+            manifest: RwLock::new(None),
+            failure: RwLock::new(None),
+            stale: RwLock::new(None),
+        }
+    }
+
+    /// 当前图;未加载时给出可操作错误。
+    ///
+    /// 加载失败(索引损坏)时报的是**损坏原因**,不是"图不存在"——让 agent 知道该
+    /// 重建索引而不是去检查路径。
+    pub fn graph(&self) -> Result<Arc<Graph>> {
+        if let Some(graph) = self.read_graph() {
+            return Ok(graph);
+        }
+        match self
+            .failure
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+        {
+            Some(message) => Err(CodeGraphError::InvalidGraph(message)),
+            None => Err(CodeGraphError::NotFound(
+                "图未加载;先运行 `codegraph index <path>` 或 `codegraph import`".into(),
+            )),
+        }
+    }
+
+    /// 当前根(展示路径);空串 = 图未加载。
+    pub fn root(&self) -> String {
+        self.root
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// 图文件路径(展示用)。
+    pub fn graph_path(&self) -> Option<String> {
+        self.graph_path
+            .as_ref()
+            .map(|path| codegraph_core::store::display_path(path))
+    }
+
+    /// 当前状态。
+    pub fn status(&self) -> ServiceStatus {
+        let graph = self.read_graph();
+        let manifest = self
+            .manifest
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        let failure = self
+            .failure
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        let mut index = match graph {
+            Some(graph) => IndexStatus::from_parts(&graph, manifest.as_ref()),
+            None => match failure {
+                Some(message) => IndexStatus::failed(self.root(), message),
+                None => IndexStatus::missing(self.root()),
+            },
+        };
+        if index.root.is_empty() {
+            index.root = self.root();
+        }
+        index.stale = self
+            .stale
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        ServiceStatus {
+            index,
+            graph_path: self.graph_path(),
+        }
+    }
+
+    /// 从磁盘重载图与清单;文件被删则回到 `missing`。
+    pub fn reload(&self) -> Result<ServiceStatus> {
+        let Some(path) = self.graph_path.clone() else {
+            return Ok(self.status());
+        };
+        match GraphFile::load(&path) {
+            Ok(file) => {
+                let graph = file.to_graph()?;
+                self.write_graph(Some(Arc::new(graph)));
+                if !file.root.is_empty()
+                    && let Ok(mut root) = self.root.write()
+                {
+                    *root = file.root;
+                }
+            }
+            Err(CodeGraphError::NotFound(_)) => self.write_graph(None),
+            Err(error) => return Err(error),
+        }
+        self.write_manifest(IndexManifest::load(&path.with_file_name("manifest.json")).ok());
+        self.refresh_stale();
+        Ok(self.status())
+    }
+
+    fn read_graph(&self) -> Option<Arc<Graph>> {
+        self.graph
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn write_graph(&self, graph: Option<Arc<Graph>>) {
+        match self.graph.write() {
+            Ok(mut guard) => *guard = graph,
+            Err(poisoned) => *poisoned.into_inner() = graph,
+        }
+    }
+
+    fn write_manifest(&self, manifest: Option<IndexManifest>) {
+        match self.manifest.write() {
+            Ok(mut guard) => *guard = manifest,
+            Err(poisoned) => *poisoned.into_inner() = manifest,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codegraph_core::{Confidence, Edge, IndexState, Node, NodeKind, Relation};
+
+    fn graph() -> Graph {
+        let mut graph = Graph::new();
+        graph.add_node(Node::file("src/lib.rs"));
+        graph.add_node(Node {
+            id: "src/lib.rs::run".into(),
+            label: "run".into(),
+            kind: NodeKind::Function,
+            file: "src/lib.rs".into(),
+            line: 3,
+            end_line: 4,
+            signature: Some("fn run()".into()),
+            language: Some("rust".into()),
+        });
+        graph.add_edge(Edge {
+            src: "file:src/lib.rs".into(),
+            dst: "src/lib.rs::run".into(),
+            relation: Relation::Contains,
+            confidence: Confidence::Extracted,
+            file: Some("src/lib.rs".into()),
+            line: 3,
+        });
+        graph
+    }
+
+    #[test]
+    fn from_graph_reports_ready() {
+        let service = GraphService::from_graph(graph(), "/repo");
+        let status = service.status();
+        assert_eq!(status.index.state, codegraph_core::IndexState::Ready);
+        assert_eq!(status.index.nodes, 2);
+        assert_eq!(status.graph_path, None);
+    }
+
+    #[test]
+    fn stale_is_detected_after_source_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn run() {}
+",
+        )
+        .unwrap();
+        let graph_path = dir.path().join(".codegraph/graph.json");
+        std::fs::create_dir_all(graph_path.parent().unwrap()).unwrap();
+        let mut registry = codegraph_core::ExtractorRegistry::new();
+        let (graph, manifest) =
+            codegraph_core::build_index(dir.path(), &IndexOptions::default(), &registry).unwrap();
+        let _ = &mut registry;
+        let root = codegraph_core::display_path(&std::fs::canonicalize(dir.path()).unwrap());
+        GraphFile::from_parts(&graph, &root, Vec::new())
+            .save_atomic(&graph_path)
+            .unwrap();
+        manifest
+            .save_atomic(&graph_path.with_file_name("manifest.json"))
+            .unwrap();
+
+        let service = GraphService::open(&graph_path).unwrap();
+        let stale = service.status().index.stale.expect("应能算出过期状态");
+        assert!(!stale.is_stale(), "刚索引完不该过期");
+
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn run() {}
+fn added() {}
+",
+        )
+        .unwrap();
+        service.refresh_stale();
+        let stale = service.status().index.stale.expect("应能算出过期状态");
+        assert_eq!(stale.changed, 1);
+        assert_eq!(stale.sample, vec!["src/lib.rs".to_string()]);
+    }
+
+    #[test]
+    fn corrupt_graph_degrades_to_failed_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.json");
+        std::fs::write(
+            &path,
+            r#"{"schema":1,"root":"/tmp/x","nodes":[{"id":"a","label":"a","kind":"function","file":"x.rs","line":1}],"edges":[{"src":"a","dst":"ghost","relation":"calls","confidence":"EXTRACTED","line":1}]}"#,
+        )
+        .unwrap();
+        let service = GraphService::open(&path).expect("损坏的图不该阻断启动");
+        let status = service.status();
+        assert_eq!(status.index.state, IndexState::Failed);
+        assert!(
+            status
+                .index
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("端点")),
+            "失败原因要进 warnings: {:?}",
+            status.index.warnings
+        );
+        let error = service.graph().expect_err("没有图时查询要给明确错误");
+        assert!(
+            error.to_string().contains("端点"),
+            "错误文本要说清损坏原因: {error}"
+        );
+    }
+
+    #[test]
+    fn missing_graph_is_not_an_open_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = GraphService::open(dir.path().join("graph.json")).unwrap();
+        assert_eq!(
+            service.status().index.state,
+            codegraph_core::IndexState::Missing
+        );
+        assert!(service.graph().is_err());
+    }
+}

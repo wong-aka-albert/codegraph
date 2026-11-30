@@ -1,0 +1,19 @@
+[package]
+name = "codegraph-cli"
+description = "Command-line entry for indexing and querying code graphs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "codegraph"
+path = "src/main.rs"
+
+[dependencies]
+codegraph-core = { path = "../codegraph-core" }
+codegraph-mcp = { path = "../codegraph-mcp" }
+codegraph-rust = { path = "../codegraph-rust" }
+codegraph-langs = { path = "../codegraph-langs" }
+clap = { workspace = true }
+serde_json = { workspace = true }

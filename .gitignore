@@ -1,0 +1,6 @@
+/target
+/.codegraph
+/.talli
+.agents/local.md
+.env
+.env.*

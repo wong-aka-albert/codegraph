@@ -1,0 +1,359 @@
+# codegraph MCP 协议
+
+> 状态：v0.1（stdio）。本文是工具契约的唯一事实源；实现改动必须同步这里。
+
+## 1. 传输与编码
+
+- **stdio**：NDJSON，一行一个 JSON-RPC 2.0 消息；
+- stdout 只写协议帧；日志/诊断走 stderr；
+- 单行请求上限 8 MiB；
+- P2 增加 Streamable HTTP，工具定义不变。
+
+## 2. 生命周期
+
+```
+client → initialize
+server → {protocolVersion, capabilities:{tools:{}}, serverInfo, instructions}
+client → notifications/initialized
+client → tools/list
+server → {tools:[...]}
+client → tools/call {name, arguments}
+server → {content:[{type:"text",text:"..."}], isError:false}
+```
+
+- 通知（无 `id`）不响应；
+- 未知方法 → JSON-RPC `error`（`-32601`）；
+- JSON 解析失败 → `-32700`；
+- 工具执行失败 → `result.isError=true`，文本带稳定错误码。
+
+## 3. 公共约定
+
+- 所有查询参数都有上限；服务端会收紧越界值；
+- 所有结果带 `file:line`（1 基）；0 表示未知；
+- 结果排序稳定：分数/深度 → 文件 → 行 → 名字；
+- 歧义符号返回候选列表，不猜；
+- `root`（P2 多 workspace）：由宿主注入，必须是 canonical 路径；v0.1 单图，
+  传入不一致的 root 会报 `INVALID_ARGUMENT`；
+- 错误码：`INVALID_ARGUMENT`、`NOT_FOUND`、`AMBIGUOUS`、`INTERNAL`。
+
+## 4. 工具
+
+### 4.1 `find_symbol`
+
+按符号名/ID/路径查找定义。知道符号名时优先于 `grep`；找任意文本/注释用 `grep`。
+
+请求：
+
+```json
+{
+  "name": "find_symbol",
+  "arguments": { "query": "run", "kind": "function", "limit": 10 }
+}
+```
+
+响应（`content[0].text` 是 JSON）：
+
+```json
+{
+  "hits": [
+    {
+      "id": "crates/foo/src/lib.rs::run",
+      "label": "run",
+      "kind": "function",
+      "file": "crates/foo/src/lib.rs",
+      "line": 3,
+      "end_line": 8,
+      "signature": "fn run() -> Result<()>",
+      "score": 1000
+    }
+  ]
+}
+```
+
+- `query` 必填，非空；
+- `kind` 可选：`function/method/struct/enum/trait/module/file/...`；
+- `limit` 默认 20，上限 100；
+- 无命中返回 `{"hits":[]}`。
+
+### 4.2 `callers`
+
+列出一个符号的调用者（反向 `calls`）。
+
+请求：
+
+```json
+{
+  "name": "callers",
+  "arguments": { "symbol": "run", "depth": 2, "limit": 30 }
+}
+```
+
+响应：
+
+```json
+{
+  "target": "crates/foo/src/lib.rs::run",
+  "sites": [
+    {
+      "id": "crates/foo/src/main.rs::main",
+      "label": "main",
+      "kind": "function",
+      "node_file": "crates/foo/src/main.rs",
+      "node_line": 1,
+      "call_file": "crates/foo/src/main.rs",
+      "call_line": 5,
+      "relation": "calls",
+      "confidence": "EXTRACTED",
+      "depth": 1
+    }
+  ]
+}
+```
+
+- `symbol` 必填；解析不到唯一目标 → `isError=true` + `NOT_FOUND`/`AMBIGUOUS`；
+- `depth` 默认 1，上限 4；
+- `limit` 默认 30，上限 200。
+
+### 4.3 `callees`
+
+正向 `calls`，参数/响应同 `callers`（`sites` 是被调用者）。
+
+### 4.4 `impact`
+
+评估改动一个或多个目标的波及面。
+
+请求（单目标）：
+
+```json
+{
+  "name": "impact",
+  "arguments": {
+    "target": "run",
+    "depth": 2,
+    "limit": 50,
+    "relations": ["calls", "imports", "references", "implements", "contains"]
+  }
+}
+```
+
+请求（多目标，agent 改完几个文件后最常用的形态；两个字段可以同时给）：
+
+```json
+{
+  "name": "impact",
+  "arguments": {
+    "targets": ["src/link.rs", "src/audit.rs"],
+    "depth": 2
+  }
+}
+```
+
+`target` 与 `targets` 至少给一个，否则返回 `INVALID_ARGUMENT`。多目标按**并集**算：
+同一条调用点只出现一次，文件计数按节点去重。响应的 `target` 是首个目标（兼容旧
+客户端），`targets` 是全部目标。
+
+响应：
+
+```json
+{
+  "target": "crates/foo/src/lib.rs::run",
+  "files": [
+    { "file": "crates/foo/src/main.rs", "sites": 2 }
+  ],
+  "sites": [ /* 同 callers 的 CallSite */ ],
+  "truncated": false
+}
+```
+
+- `target` 必填；
+- `depth` 默认 2，上限 4；
+- `limit` 默认 50，上限 500；
+- `relations` 可选；缺省走
+  `calls/imports/references/implements/inherits/uses/contains`；
+- `truncated=true` 表示预算截断，建议缩小范围。
+
+### 4.5 `code_map`
+
+紧凑仓库地图（文本，不是 JSON）。
+
+请求：
+
+```json
+{ "name": "code_map", "arguments": { "budget": 1200 } }
+```
+
+响应文本示例：
+
+```
+# Code map (42 files, 310 symbols)
+
+crates/foo — 12 files, 88 symbols
+  - run (function) crates/foo/src/lib.rs:120 · degree 14
+  - Agent (struct) crates/foo/src/agent.rs:20 · degree 9
+
+src — 5 files, 30 symbols
+  - main (function) src/main.rs:1 · degree 3
+```
+
+- `budget` 默认 1200，范围 200–8000；
+- 分组上限 4–40；每组最多 3 个符号；
+- 末尾可能提示“还有更多分组”。
+
+### 4.6 `graph_stats`
+
+请求：`{ "name": "graph_stats", "arguments": {} }`
+
+响应 JSON：
+
+```json
+{
+  "nodes": 310,
+  "edges": 820,
+  "files": 42,
+  "by_kind": { "file": 42, "function": 180, "struct": 40 },
+  "by_relation": { "contains": 260, "calls": 420, "imports": 140 },
+  "by_confidence": { "EXTRACTED": 760, "INFERRED": 60 }
+}
+```
+
+### 4.7 `import_cycles`
+
+检测文件级循环导入（强连通分量）。
+
+请求：`{ "name": "import_cycles", "arguments": { "max": 20 } }`
+
+响应：
+
+```json
+{
+  "cycles": [
+    {
+      "node_ids": ["file:src/a.rs", "file:src/b.rs"],
+      "files": ["src/a.rs", "src/b.rs"]
+    }
+  ]
+}
+```
+
+- `max` 默认 20，上限 200；
+- 单节点自环也会返回。
+
+### 4.8 `status`
+
+请求：`{ "name": "status", "arguments": {} }`
+
+响应：
+
+```json
+{
+  "state": "ready",
+  "root": "/abs/path",
+  "files": 42,
+  "nodes": 310,
+  "edges": 820,
+  "generated_at_ms": 1795922285082,
+  "extractor": "rust",
+  "link": {"resolved": 296, "ambiguous": 72, "missing": 307, "pruned_edges": 230},
+  "stats": {"files": 19, "parsed": 2, "reused": 17, "removed": 0, "failed": 0},
+  "graph_path": ".codegraph/graph.json",
+  "warnings": []
+}
+```
+
+- `state`：`ready` / `missing` / `failed`；
+- `coverage`：按语言的抽取覆盖度（`files` / `extracted`）；两者不等的语言表示"有文件
+  但没接解析器"，此时空查询结果是**未分析**而不是不存在。没有解析器的语言也会计数
+  （按扩展名标 `php`/`csharp`/`ruby`/`sql`/`shell`…，只产文件节点），所以
+  "媒体维基有 3188 个 PHP 文件"这件事在 `status` 里看得见；
+- 包级语言（Java/Go）会多出 `module` 种类的节点：`dir:pkg/util` 代表一个包，
+  `imports` 边指向它，它再用 `contains` 指向包内文件。`impact` / `import_cycles`
+  会按需展开回文件；
+- `restored_files`：被 `.gitignore` 忽略、但因为被 git 跟踪而救回来的文件数（其余
+  排除痕迹见下一条）；
+- `pruned_dirs` / `kept_dirs` / `excluded_files`：文件发现的排除痕迹。`pruned_dirs` 是
+  按规则整目录剪掉的目录（`build`/`dist`/`vendor` 三个名字会先看产物标记与 git
+  跟踪状态再决定），`kept_dirs` 是按证据保留下来的目录，`excluded_files` 是被
+  `--exclude`/`.codegraphignore` 模式忽略的单个文件数。查询结果偏少时先看这三项：
+  它区分"代码里没有"和"根本没扫"；
+- `stale`：`{ "changed": N, "removed": M, "sample": [...] }`——索引之后源码变了多少
+  （只比 size+mtime）。`changed > 0` 时应重跑 `codegraph index`，或在启动时加
+  `--auto-index` / `--watch <秒>`；
+- 图文件缺失时 server 仍可启动，`state=missing`，查询返回 `NOT_FOUND`；
+- 图文件损坏（JSON 坏、悬空边、schema 不兼容）同样启动：`state=failed`，原因在
+  `warnings`，查询返回 `[INTERNAL] 图数据非法: ...`（带具体原因，提示重建索引）。
+
+### 空结果的口径提示
+
+`find_symbol` / `callers` / `callees` / `impact` 结果为空时，可能附带：
+
+```json
+{ "hits": [], "note": "索引已过期:3 个文件在索引后被修改/新增、0 个已删除;请重跑 `codegraph index`" }
+```
+
+多条时用 `notes` 数组。内容只有两种：索引过期、有语言未接解析器。目的是不把
+"未分析"伪装成"不存在"。
+
+`find_symbol` 只按**文件名**命中（结果里全是 `kind: "file"`）时也会带上未接解析器的提示：
+命中文件名不等于找到了那个类/函数。
+
+`callers` / `callees` / `impact` 的结果被 `limit` 截断时同样带提示：
+
+```json
+{ "sites": [ ... ], "note": "结果已到上限 50 条，可能还有更多；加大 limit 再看" }
+```
+
+不提示的话，"只有 30 个调用点"就是假结论。
+
+### 参数校验
+
+工具调用按 `inputSchema` 严格校验参数名：传了 schema 里没有的键（例如给 `code_map`
+传 `path`）会返回 `[INVALID_ARGUMENT] 未知参数 path；code_map 接受: budget`，
+而不是静默忽略、返回一份没过滤的结果。
+- `link`：链接阶段计数。`resolved` = 落成 `INFERRED` 的引用数；`ambiguous` = 多义被
+  丢弃的引用数（想减少就写完整路径或缩小 root）；`missing` = 目标不在图里的引用数
+  （标准库/第三方调用居多，正常）；`pruned_edges` = 候选文件不存在而丢弃的边。
+- `stats`：上次 `codegraph index` 的增量统计。`parsed` 高说明改得多，`reused` 高
+  说明增量生效；`failed` > 0 表示有文件读取/解析失败（见 `warnings`），这些文件
+  保留了旧分片且没有写入新戳，下次 index 会重试。
+
+### 4.9 `refresh`
+
+从磁盘重新加载图文件（重新 `codegraph index` 后调用）。
+
+请求：`{ "name": "refresh", "arguments": {} }`
+
+响应：同 `status`。
+
+## 5. 错误示例
+
+工具错误（`result.isError=true`）：
+
+```json
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "[AMBIGUOUS] 符号 run 有 2 个候选:\n- run (function) src/a.rs:3\n- run (function) src/b.rs:7"
+    }
+  ],
+  "isError": true
+}
+```
+
+协议错误：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "error": { "code": -32601, "message": "未知方法: nope" }
+}
+```
+
+## 6. 版本与兼容
+
+- MCP 协议版本在 `initialize` 中声明；v0.1 为 `2025-06-18`；
+- 工具名稳定；新增参数只做可选；
+- 删除/改语义 = major 变更，并在本文记录迁移；
+- 图文件 `schema` 与协议版本独立；图不兼容时 `status` 报 `failed`/加载错误，
+  不返回半份结果。

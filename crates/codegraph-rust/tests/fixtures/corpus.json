@@ -1,0 +1,8 @@
+{
+  "files": {
+    "src/agent.rs": "use crate::store::Store;\n\npub struct Agent {\n    store: Store,\n    weight: u32,\n}\n\npub trait Measurable {\n    fn measure(&self) -> u32;\n}\n\nimpl Agent {\n    pub fn new(store: Store) -> Self {\n        Agent { store, weight: 1 }\n    }\n\n    pub fn weight(&self) -> u32 {\n        self.weight\n    }\n}\n\nimpl Measurable for Agent {\n    fn measure(&self) -> u32 {\n        self.weight()\n    }\n}\n",
+    "src/lib.rs": "//! 夹具 crate 根:演示同文件调用、跨文件限定调用与唯一名调用。\n\npub mod agent;\npub mod store;\npub mod util;\n\nuse crate::agent::Agent;\nuse crate::store::Store;\n\n/// 构造依赖并返回 agent。\npub fn boot() -> Agent {\n    let store = Store::new();\n    Agent::new(store)\n}\n\n/// 统计:跨文件唯一名调用 + 方法调用(receiver 类型已知也不跨文件推断)。\npub fn total(agent: &Agent) -> u32 {\n    clamp(agent.weight())\n}\n",
+    "src/store.rs": "pub struct Store {\n    count: u32,\n}\n\nimpl Store {\n    pub fn new() -> Self {\n        Store { count: 0 }\n    }\n\n    pub fn bump(&mut self) {\n        self.count += 1;\n    }\n}\n",
+    "src/util.rs": "pub enum Limit {\n    Hard,\n    Soft(u32),\n}\n\npub type Clamp = fn(u32) -> u32;\n\npub const MAX: u32 = 100;\n\npub static LABEL: &str = \"limit\";\n\nmacro_rules! noop {\n    () => {};\n}\n\npub fn clamp(value: u32) -> u32 {\n    if value > MAX { MAX } else { value }\n}\n\npub fn pair(value: u32) -> u32 {\n    clamp(value + 1)\n}\n"
+  }
+}

@@ -1,0 +1,808 @@
+# codegraph 设计文档
+
+> 状态：P0/P1 已完成,P2 的**多语言**部分已完成
+> (JavaScript / TypeScript / Python / C++ / Java / Go),
+> 新鲜度闭环已闭合(过期检测、启动时增量索引、后台看守)。图模型/查询/MCP/CLI/外部图导入、
+> Rust tree-sitter 解析器、跨文件链接、增量索引、并发解析与取消、精度审计与差分测试均已落地。
+> 剩余 P2:多 root 路由、Streamable HTTP、配置分层。
+> 读者：本仓开发者、集成 codegraph 的宿主开发者、代码评审者。
+
+## 1. 问题与定位
+
+AI coding agent 每天都在做三类定位：
+
+1. **定义在哪**：这个名字对应哪个文件、哪一行、什么签名；
+2. **谁在用它**：改这个函数/类型，谁会受影响；
+3. **仓库长什么样**：这个 crate/模块的入口和热点在哪。
+
+`grep` + `read` 能回答第 1 类的文本匹配，但回答不了调用关系、影响面和仓库结构；
+全量读文件则代价太高。codegraph 用一个**确定性、可解释、预算化**的图来回答这三类问题，
+并且每个答案都带 `file:line`，让 agent 回到源码核实。
+
+交付形态：
+
+- **MCP server（默认）**：进程隔离，任何支持 MCP 的 agent 都能用；
+- **Rust 引擎（`codegraph-core`）**：宿主无关，可被 CLI、服务、其他语言嵌入。
+
+## 2. 目标与非目标
+
+### 2.1 目标
+
+- 从源码 AST 构建**符号/引用/调用/导入**图，不依赖 LLM；
+- 提供稳定的查询面：找符号、调用者、被调用者、影响面、仓库地图、导入环；
+- 每条边有置信度，歧义不猜；
+- 索引可增量、可重建、可原子替换；
+- 单机、离线、低依赖；大仓库有明确的时间/内存/文件数上限；
+- 通过 MCP 暴露给任意 agent，同时保留可嵌入的库接口。
+
+### 2.2 非目标
+
+- 不做 LLM 语义抽取（文档/PDF/图片/视频）；
+- 不做 PR 看板、可视化 HTML、云服务、多人协作；
+- 不在服务端执行被索引仓库的代码，不跑构建脚本；
+- 不追求 100% 名字解析精度；宁可漏边，不可造边；
+- 不把整张图塞进模型上下文。
+
+## 3. 设计原则
+
+1. **确定性**：同一份源码、同一版本解析器 → 同一份图；输出排序稳定。
+2. **可解释**：`EXTRACTED`（AST 直接看到）/`INFERRED`（名字/导入推断）二选一。
+3. **保守解析**：解析不到唯一目标就返回候选或丢弃边，绝不猜。
+4. **源码锚点**：所有结果带 `file:line`，模型必须能核实。
+5. **预算化**：深度、条数、访问节点数、输出 token 都有上限。
+6. **失败可降级**：图缺失/损坏 → 明确错误；agent 退回 grep/read。
+7. **宿主无关**：核心不认 agent、不认终端、不认 MCP。
+
+## 4. 总体架构
+
+```
+┌──────────────────────────────┐
+│ MCP client (agent / editor)  │
+└──────────────┬───────────────┘
+               │ stdio JSON-RPC (NDJSON)
+┌──────────────▼───────────────┐
+│ codegraph-mcp                │
+│  protocol / tools / service  │
+└──────────────┬───────────────┘
+               │
+┌──────────────▼───────────────┐
+│ codegraph-core               │
+│  model / extract / index     │
+│  query / store               │
+└──────────────┬───────────────┘
+               │ Extractor trait
+┌──────────────▼───────────────┐
+│ providers                    │
+│  codegraph-rust   (Rust)     │
+│  codegraph-langs  (JS/TS/Py/C++) │
+└──────────────────────────────┘
+```
+
+依赖方向严格向下：
+
+| crate | 职责 | 不允许 |
+|---|---|---|
+| `codegraph-cli` | 参数、终端格式化、进程入口 | 分析逻辑、直接读源码 |
+| `codegraph-mcp` | JSON-RPC/MCP、工具调度、图服务 | 图算法、源码解析 |
+| `codegraph-core` | 图模型、索引、查询、存储、抽取接口、跨文件链接 | MCP/CLI/异步运行时/宿主类型 |
+| `codegraph-rust` | Rust 解析器（parser provider） | 图算法、落盘、查询、打印 |
+| `codegraph-langs` | JS/TS/Python/C++/Java/Go 解析器（通用 tree-sitter 引擎 + 语言 spec） | 图算法、落盘、查询、打印 |
+
+## 5. 数据模型
+
+### 5.1 节点
+
+```json
+{
+  "id": "crates/foo/src/lib.rs::Agent::run",
+  "label": "run",
+  "kind": "method",
+  "file": "crates/foo/src/lib.rs",
+  "line": 120,
+  "end_line": 160,
+  "signature": "fn run(&mut self, turn: Turn) -> Result<()>",
+  "language": "rust"
+}
+```
+
+- `id`：稳定身份，不是展示名。文件节点 `file:<rel>`；符号节点
+  `<rel>::<作用域>::<名字>`。
+- `kind`：`file/module/function/method/struct/enum/trait/impl/type_alias/const/static/macro/unknown`。
+- `line/end_line` 1 基；未知为 0。
+- `file` 一律工作区相对路径、`/` 分隔。
+
+### 5.2 边
+
+```json
+{
+  "src": "crates/foo/src/lib.rs::Agent::run",
+  "dst": "crates/foo/src/lib.rs::Session::append",
+  "relation": "calls",
+  "confidence": "EXTRACTED",
+  "file": "crates/foo/src/lib.rs",
+  "line": 132
+}
+```
+
+关系：`contains/calls/references/imports/implements/inherits/uses/defines`。
+置信度：`EXTRACTED/INFERRED`。
+
+### 5.3 图文件
+
+```json
+{
+  "schema": 1,
+  "root": "/abs/path/to/repo",
+  "generated_at_ms": 1795922285082,
+  "nodes": [],
+  "edges": [],
+  "warnings": []
+}
+```
+
+- `schema` 高于当前版本 → 拒绝加载；低于当前版本 → 由迁移逻辑处理（P1）。
+- 节点按 `id`、边按 `(src,dst,relation,file,line)` 排序后再写盘，保证稳定。
+- 悬空边 → 加载失败；索引损坏要响亮，不静默丢边。
+
+### 5.4 稳定 ID 规则
+
+| 场景 | ID |
+|---|---|
+| 文件 | `file:src/lib.rs` |
+| 自由函数 | `src/lib.rs::run` |
+| 模块内函数 | `src/parser.rs::parser::parse` |
+| impl 方法 | `src/agent.rs::Agent::run` |
+| trait 方法 | `src/store.rs::Store::get`（与 impl 方法同一套作用域规则） |
+| 嵌套定义 | 用 `::` 连接作用域；重名时由解析器带上父作用域 |
+
+ID 不保证跨重命名稳定；查询层负责在 ID 变化时仍能按 label/file 找到候选。
+
+`impl` 块**不单独建节点**：方法直接挂在类型作用域下（`Agent::run`），否则
+`impl Agent` 的节点 ID 会和 `struct Agent` 撞车（同 ID 后写覆盖）。`NodeKind::Impl`
+保留给外部图导入使用。
+
+## 6. 抽取
+
+### 6.1 接口
+
+```rust
+pub trait Extractor: Send + Sync {
+    fn language(&self) -> Language;
+    fn extract(&self, file: &SourceFile<'_>) -> Result<FileFragment>;
+}
+
+pub struct FileFragment {
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,              // 只能在单文件内确定的边
+    pub unresolved: Vec<UnresolvedRef>, // 知道名字、不知道身份的目标
+}
+
+pub struct UnresolvedRef {
+    pub src: NodeId,        // 引用方节点
+    pub relation: Relation, // calls/references/implements/inherits
+    pub name: String,       // 目标短名
+    pub qualifier: String,  // 限定路径（可空）
+    pub file: String,
+    pub line: u32,
+}
+```
+
+- 解析器只负责「一段源码 → 节点/边分片 + 未解析引用」；
+- 文件发现、大小限制、缓存、合并、链接、落盘由 `index` 统一负责；
+- 解析器不碰 I/O、不打印、不持有全局可变状态；
+- 单文件看不到整个工作区，所以跨文件目标只记名字，由 `link` 阶段决定落边还是丢弃。
+
+### 6.2 Rust v1 范围（已实现，见 `codegraph-rust`）
+
+节点：
+
+- `fn`（自由函数/关联函数）、`impl` 方法；
+- `struct`/`enum`/`trait`/`type`/`const`/`static`/`macro_rules!`；
+- `mod`（内联/文件模块），文件节点。
+
+边：
+
+| 边 | 来源 | 置信度 |
+|---|---|---|
+| `contains` | 文件→项、mod→项、impl→方法 | EXTRACTED |
+| `calls` | `ExprCall`/`ExprMethodCall`，同文件按词法作用域解析 | EXTRACTED |
+| `calls` | 跨文件：名字全局唯一 / 限定路径 / 导入收窄（§7.1） | INFERRED |
+| `imports` | `use` 与 `mod x;` 路径→候选模块文件 | EXTRACTED |
+| `references` | 类型注解、路径、字段类型、泛型实参 | EXTRACTED（目标唯一时） |
+| `implements` | `impl Trait for Type` | EXTRACTED |
+
+实现口径补充：
+
+- `contains`：文件→条目、内联 `mod`→条目、类型→方法；`impl` 块不建节点；
+- `imports`：`use` 与 `mod x;` 都落成文件级 `imports` 边；路径按 Rust 模块约定
+  映射成候选文件（`a/b.rs`、`a/b/mod.rs`），候选不存在由索引丢弃；
+- 限定名解析纪律(全语言共用):`Type::method()` 的限定段**至少保留一段**,不能退化成
+  "当前作用域 + 名字"(否则 `impl App` 里的 `Cell::new()` 会连到 `App::new`);
+  尾段对不上任何作用域时只允许靠**导入关系**确认,绝不按名字猜
+  (`futures::stream::unfold` 不会连到本仓的 `TextFinder::unfold`)；
+- 同文件 `calls`：解析顺序见 §7.1；**方法调用只在 receiver 类型确定时解析**
+  （`self.x()` 或带显式类型标注的变量 `store: &Store`），名字对上但类型未知
+  （`name.fmt(f)` 里的 `str`）一律丢弃——`.fmt()` 属于 `Display for &str`，不是本文件
+  的 `ColorWhen::fmt`；
+- 调用边的 `line` 指向**被调用的名字**所在行，不是整条链的起点（多行链式调用时
+  agent 点开就是那一行）；
+- 局部变量/参数的调用（闭包、函数指针）不落 `calls` 边，避免名字撞车；
+- 内建类型过滤是定义感知的（§6.4）：本文件定义了同名类型时引用保留。
+
+不做（v1）：trait 动态派发、泛型实例化、宏展开、glob import 多义消解、
+跨 crate 的 re-export 链、条件编译分支求值。这些都要求“宁可漏，不可错”。
+
+### 6.2.1 其它语言（已实现，见 `codegraph-langs`）
+
+一份遍历引擎 + 每语言一份**声明式 spec**,语言差异只落在数据上:
+
+| 语言 | 条目 | 作用域 | 导入→文件 |
+|---|---|---|---|
+| JavaScript | `function_declaration`、`method_definition`、`const f = () => {}`、类字段箭头函数 | `class_declaration` | 相对说明符(省略扩展名/`index.*`) |
+| TypeScript | JS 的全部 + `interface`/`type`/`enum`/`abstract class`/`method_signature` | 类、`namespace` | 同上;`./x.js` 同时尝试 `x.ts`/`x.tsx`(ESM 习惯) |
+| Python | `function_definition`(类内即方法) | `class_definition` | 点分模块:绝对导入从工作区根、`from .`/`..` 按点数退目录;`x.py` 与 `x/__init__.py` |
+| Java | `method_declaration`/`constructor_declaration`(类内即方法)、`class`/`interface`/`enum`/`record` | 类/接口/枚举 | `import a.b.C;` → `a/b/C.java`,并尝试 `src/main/java`、`src/test/java`、`src` 三种源码根;`import a.b.*;` 与 `package a.b;` 落成包节点 |
+| Go | `function_declaration`、`method_declaration`(接收者即作用域) | 包(`package x` 是所有符号的作用域) | `import "example.com/mod/pkg/util"` → 按后缀匹配包目录(`mod/pkg/util`、`pkg/util`、`util`),不存在的丢掉 |
+| C/C++ | `function_definition`(含 `void Foo::bar() {}`) | `class`/`struct`/`namespace` | `#include "x.h"` → 同名 `.h` + **同名实现文件**(`.cpp`/`.cc`/`.cxx`) |
+
+共同纪律(与 Rust 相同):
+
+- 方法调用只在 receiver 是 `self`/`this`(或限定的 `Foo::bar()`)时解析,其它一律丢;
+- 调用边的 `line` 指向被调用的名字所在行;
+- 类型位置(TS 注解/`implements`、Python 注解与基类、C++ 参数与字段类型)产生
+  `references`,内建名过滤;
+- 非 UTF-8 源码(GBK 注释等)按替换字符解码后继续解析,不整文件跳过——跳过会把
+  "没抽到"变成假否定。
+
+已知边界:C++ 的函数声明(头文件里的原型)不建节点,只认定义;模板偏特化、
+宏生成代码、Python 装饰器改写签名、TS 的 `declare module` 都不建模。
+
+#### 包级导入(Java/Go)
+
+Java 与 Go 的导入单位是**包/目录**,解析器不可能知道目录里有哪些文件。处理办法:
+
+- 解析器写 `file:<dir>/` 的导入边;
+- 索引阶段把它改指一个 `dir:<path>` 节点(种类 `module`),该节点 `contains` 目录下的文件;
+- 链接收窄时,"被导入"既可以是具体文件,也可以是目录前缀;
+- `import_cycles` 查循环时再按 `contains` 展开回文件级。
+
+为什么不展开成"每个文件一条边":一个 3 千文件的仓库会产生几十万条边、上百 MB 的图
+(实测 546k 边 / 176 MB),而信息量只是"这个文件依赖那个包"。包节点把边数从
+O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 / 78 MB。
+
+包内符号在 Go/Java 里不需要 import 就互相可见,所以链接阶段把**同目录**也算作可达;
+这条规则只对 `go`/`java` 生效(`graph::directory_is_package`),Rust/Python/JS/C++ 仍然
+按文件级模块判断。
+
+### 6.3 解析器选型
+
+- 首选 tree-sitter：容错（编辑到一半的源码也能解析）、span 精确、增量友好、
+  多语言同一套接口；
+- 备选 Rust 专用解析器（如 `syn`）：无 grammar/ABI 依赖，但语法错误会让整文件失败；
+- 不引入 `rust-analyzer`/`ra_ap_*` 作为 v1 依赖：编译体积和版本耦合过大。
+  将来需要精确 call hierarchy 时，作为并列 provider 接入（LSP/SCIP），不替换 v1。
+
+### 6.4 内建符号过滤
+
+- 过滤语言 prelude/标准库类型（`String`/`Vec`/`Option`/`Result` 等），否则它们会
+  占据度数榜首；
+- 过滤是**定义感知**的：本文件定义了同名类型时，引用必须保留；
+- 过滤表按语言维护，不放进跨语言共享表。
+
+### 6.5 错误处理
+
+- 单文件解析失败：记录警告，保留旧分片（增量时），不中断整个索引；
+- 非 UTF-8/超大文件：跳过并记警告；
+- 解析器 panic：索引器用 `catch_unwind` 隔离（已实现），单文件失败不影响整图。
+
+## 7. 解析与置信度
+
+### 7.1 解析顺序
+
+单文件阶段（解析器内，落 `EXTRACTED` 边）：
+
+1. 同文件词法作用域：当前 impl/trait 的方法 → 外层内联 `mod` → 文件顶层；
+2. 同文件唯一同名；
+3. 限定路径（`crate::a::b::C` / `self::` / `super::` / `Self::`）按上面两级的
+   作用域链匹配。
+4. 局部变量/参数名优先，命中则不当作函数调用。
+
+跨文件阶段（`link`，落 `INFERRED` 边）：
+
+5. 名字全局唯一且目标种类相容（`calls` 只认 function/method，`references` 只认类型类）；
+6. 仍多义 → 用限定路径的最后一段收窄候选的作用域；
+7. 仍多义 → 用调用方文件的 `imports` 边收窄；
+8. 仍然多义 → **丢弃并计数**（`manifest.link.ambiguous`），绝不猜。
+
+计数进清单（`manifest.link`），`status` 工具可查：`resolved`/`ambiguous`/`missing`/
+`pruned_edges`。
+
+### 7.2 置信度
+
+- `EXTRACTED`：AST 里直接能看到的事实（定义、`contains`、同文件调用、显式
+  `impl Trait for Type`）；
+- `INFERRED`：跨文件名字解析、`use` 推导、trait 方法推断；
+- 查询结果默认不区分展示，但 `graph_stats` 给出分布；调用方可以只信
+  `EXTRACTED`（P2 加过滤参数）。
+
+### 7.3 歧义策略
+
+- `resolve_target` 解析不到唯一节点时返回 `Ambiguous { candidates }`；
+- 工具把候选列表原样交给模型，由模型收窄（加文件限定、用完整 ID）；
+- **绝不**用“第一个匹配”或“度数最高”来猜。
+
+## 8. 索引与增量
+
+### 8.1 文件发现
+
+- 使用 `ignore` 的 `WalkBuilder`：遵守 `.gitignore`/`.git/info/exclude`；
+- 跳过隐藏文件、符号链接、`.git`/`.codegraph`/`target`/`node_modules`/`dist`/`build`/`vendor`；
+- 只保留可识别语言且在 `languages` 配置里的文件；
+- 单文件大小上限（默认 1 MiB）、文件数上限（默认 20,000）；
+- 结果按相对路径排序，保证确定性。
+
+### 8.2 清单
+
+```json
+{
+  "schema": 1,
+  "extractor": "rust",
+  "extractor_version": 1,
+  "root": "/abs/path",
+  "generated_at_ms": 0,
+  "files": {
+    "src/lib.rs": {"size": 1234, "mtime_ms": 1795922285082, "hash": "9f2c1b7a43d0e551"}
+  },
+  "link": {"resolved": 296, "ambiguous": 72, "missing": 307, "pruned_edges": 230},
+  "stats": {"files": 19, "parsed": 2, "reused": 17, "removed": 0, "failed": 0},
+  "warnings": []
+}
+```
+
+- 清单与图文件同目录（`manifest.json`）；
+- 变更判定按 `size + mtime` 短路，mtime 变了再比内容戳（`hash`，64 位 FNV-1a），
+  避免 `touch`/`git checkout` 造成无谓重解析；
+- `extractor`（语言集）+ `extractor_version` 任一变化 → 全量重建，不混用旧分片；
+- `stats` 是本次构建的增量统计，`status` 工具直接透出。
+
+### 8.3 增量（已实现）
+
+1. 扫描当前文件集；
+2. 对比清单：`size`+`mtime` 未变 → 直接复用（连文件都不读）；`size` 未变但
+   `mtime` 变了 → 读内容比 `hash`，一致则复用；否则重新解析；
+3. 复用文件的**节点、`EXTRACTED` 边、未解析引用**从上一次的图文件原样取回；
+   `INFERRED` 边一律丢弃重算（新增同名符号会让旧边变成多义，不能留）；
+4. 解析失败（含 panic）的文件保留旧分片，且**不写新戳**，下次构建自动重试；
+5. 合并后重写图与清单；
+6. 迁移不满足（语言集/解析器版本/root/schema 不一致）→ 静默降级为全量重建。
+
+未解析引用随图文件一起落盘（`GraphFile.unresolved`），这是增量能保持
+`INFERRED` 边不消失的前提。
+
+验收：`incremental_rebuild_matches_full_rebuild` 断言"改两个文件后的增量结果"
+与"同目录全量重建"逐边相等。
+
+### 8.4 并发与取消（已实现）
+
+- 文件解析按 CPU 数并行（`IndexOptions::threads`，`0` = 自动，`1` = 串行）；
+  文件列表按 `threads` 等分成块，每块一个 `std::thread::scope` 线程；
+- **合并顺序固定为扫描顺序**：线程只产出逐文件结果，合并在主线程按序进行，
+  所以线程数不影响节点/边/警告的顺序（有 `parallel_build_matches_serial_build`
+  逐边断言）；
+- 单文件 panic 在线程内被 `catch_unwind` 隔离，线程本身崩溃只记一条警告；
+- 取消：`IndexOptions::cancel` 传 `CancelToken`，在每个文件解析前检查一次；
+  一旦置位，构建返回 `CodeGraphError::Cancelled`，**不写任何文件**，调用方保留旧图。
+  取消不打断正在跑的解析，代价最多是"当前文件白解析一次"；
+- 查询读旧图，重建写新图后原子换指针；重建期间不长时间持写锁。
+
+### 8.5 新鲜度闭环（已实现）
+
+"图是旧的"比"没有图"更危险:它会用确定的口吻给出假否定。三件事一起解决:
+
+1. **过期检测**(`detect_stale`):拿清单里的 `size`+`mtime` 和磁盘现状对比,只比戳不读
+   内容,所以可以在 `open`/`reload`/每次 `status` 前跑。结果进 `IndexStatus::stale`
+   (`changed`/`removed`/`sample`);
+2. **空结果时明说**:`find_symbol`/`callers`/`callees`/`impact` 命不中时,如果索引过期
+   或有语言没接解析器,结果里带 `note`/`notes`——让 agent 知道"没找到"不等于"没有";
+3. **自动更新**:`codegraph mcp --auto-index` 启动时先跑一次增量索引;
+   `--watch <秒>` 起后台线程,发现源码变了就增量重建并热换图(失败保留旧图,
+   只写 stderr)。本仓 21 文件重建 0.04 s,602 文件 0.5 s,看守开销可以忽略。
+
+`refresh` 的语义保持"重新读盘",不隐式重建:重建要解析器,而 MCP 层不持有语言 provider。
+
+### 8.6 语言覆盖度（已实现）
+
+`IndexManifest::coverage` 按语言记 `files`/`extracted`。两者不等说明这个语言的解析器
+还没接入,`status` 直接给出,`warnings` 里也有一条。这样"没抽到"和"代码里没有"
+在输出上就是两件事。
+
+**没有解析器的语言也进图**:只产文件节点,按扩展名标 `php`/`csharp`/`ruby`/`sql`…。
+否则 mediawiki 这类仓库在 `coverage` 里连"有 3188 个 PHP 文件"都看不到,
+`find_symbol` 的空结果会被当成"代码里没有"(实测就是这么发现的)。
+
+结果被 `limit` 截断时(CLI 与 MCP)显式说明,避免"只有 30 个调用点"这种假结论。
+
+### 8.6.1 误连防治（dogfooding 后加的硬规则）
+
+真实仓库上抓到的四类误连，都改成了"宁可丢边"：
+
+| 现象 | 根因 | 规则 |
+| --- | --- | --- |
+| `Cell::new()` 连到同文件唯一的 `App::new` | 限定路径退化成"当前作用域 + 名字" | 限定段至少保留一段；`crate`/`self`/`super`/`Self` 才允许退到根 |
+| `futures::stream::unfold` 连到本仓 `TextFinder::unfold` | 尾段对不上时按名字猜 | 尾段对不上：单段直接丢，多段只认导入关系 |
+| `fmt.Errorf` / `w.Header().Set` 连到本仓同名函数 | 把外部包/调用结果当限定名 | 只有裸标识符才算包/类型限定；单段限定名对不上就丢 |
+| Go 的 `time.Duration` 连到 TS 的 `Duration` | 唯一名跨语言 | 链接与审计都按语言隔离 |
+
+另外两条：参数/字段的**名字**不是类型引用（`func(options *Options)` 里的 `options`
+曾被当成类型引用，连到 `dir:modules/options` 包节点）；审计的"唯一名"计数同样要按
+语言分桶，否则合法边会被判成"无法解释"。
+
+### 8.6.2 文件发现与排除（可配置 + 可追溯）
+
+扫描阶段有三层过滤,加一层"看证据"的门控:
+
+| 层 | 规则 | 能否关 |
+| --- | --- | --- |
+| 隐藏项 | `.` 开头的文件/目录 | 否 |
+| 目录名 | `.git` `.codegraph` `.venv` `target` `node_modules` `dist` `build` `vendor`(任意层级) | 否(但可 `--include` 覆盖) |
+| 忽略文件 | `.gitignore`(仅在 git 仓库内生效);被忽略但**被 git 跟踪**的文件会救回来 | `--no-gitignore` |
+| 排除模式 | `--exclude <PATTERN>` 与 `<root>/.codegraphignore`(gitignore 语法) | 清空即可 |
+| 证据门控 | `build`/`dist`/`vendor` 三个名字先看证据再决定 | 否 |
+
+**证据门控**解决的问题:源码目录恰好叫 `build` 会被整棵剪掉,而 `status` 上看不出
+任何异常(索引"成功"、覆盖度 100%)。规则:
+
+1. 目录里有产物/依赖副本标记(`CMakeCache.txt`、`CMakeFiles`、`build.ninja`、
+   `.ninja_log`、`modules.txt`、`autoload.php`)→ 剪;
+2. 目录里有被 `git ls-files --cached` 跟踪的文件 → **保留**;
+3. 其余(git 不可用、或里面没有跟踪文件)→ 剪,与旧行为一致。
+
+`target`/`node_modules` 不参与门控:它们几乎不可能是源码。git 不可用时门控退回
+"按名字剪",探不到证据不改变语义。
+
+优先级从高到低:**`--include` > 用户排除(`--exclude`/`.codegraphignore`)> 证据门控
+> 目录名默认表**。用户显式排除的目录不再走门控——否则 `--exclude dist/` 会被
+"dist 里有 git 跟踪的文件"救回来,这是意图被启发式覆盖。
+
+**tracked 豁免**(与门控共用同一次 `git ls-files`):遍历阶段被 `.gitignore` 忽略的
+文件根本不会被产出,所以遍历结束后按 tracked 列表补一遍——只补真正是代码、尺寸
+合格、且没被用户显式排除、也没落在被剪目录下的那些。命中数量记在
+`status.restored_files`,并产生一条 warning。典型场景:`.gitignore` 里写了
+`src/gen/` 却又用 `git add -f` 提交了生成代码,或者手滑把源码目录写进了忽略规则。
+
+**被跳过的东西一律报告**(这是本节的重点):
+
+| 输出项 | 含义 |
+| --- | --- |
+| `status.pruned_dirs` | 按规则整目录剪掉的目录(排序,`/` 结尾) |
+| `status.kept_dirs` | 按证据保留下来的目录 |
+| `status.excluded_files` | 被排除模式忽略的单个文件数 |
+
+`codegraph index` 也会打印"跳过目录: …"和一条 `warning`。这样"索引是全的"这个
+假设可以被核对,而不是靠相信。
+
+**配置一致性**:`mcp --auto-index` 与 `--watch` 在 MCP 进程里自己跑索引,必须与
+CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同的内容。实现上由
+`ScanOptions` 一处转成 `IndexOptions`,两条路径共用。
+
+`status.files` 只数**文件节点**。包级语言(Java/Go)的 `dir:pkg` 节点 `file` 字段
+是目录路径,按 distinct file 值统计会把目录算成文件(gitea 实测会多报 371 个)。
+
+实测（602 个 Rust 文件、约 9k 节点 / 15.6k 边，debug 构建，取 3 次中位数）：
+串行 1.18 s，自动线程数 0.50 s（≈2.4×），两种线程数产出完全相同的图。
+
+### 8.5 落盘
+
+- 临时文件 + rename；Windows 先摘旧文件再 rename；
+- 目录不存在时自动创建；
+- 索引损坏 → 全量重建；不静默降级。
+
+### 8.6 多 workspace
+
+- v0.1：一个 server 进程服务一份图（`--graph` 绑定）；
+- P2：server 按 canonical root 分桶缓存，请求带 `root`；root 由宿主注入，
+  客户端不能借 `root` 越界读别的仓库；
+- CLI 天然单 workspace；web 宿主需要多 root 时复用同一服务。
+
+## 9. 查询
+
+### 9.1 `find_symbol`
+
+评分（从高到低）：
+
+1. label 精确匹配；
+2. ID 精确匹配；
+3. label 前缀；
+4. label 子串；
+5. 多词全部命中（label 或 file）；
+6. ID/文件路径包含；
+7. 签名包含。
+
+同分按 `kind` 优先级、文件、行、label、ID 排序；默认 20 条，上限 100。
+
+### 9.2 `callers` / `callees`
+
+- 只走 `calls` 边；
+- BFS，默认深度 1，上限 4；默认 30 条，上限 200；
+- 每个结果带：
+  - `node_file:node_line`：另一端（调用者/被调用者）的定义位置；
+  - `call_file:call_line`：调用发生的位置；
+  - `depth`、`relation`、`confidence`。
+- 去重键 `(节点 ID, call_file, call_line, relation)`；并行边不重复计数。
+
+### 9.3 `impact`
+
+- 反向 BFS，默认关系集：
+  `calls/imports/references/implements/inherits/uses/contains`；
+- 默认深度 2，上限 4；默认 50 条，上限 500；
+- `contains` 用于把「符号」映射到「文件」，再沿 `imports` 找到消费者；
+- 输出 `files`（按命中数排序）与 `sites`（具体节点）；
+- 预算截断时 `truncated=true`，提示缩小范围。
+
+### 9.4 `code_map`
+
+- 分组键：`crates/<name>`、`src`、其他顶层目录、根文件 → `.`；
+- 每组统计文件数、符号数；列度数最高的 1–3 个符号；
+- `budget` 近似 token：200–8000；分组上限 4–40；
+- 输出是紧凑文本，不是 JSON；末尾提示用 `find_symbol` 精确定位。
+
+### 9.5 `import_cycles`
+
+- 只取文件节点之间的 `imports` 边；
+- 用迭代式 Kosaraju 求强连通分量，避免递归爆栈；
+- 单节点自环也算；
+- 按环大小、文件列表排序；最多 200 组。
+
+### 9.6 预算与确定性
+
+- 所有遍历有 `depth/limit/max_visited`；
+- 所有输出排序稳定；
+- 不返回整张图；不做无界字符串拼接。
+
+## 10. MCP 接口
+
+### 10.1 传输
+
+- v0.1：stdio，NDJSON JSON-RPC 2.0；
+- stdout 只写协议帧；日志/诊断走 stderr；
+- 单行请求上限 8 MiB；
+- P2：Streamable HTTP，复用同一套工具定义。
+
+### 10.2 生命周期
+
+```
+client → initialize
+server → {protocolVersion, capabilities.tools, serverInfo}
+client → notifications/initialized
+client → tools/list
+client → tools/call {name, arguments}
+```
+
+- 通知（无 `id`）不响应；
+- 工具执行失败 → `result.isError=true` + 文本；
+- 协议错误（未知方法/JSON 解析失败）→ JSON-RPC `error`。
+
+### 10.3 工具面
+
+| 工具 | 关键参数 | 输出 |
+|---|---|---|
+| `find_symbol` | `query`、`kind?`、`limit?` | JSON `{hits}` |
+| `callers` | `symbol`、`depth?`、`limit?` | JSON `{target,sites}` |
+| `callees` | 同上 | JSON `{target,sites}` |
+| `impact` | `target`、`depth?`、`relations?`、`limit?` | JSON `{target,files,sites,truncated}` |
+| `code_map` | `budget?` | 文本 |
+| `graph_stats` | — | JSON |
+| `import_cycles` | `max?` | JSON `{cycles}` |
+| `status` | — | JSON |
+| `refresh` | — | JSON |
+
+`codegraph verify`（边精度审计）与夹具差分测试属于**维护手段**，不进 agent 工具面：
+模型需要的是"回答问题"，不是"检查索引自己"。
+
+详细 schema 与示例见 [protocol.md](protocol.md)。
+
+### 10.4 root 与多 workspace
+
+- v0.1：服务绑定单图；请求带 `root` 时校验是否一致，不一致直接报错；
+- P2：一个 server 按 root 分桶；root 必须是 canonical 路径，客户端不能借它越界；
+- 这与宿主的 session scope 对齐：root 由宿主注入，不由模型自由填写。
+
+### 10.5 版本
+
+- MCP 协议版本跟客户端协商（v0.1 固定声明）；
+- 工具 schema 只做加法；破坏性变更升 major 并在 `protocol.md` 记录；
+- 图文件 `schema` 独立版本化，不与 crate 版本绑定。
+
+## 11. 配置
+
+### 11.1 CLI（v0.1）
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `index <path>` | `.` | 工作区根 |
+| `--out <file>` | `<path>/.codegraph/graph.json` | 图输出 |
+| `--max-files <n>` | 20000 | 文件上限 |
+| `--full` | 关 | 忽略上次的图，强制全量重建 |
+| `--threads <n>` | 0（按 CPU） | 并行解析线程数，1 = 串行 |
+| `--graph <file>` | `.codegraph/graph.json` | 查询/服务用图 |
+| `--root <dir>` | 从图路径推断 | `mcp` 的源码根(`<root>/.codegraph/graph.json`) |
+| `--auto-index` | 关 | `mcp` 启动时先跑一次增量索引 |
+| `--watch <secs>` | 关 | `mcp` 后台看守:源码变了增量重建并热换图 |
+| `impact <target>...` | 一个或多个 | 多目标影响面（并集） |
+| `--depth/--limit/--max` | 见各命令 | 查询预算 |
+
+### 11.2 配置（P2）
+
+```toml
+[codegraph]
+root = "."
+index_dir = ".codegraph"
+languages = ["rust", "typescript"]
+max_files = 20000
+max_file_bytes = 1048576
+```
+
+配置优先级：命令行 > 环境变量 > 工作区配置 > 用户配置 > 默认。
+
+### 11.3 上限
+
+| 项 | 默认 | 硬上限 |
+|---|---|---|
+| 单文件字节 | 1 MiB | 8 MiB |
+| 文件数 | 20,000 | 100,000 |
+| 查询深度 | 1/2 | 4 |
+| 查询条数 | 20–50 | 200–500 |
+| MCP 单行 | — | 8 MiB |
+| code_map 预算 | 1200 | 8000 |
+
+## 12. 性能
+
+目标（本机、SSD、release 构建）：
+
+| 场景 | 目标 |
+|---|---|
+| 冷索引（约 20 万行 Rust） | < 3 s |
+| 增量（改 1 个文件） | < 200 ms |
+| `find_symbol` p95 | < 20 ms |
+| `callers`/`impact` p95 | < 50 ms |
+| 常驻内存（20 万行） | < 150 MB |
+
+测量方法：
+
+- 固定一份仓库快照 + 固定机器；
+- 冷索引：删 `.codegraph/` 后 `codegraph index` 三次取中位数；
+- 增量：touch 一个文件后重索引；
+- 查询：每个查询跑 100 次取 p95；
+- 内存：进程 RSS 峰值。
+
+## 13. 安全
+
+- **不执行被索引仓库的代码**：不跑 `cargo`/`npm`/构建脚本/宏；
+- **路径边界**：只索引 root 内文件；拒绝 `..`/符号链接逃逸；Windows 路径归一化；
+- **资源上限**：文件大小/数量、遍历深度、输出条数、单行请求；
+- **panic 隔离**：解析器调用包 `catch_unwind`，单文件失败不拖垮进程（已实现）；
+- **stdio 纪律**：stdout 只写协议，日志走 stderr；避免协议被日志污染；
+- **不信任图文件**：加载时校验 schema、悬空边、字段类型；损坏即拒绝；
+- **无网络**：v0.1 不发起任何出站请求。
+
+## 14. 测试与验收
+
+### 14.1 测试层（当前实现）
+
+- **单测**：图模型、查询排序、解析歧义、增量、并发、存储往返、审计；
+- **解析器夹具**：`codegraph-rust/src/tests.rs` 与 `codegraph-langs/src/tests.rs`，
+  逐条断言节点 ID / 边 / 未解析引用；
+- **端到端平台**：`codegraph-rust/tests/cross_file.rs`、`codegraph-langs/tests/cross_file.rs`
+  在真实目录树上跑 index + link，含"增量结果 = 全量结果"；
+- **差分（已实现）**：`codegraph-rust/tests/differential.rs`
+  1. 定义覆盖：语法树里每个条目都必须有节点（名字 + 行号一致）；
+  2. 调用完整性：语法树里每个自由函数调用都必须落成 `calls` 边或未解析引用；
+  3. 基准图快照：`fixtures/expected_graph.json` 逐行比对，差异按"新增/消失"解释，
+     `CODEGRAPH_RECORD=1` 重录。
+- **精度审计（已实现）**：`codegraph verify` 把边拿回源码核对，输出位置精度与身份
+  可解释率（口径见下）；
+- **端到端**：解析器 + 索引 + 链接在真实目录上跑通，断言"增量结果 == 全量结果"；
+- **性能**：固定快照 + 基线，回归超过 20% 需要说明。
+
+### 14.1.1 精度口径
+
+- **位置精度**：边的 `file:line` 附近（默认 2 行窗口）确实出现目标名。这是对着
+  源码核对的独立真值，能抓出解析器的行号/目标错配。
+- **身份可解释率**：`INFERRED` 边必须能用「名字全图唯一 / 调用点写了限定路径 /
+  调用方 import 了目标文件」之一解释；解释不了说明链接阶段越权猜了。
+- 本仓当前实测：1023 条边，位置精度 100%，身份可解释率 100%
+  （证据分布：extracted 684 / unique_name 270 / qualified 46 / imported 23）。
+
+> 这两项是**可解释性**指标，不是"与外部工具对比的绝对正确率"。P1 出口条件里的
+> "call 边 precision ≥ 90%"按此口径判定；真正的外部对比见 §14.3。
+
+**多语言实测（release 构建，2026-02 本机）**
+
+| 语料 | 文件 | 节点 | 边 | 位置精度 | 身份可解释 | 耗时 |
+|---|---|---|---|---|---|---|
+| 本仓（Rust） | 28 | 641 | 2028 | 100% | 100% | 0.38 s |
+| 真实 Python 工程 | 216 | 1467 | 2569 | 100% | 100% | 0.28 s |
+| 真实 C++ 工程 | 61 | 476 | 710 | 100% | 100% | 0.04 s |
+| 真实 JS 工程 | 75 | 1718 | 5200 | 100% | 100% | 0.33 s |
+| 真实 TS 工程 | 3269 | 20579 | 58341 | 100% | 100% | 1.74 s |
+| 真实 Java 工程 | 521 | 2854 | 7760 | 100% | 100% | 0.18 s |
+| 真实 Go 工程 | 3297 | 22755 | 130462 | 100% | 100% | 3.6 s |
+
+### 14.2 验收（每个 PR）
+
+- [ ] `cargo fmt --all -- --check`
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
+- [ ] `cargo test --workspace`
+- [ ] 新查询/新工具：有单测 + `protocol.md` schema
+- [ ] 失败路径：有明确错误，不 panic
+- [ ] 性能：不超基线 20%
+
+### 14.3 真实价值验证（P1 后）
+
+选 10 个代表性任务（找定义、追调用链、评估改动面、理解模块），对比：
+
+| 指标 | 基线（grep/read） | codegraph | 目标 |
+|---|---|---|---|
+| read/grep 次数 |  |  | −30% |
+| 输入 token |  |  | −20% |
+| 首次定位正确率 |  |  | 不降 |
+| 任务完成时间 |  |  | 不升 |
+
+没有这组数据，不宣称“提升了 agent 效率”。
+
+## 15. 路线图
+
+| 阶段 | 内容 | 退出条件 |
+|---|---|---|
+| P0（当前） | 图模型/查询/存储、node-link 导入、MCP stdio、CLI、文档 | `cargo test` 全绿；MCP 握手/查询可用 |
+| P1（已完成） | Rust tree-sitter 解析器、增量索引、并发解析与取消、call 边精度审计、差分测试 | ✅ 602 文件全量 0.5 s；定义覆盖 100%（差分测试断言）；位置精度 100%、身份可解释率 100% |
+| P2（进行中） | ✅ JS/TS/Python/C++/Java/Go 解析器、✅ 包级导入、✅ 新鲜度闭环（stale/auto-index/watch）、✅ 语言覆盖度；余下：多 root、Streamable HTTP、配置分层 | 六语言真机精度 100%；多 root 与 HTTP 未做 |
+| P3 | 可嵌入 crate、repo map 注入、watcher、更多语言 | 宿主集成测试通过 |
+
+### 15.1 功能完备度（自检）
+
+按"agent 会问什么"逐条对照，全部有实测路径：
+
+| 问题 | 工具/命令 | 状态 |
+|---|---|---|
+| 定义在哪、签名是什么 | `find_symbol` / `query` | ✅ |
+| 一个文件里有什么 | `query <path>` | ✅ |
+| 谁调用它 / 它调用谁 | `callers` / `callees` | ✅ |
+| 改这里会波及什么 | `impact` | ✅ |
+| 这次改了这几个文件，还要看哪些 | `impact <file>...` / `targets: [...]` | ✅ |
+| 仓库长什么样 | `code_map` / `graph_stats` | ✅ |
+| 有没有循环依赖 | `import_cycles` | ✅ |
+| 图还能不能信（是否过期） | `status.stale` + 空结果 `note` | ✅ |
+| 哪些语言没被抽取 | `status.coverage` | ✅ |
+| 索引要不要重建、能不能自动更新 | `--auto-index` / `--watch` | ✅ |
+
+仍未做（都是 P2 基础设施，不是查询能力）：多 root 路由、Streamable HTTP、配置分层、
+发布工程（CI/跨平台验证/版本标签）。
+
+## 16. 开放问题
+
+1. **trait 方法解析**：v1 只按名字 + impl 块匹配；是否需要更精确的 receiver 类型推断？
+2. **宏**：`macro_rules!` 生成的项是否展开？v1 不展开，可能漏边。
+3. ~~**内容 hash**：用 `blake3` 还是 `sha2`？~~ 已定：`codegraph-core` 内置 64 位
+   FNV-1a。它只用于"内容变没变"，碰撞概率与文件规模无关，不值得为此引入加密哈希
+   依赖；若将来要做跨机器缓存共享，再换 `blake3`。
+4. **存储格式**：JSON 便于调试；10 万节点以上是否换二进制（postcard/bincode）？
+5. **多 root 路由**：一个 server 多 root，还是每 root 一个进程？前者省内存，后者隔离好。
+6. **Windows 长路径**：是否需要 `\\?\` 前缀与 260 字符兼容层？
+7. **权限**：只读工具默认放行；索引写 `.codegraph/` 是否算“写操作”？（当前不算，
+   它是宿主元数据。）
+
+## 附录：依赖表
+
+| 依赖 | 用途 | 备注 |
+|---|---|---|
+| `serde`/`serde_json` | 图/清单/协议序列化 | 核心依赖 |
+| `thiserror` | 错误类型 | 核心依赖 |
+| `ignore` | `.gitignore` 感知的文件遍历 | 核心依赖 |
+| `tree-sitter` / `tree-sitter-rust` | Rust 语法树 | 仅 `codegraph-rust` |
+| `tree-sitter-javascript` / `-typescript` / `-python` / `-cpp` / `-java` / `-go` | 其它语言语法树 | 仅 `codegraph-langs` |
+| `clap` | CLI 参数 | 仅 CLI |
+| `tempfile` | 测试临时目录 | 仅 dev |
+
+P1 待新增：`blake3`（增量 hash）。`tree-sitter` 已作为 `codegraph-rust` 的依赖接入，
+核心层不依赖任何语法实现。
