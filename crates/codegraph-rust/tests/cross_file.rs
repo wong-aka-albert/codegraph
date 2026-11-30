@@ -267,3 +267,34 @@ pub struct Config {
     assert_eq!(edge_set(&incremental.graph), edge_set(&full.graph));
     assert!(incremental.graph.validate().is_empty());
 }
+
+#[test]
+fn cross_crate_use_links_to_the_dependency_crate_root() {
+    let (graph, _) = index(&[
+        (
+            "crates/a/src/lib.rs",
+            "use b::Thing;\nuse serde::Serialize;\n",
+        ),
+        ("crates/a/src/only_external.rs", "use serde::Serialize;\n"),
+        ("crates/b/src/lib.rs", "pub struct Thing;\n"),
+        ("crates/b/src/helper.rs", "pub fn help() {}\n"),
+    ]);
+
+    let imports: Vec<(String, String)> = graph
+        .edges()
+        .iter()
+        .filter(|edge| edge.relation == Relation::Imports)
+        .map(|edge| (edge.src.clone(), edge.dst.clone()))
+        .collect();
+
+    assert!(
+        imports.iter().any(
+            |(src, dst)| src == "file:crates/a/src/lib.rs" && dst == "file:crates/b/src/lib.rs"
+        ),
+        "跨 crate 的 use 要连到被依赖 crate 的根文件:{imports:?}"
+    );
+    assert!(
+        imports.iter().all(|(_, dst)| !dst.contains("serde")),
+        "外部库的候选文件不存在,不能产生边:{imports:?}"
+    );
+}

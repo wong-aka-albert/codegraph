@@ -606,7 +606,7 @@ pub fn scan_files(root: &Path, options: &IndexOptions) -> Result<ScanOutcome> {
 }
 
 /// 解析器语义版本:抽取规则变化时 +1,旧清单的 `extractor_version` 不匹配就全量重建。
-pub const EXTRACTOR_VERSION: u32 = 4;
+pub const EXTRACTOR_VERSION: u32 = 5;
 
 /// 构建索引(全量):文件节点 + 每个有解析器的语言分片。
 ///

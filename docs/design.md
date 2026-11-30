@@ -216,6 +216,10 @@ pub struct UnresolvedRef {
 - `contains`：文件→条目、内联 `mod`→条目、类型→方法；`impl` 块不建节点；
 - `imports`：`use` 与 `mod x;` 都落成文件级 `imports` 边；路径按 Rust 模块约定
   映射成候选文件（`a/b.rs`、`a/b/mod.rs`），候选不存在由索引丢弃；
+- 跨 crate 的 `use`（`use bevy_ecs::system::Query;`）：首段当 crate 名，按常见
+  workspace 布局（`crates/<name>/src`、`<name>/src`、`src/<name>`…）给出该 crate 的
+  根文件与模块候选。解析器拿不到仓库布局，多给的候选由索引按“文件是否存在”丢弃，
+  所以外部库（`use serde::…`）不会落边，同 workspace 的 crate 之间才有；
 - 限定名解析纪律(全语言共用):`Type::method()` 的限定段**至少保留一段**,不能退化成
   "当前作用域 + 名字"(否则 `impl App` 里的 `Cell::new()` 会连到 `App::new`);
   尾段对不上任何作用域时只允许靠**导入关系**确认,绝不按名字猜
@@ -230,7 +234,7 @@ pub struct UnresolvedRef {
 - 内建类型过滤是定义感知的（§6.4）：本文件定义了同名类型时引用保留。
 
 不做（v1）：trait 动态派发、泛型实例化、宏展开、glob import 多义消解、
-跨 crate 的 re-export 链、条件编译分支求值。这些都要求“宁可漏，不可错”。
+条件编译分支求值。这些都要求“宁可漏，不可错”。
 
 ### 6.2.1 其它语言（已实现，见 `codegraph-langs`）
 

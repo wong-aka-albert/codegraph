@@ -69,6 +69,26 @@ pub(crate) fn module_files(
             }
             base
         }
+        // 跨 crate:`use bevy_ecs::system::Query` 的首段是另一个 crate 的 crate 名。
+        // 解析器拿不到仓库布局,只能把常见布局下的 crate 根都当候选;
+        // 不存在的候选会在索引合并边时被丢掉,所以这里多给不会产生错边。
+        Some(name) if !name.is_empty() => {
+            let mut rest: Vec<&str> = segments[1..].to_vec();
+            rest.retain(|segment| !segment.is_empty() && *segment != "*");
+            let mut candidates = Vec::new();
+            for root in cross_crate_roots(name) {
+                // crate 根:跨 crate 的 `use` 至少说明"依赖这个 crate"。
+                candidates.extend(module_candidates(&root, &[]));
+                candidates.extend(module_candidates(&root, &rest));
+                if parent_is_candidate && rest.len() > 1 {
+                    candidates.extend(module_candidates(&root, &rest[..rest.len() - 1]));
+                }
+            }
+            candidates.sort();
+            candidates.dedup();
+            candidates.retain(|candidate| candidate != caller);
+            return candidates;
+        }
         _ => return Vec::new(),
     };
     segments.retain(|segment| !segment.is_empty() && *segment != "*");
@@ -86,6 +106,19 @@ pub(crate) fn module_files(
     candidates.dedup();
     candidates.retain(|candidate| candidate != caller);
     candidates
+}
+
+/// 跨 crate 引用时,crate 名对应的几种常见仓库布局。
+///
+/// 候选不存在就由索引丢掉,所以宁可把布局列全。
+fn cross_crate_roots(name: &str) -> Vec<String> {
+    vec![
+        format!("crates/{name}/src"),
+        format!("{name}/src"),
+        format!("src/{name}"),
+        format!("crates/{name}"),
+        name.to_string(),
+    ]
 }
 
 /// `mod foo;` → 同目录下的候选子模块文件。
@@ -249,8 +282,20 @@ mod tests {
     }
 
     #[test]
-    fn external_crates_produce_no_candidates() {
-        assert!(module_files("src/lib.rs", &["serde", "Deserialize"], true).is_empty());
+    fn external_crates_only_produce_workspace_candidates() {
+        // 外部 crate 名会被当成"可能的 workspace crate",给出各种布局下的候选;
+        // 候选文件不存在,由索引丢弃。这里确认候选都落在这几种布局里。
+        let candidates = module_files("src/lib.rs", &["serde", "Deserialize"], true);
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.starts_with("crates/serde/")
+                    || candidate.starts_with("serde/")
+                    || candidate.starts_with("src/serde/")),
+            "跨 crate 候选不能跑到别的目录:{candidates:?}"
+        );
+        assert!(candidates.contains(&"crates/serde/src/lib.rs".to_string()));
+        // `crate::` 在没有 crate 根的文件里仍然解析不出来。
         assert!(module_files("README.md", &["crate", "x"], true).is_empty());
     }
 

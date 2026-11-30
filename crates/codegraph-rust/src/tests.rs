@@ -351,10 +351,39 @@ fn use_and_mod_declarations_become_file_imports() {
 }
 
 #[test]
-fn external_use_paths_produce_no_edges() {
-    let source = "use serde::Deserialize;\nuse std::collections::HashMap;\n";
-    let fragment = fragment("src/lib.rs", source);
-    assert!(fragment.edges.is_empty(), "外部 crate 不产生导入边");
+fn cross_crate_use_points_at_the_dependency_crate_root() {
+    let source = "use serde::Deserialize;\nuse bevy_ecs::system::Query;\n";
+    let fragment = fragment("crates/bevy_app/src/lib.rs", source);
+    let mut imports: Vec<String> = fragment
+        .edges
+        .iter()
+        .filter(|edge| edge.relation == Relation::Imports)
+        .map(|edge| edge.dst.clone())
+        .collect();
+    imports.sort();
+    // `bevy_ecs` 是同级 crate:候选里要有它的 crate 根和模块文件;
+    // `serde` 是外部库,只会有候选,索引阶段因为文件不存在全部丢弃。
+    for expected in [
+        "file:crates/bevy_ecs/src/lib.rs",
+        "file:crates/bevy_ecs/src/system.rs",
+        "file:crates/bevy_ecs/src/system/mod.rs",
+        "file:crates/serde/src/lib.rs",
+    ] {
+        assert!(
+            imports.iter().any(|import| import == expected),
+            "缺少候选 {expected}:{imports:?}"
+        );
+    }
+    assert!(
+        imports.iter().all(|import| {
+            let path = import.strip_prefix("file:").unwrap_or(import);
+            path.starts_with("crates/")
+                || path.starts_with("src/")
+                || path.starts_with("bevy_ecs/")
+                || path.starts_with("serde/")
+        }),
+        "跨 crate 候选不能落到别的目录:{imports:?}"
+    );
 }
 
 #[test]
