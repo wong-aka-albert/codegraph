@@ -538,20 +538,18 @@ pub fn impact_many(
                     site.call_line,
                     site.relation,
                 );
-                if seen.insert(key) {
+                // `limit` 只限制**明细条数**。遍历继续,是为了让"受影响文件"保持
+                // 完整:核心类型动辄上千条入边,按截断后的明细聚合会把影响面
+                // 低估两个数量级(实测 bevy 的 Entity:24 个文件 vs 实际几百个)。
+                if sites.len() < options.limit && seen.insert(key) {
                     sites.push(site);
+                } else if sites.len() >= options.limit {
+                    truncated = true;
                 }
             }
             if visited.insert(other.clone()) {
                 queue.push_back((other.clone(), depth + 1));
             }
-            if sites.len() >= options.limit {
-                truncated = true;
-                break;
-            }
-        }
-        if truncated {
-            break;
         }
         if visited.len() > options.max_visited {
             truncated = true;

@@ -296,6 +296,10 @@ src — 5 files, 30 symbols
 `find_symbol` 只按**文件名**命中（结果里全是 `kind: "file"`）时也会带上未接解析器的提示：
 命中文件名不等于找到了那个类/函数。
 
+`impact` 的 `limit` 只限制**明细条数**（`sites`）。`files` 仍然是完整聚合——核心类型
+动辄上千条入边，按截断后的明细聚合会把影响面低估一两个数量级（实测 bevy 的
+`Entity`：24 个文件 vs 实际 467 个）。
+
 `callers` / `callees` / `impact` 的结果被 `limit` 截断时同样带提示：
 
 ```json

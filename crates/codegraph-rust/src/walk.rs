@@ -248,14 +248,16 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         let self_type = node
             .child_by_field_name("type")
             .and_then(|type_node| type_name(type_node, self.source));
-        let trait_name = node
-            .child_by_field_name("trait")
-            .and_then(|type_node| type_name(type_node, self.source));
+        let trait_node = node.child_by_field_name("trait");
+        let trait_name = trait_node.and_then(|type_node| type_name(type_node, self.source));
         let line = line_of(node);
+        // 实现边的行号取 **trait 名所在行**:跨行的 `impl<...> Trait<...> for X` 里,
+        // impl 起始行上是泛型参数,审计(和读者)在那里找不到 trait 名。
+        let trait_line = trait_node.map_or(line, line_of);
 
         let defined_here = self_type.as_ref().and_then(|name| self.unique_type(name));
         if let (Some(type_id), Some(trait_name)) = (defined_here.clone(), trait_name.as_ref()) {
-            self.push_reference(&type_id, Relation::Implements, trait_name, "", line);
+            self.push_reference(&type_id, Relation::Implements, trait_name, "", trait_line);
         }
 
         let Some(self_type) = self_type else {

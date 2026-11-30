@@ -146,6 +146,24 @@ enum Command {
         #[arg(long, default_value = ".codegraph/graph.json")]
         graph: PathBuf,
     },
+    /// 紧凑的仓库地图:按 crate/顶层目录分组,列文件数与最相关符号。
+    CodeMap {
+        /// 图文件。
+        #[arg(long, default_value = ".codegraph/graph.json")]
+        graph: PathBuf,
+        /// 近似 token 预算;越大分组/符号越多。
+        #[arg(long, default_value_t = 1_200)]
+        budget: usize,
+    },
+    /// 找出导入环(文件级;包级语言按 `contains` 展开)。
+    ImportCycles {
+        /// 图文件。
+        #[arg(long, default_value = ".codegraph/graph.json")]
+        graph: PathBuf,
+        /// 最多输出多少个环。
+        #[arg(long, default_value_t = 20)]
+        max: usize,
+    },
     /// 打印索引/图状态。
     Status {
         /// 图文件。
@@ -248,6 +266,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => impact_cmd(&graph, &targets, depth, limit),
         Command::Cycles { graph, max } => cycles(&graph, max),
         Command::Stats { graph } => stats(&graph),
+        Command::CodeMap { graph, budget } => code_map_cmd(&graph, budget),
+        Command::ImportCycles { graph, max } => import_cycles_cmd(&graph, max),
         Command::Status { graph } => status(&graph),
         Command::Verify {
             graph,
@@ -557,6 +577,35 @@ fn cycles(graph_path: &std::path::Path, max: usize) -> Result<(), Box<dyn std::e
 fn stats(graph_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let graph = load_graph(graph_path)?;
     println!("{}", serde_json::to_string_pretty(&graph.stats())?);
+    Ok(())
+}
+
+fn code_map_cmd(
+    graph_path: &std::path::Path,
+    budget: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let graph = load_graph(graph_path)?;
+    let map = codegraph_core::query::code_map(&graph, budget);
+    println!("{}", map.render());
+    Ok(())
+}
+
+fn import_cycles_cmd(
+    graph_path: &std::path::Path,
+    max: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let graph = load_graph(graph_path)?;
+    let cycles = codegraph_core::query::import_cycles(&graph, max);
+    if cycles.is_empty() {
+        println!("(没有导入环)");
+        return Ok(());
+    }
+    for cycle in &cycles {
+        println!("环({} 个文件):", cycle.files.len());
+        for file in &cycle.files {
+            println!("  {file}");
+        }
+    }
     Ok(())
 }
 

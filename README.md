@@ -55,7 +55,9 @@ codegraph index . --exclude '**/*.min.js' --include build
 
 # Inspect the index
 codegraph stats
-codegraph status          # link counters + per-language coverage + staleness
+codegraph status          # link counters + coverage + staleness + skipped dirs
+codegraph code-map        # compact repo map (crate/dir → hottest symbols)
+codegraph import-cycles   # file-level import cycles
 codegraph query build_index
 codegraph callers build_index --depth 2
 codegraph impact UnresolvedRef --depth 2
