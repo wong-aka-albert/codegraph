@@ -380,10 +380,64 @@ fn cross_crate_use_points_at_the_dependency_crate_root() {
             path.starts_with("crates/")
                 || path.starts_with("src/")
                 || path.starts_with("bevy_ecs/")
+                || path.starts_with("bevy-ecs/")
                 || path.starts_with("serde/")
         }),
         "跨 crate 候选不能落到别的目录:{imports:?}"
     );
+}
+
+#[test]
+fn pub_use_reexports_become_file_imports() {
+    // `pub use` 的 use_declaration 第一个具名子节点是 visibility_modifier,
+    // 按 named_child(0) 取路径会把整条 re-export 静默吞掉——既没有边,也没有
+    // unresolved 记录。re-export 是 crate 拆分后最常见的写法,漏了就整条
+    // crate 依赖在图上消失。
+    let source = "pub use crate::store::Store;\npub use serde::Serialize as Ser;\n";
+    let fragment = fragment("src/lib.rs", source);
+    let mut imports: Vec<String> = fragment
+        .edges
+        .iter()
+        .filter(|edge| edge.relation == Relation::Imports)
+        .map(|edge| edge.dst.clone())
+        .collect();
+    imports.sort();
+    assert!(
+        imports.iter().any(|import| import == "file:src/store.rs"),
+        "`pub use` 没有产生导入边:{imports:?}"
+    );
+    let line = fragment
+        .edges
+        .iter()
+        .filter(|edge| edge.relation == Relation::Imports)
+        .map(|edge| edge.line)
+        .min();
+    assert_eq!(line, Some(1), "导入边要记在 `pub use` 那一行");
+}
+
+#[test]
+fn hyphenated_crate_directories_are_candidates() {
+    // 包名带连字符时 `use` 里写的是下划线,目录名是连字符:
+    // 只按下划线找会一条边都落不下来。
+    let source = "use codegraph_core::graph::Graph;\n";
+    let fragment = fragment("crates/codegraph-rust/src/walk.rs", source);
+    let mut imports: Vec<String> = fragment
+        .edges
+        .iter()
+        .filter(|edge| edge.relation == Relation::Imports)
+        .map(|edge| edge.dst.clone())
+        .collect();
+    imports.sort();
+    for expected in [
+        "file:crates/codegraph-core/src/lib.rs",
+        "file:crates/codegraph-core/src/graph.rs",
+        "file:crates/codegraph-core/src/graph/mod.rs",
+    ] {
+        assert!(
+            imports.iter().any(|import| import == expected),
+            "缺少候选 {expected}:{imports:?}"
+        );
+    }
 }
 
 #[test]

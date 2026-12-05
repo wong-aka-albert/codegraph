@@ -299,7 +299,12 @@ impl<'a, 'tree> Walker<'a, 'tree> {
     fn visit_use(&mut self, node: TsNode<'tree>) {
         let line = line_of(node);
         let mut leaves: Vec<Vec<String>> = Vec::new();
-        if let Some(argument) = node.named_child(0) {
+        // `pub use` 的第一个具名子节点是 `visibility_modifier`,`named_child(0)` 会
+        // 抓到它而不是路径前缀,整条 re-export 就变成空叶子被丢掉。优先读 argument 字段。
+        if let Some(argument) = node
+            .child_by_field_name("argument")
+            .or_else(|| node.named_child(0))
+        {
             let mut prefix = Vec::new();
             self.flatten_use(argument, &mut prefix, &mut leaves);
         }
