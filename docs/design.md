@@ -83,10 +83,15 @@ AI coding agent 每天都在做三类定位：
 | crate | 职责 | 不允许 |
 |---|---|---|
 | `codegraph-cli` | 参数、终端格式化、进程入口 | 分析逻辑、直接读源码 |
+| `codegraph-viz` | 把图文件画成可缩放/拖动的窗口（bevy） | 索引、链接、查询，任何写图的操作 |
 | `codegraph-mcp` | JSON-RPC/MCP、工具调度、图服务 | 图算法、源码解析 |
 | `codegraph-core` | 图模型、索引、查询、存储、抽取接口、跨文件链接 | MCP/CLI/异步运行时/宿主类型 |
 | `codegraph-rust` | Rust 解析器（parser provider） | 图算法、落盘、查询、打印 |
 | `codegraph-langs` | JS/TS/Python/C++/Java/Go 解析器（通用 tree-sitter 引擎 + 语言 spec） | 图算法、落盘、查询、打印 |
+
+`codegraph-viz` 是唯一带图形依赖的 crate（bevy 0.20，要求 rustc ≥ 1.97.1，
+所以整个 workspace 的工具链钉在 1.100.1）。它只读 `graph.json`、只负责画，
+`codegraph viz --level crate|file|symbol` 是它的唯一入口。
 
 ## 5. 数据模型
 
@@ -218,8 +223,10 @@ pub struct UnresolvedRef {
   映射成候选文件（`a/b.rs`、`a/b/mod.rs`），候选不存在由索引丢弃；
 - 跨 crate 的 `use`（`use bevy_ecs::system::Query;`）：首段当 crate 名，按常见
   workspace 布局（`crates/<name>/src`、`<name>/src`、`src/<name>`…）给出该 crate 的
-  根文件与模块候选。解析器拿不到仓库布局，多给的候选由索引按“文件是否存在”丢弃，
-  所以外部库（`use serde::…`）不会落边，同 workspace 的 crate 之间才有；
+  根文件与模块候选。**目录名与 `use` 里的写法可能只差连字符**（包名 `codegraph-core`
+  在 `use` 里写作 `codegraph_core`），所以 `-`/`_` 两种拼法都给。解析器拿不到仓库布局，
+  多给的候选由索引按“文件是否存在”丢弃，所以外部库（`use serde::…`）不会落边，
+  同 workspace 的 crate 之间才有；
 - 限定名解析纪律(全语言共用):`Type::method()` 的限定段**至少保留一段**,不能退化成
   "当前作用域 + 名字"(否则 `impl App` 里的 `Cell::new()` 会连到 `App::new`);
   尾段对不上任何作用域时只允许靠**导入关系**确认,绝不按名字猜

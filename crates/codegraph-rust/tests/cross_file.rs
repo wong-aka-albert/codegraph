@@ -298,3 +298,28 @@ fn cross_crate_use_links_to_the_dependency_crate_root() {
         "外部库的候选文件不存在,不能产生边:{imports:?}"
     );
 }
+
+#[test]
+fn hyphenated_crate_directories_link_across_crates() {
+    // 包名 `crate-b` 在 `use` 里写作 `crate_b`:目录用连字符,引用用下划线。
+    let (graph, _) = index(&[
+        ("crates/crate-a/src/lib.rs", "use crate_b::helper::help;\n"),
+        ("crates/crate-b/src/lib.rs", "pub mod helper;\n"),
+        ("crates/crate-b/src/helper.rs", "pub fn help() {}\n"),
+    ]);
+
+    let imports: Vec<(String, String)> = graph
+        .edges()
+        .iter()
+        .filter(|edge| edge.relation == Relation::Imports)
+        .map(|edge| (edge.src.clone(), edge.dst.clone()))
+        .collect();
+
+    assert!(
+        imports
+            .iter()
+            .any(|(src, dst)| src == "file:crates/crate-a/src/lib.rs"
+                && dst == "file:crates/crate-b/src/helper.rs"),
+        "带连字符的 crate 目录要能解析到模块文件:{imports:?}"
+    );
+}

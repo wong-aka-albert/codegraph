@@ -336,8 +336,9 @@ pub fn search(graph: &Graph, query: &SymbolQuery) -> Vec<SymbolHit> {
 
 /// 把用户输入解析成唯一节点 ID。
 ///
-/// 解析顺序:精确 ID → `file#label`/`file::label` → 文件路径 → 精确 label →
-/// 唯一前缀。任何一步出现多个候选就返回 [`ResolveError::Ambiguous`],绝不猜。
+/// 解析顺序:精确 ID → `Scope::name`/`Scope.name` → `file#name`/`file::name` →
+/// 文件路径 → 精确大小写的名字 → 忽略大小写的名字 → 唯一前缀。
+/// 任何一步出现多个候选就返回 [`ResolveError::Ambiguous`],绝不猜。
 pub fn resolve_target(graph: &Graph, value: &str) -> Result<NodeId, ResolveError> {
     let value = value.trim();
     if value.is_empty() {
@@ -349,14 +350,12 @@ pub fn resolve_target(graph: &Graph, value: &str) -> Result<NodeId, ResolveError
         return Ok(node.id.clone());
     }
 
-    // `pkg.Func` / `Type.method`(Go/Java 的写法):按 `::` 拼回去再按作用域后缀匹配。
-    // agent 看到 `context.NewPagination(...)` 时最自然的输入就是它。
-    if !value.contains("::")
-        && !value.contains('/')
-        && !value.contains('#')
-        && value.matches('.').count() >= 1
+    // `Type::method`(Rust 写法)与 `pkg.Func` / `Type.method`(Go/Java 写法):
+    // 统一按 `::` 拼回去,再做作用域后缀匹配。agent 看到 `context.NewPagination(...)`
+    // 或 `Graph::add_node` 时最自然的输入就是这两种。
+    if !value.contains('/') && !value.contains('#') && (value.contains("::") || value.contains('.'))
     {
-        let qualified = value.replace('.', "::");
+        let qualified = value.trim_start_matches("::").replace('.', "::");
         let suffix = format!("::{qualified}");
         let mut matches: Vec<&Node> = graph
             .nodes()
@@ -410,6 +409,13 @@ pub fn resolve_target(graph: &Graph, value: &str) -> Result<NodeId, ResolveError
         node.kind == NodeKind::File && (node.file == value || node.id == format!("file:{value}"))
     }) {
         return Ok(node.id.clone());
+    }
+
+    // 精确大小写先走一遍:用户敲的 `Graph` 不该被同名的 `graph` 挤成多义。
+    // 只有恰好一条时才认——多条精确同名本来就没有答案,继续往下走能给出完整候选。
+    let exact_case: Vec<&Node> = graph.nodes().filter(|node| node.label == value).collect();
+    if let [only] = exact_case.as_slice() {
+        return Ok(only.id.clone());
     }
 
     let lower = value.to_lowercase();
@@ -1052,6 +1058,64 @@ mod tests {
         ));
         assert!(resolve_target(&graph, "src/lib.rs::run").is_ok());
         assert!(resolve_target(&graph, "src/lib.rs#run").is_ok());
+    }
+
+    #[test]
+    fn resolve_accepts_rust_scope_separator() {
+        let mut graph = sample();
+        graph.add_node(node(
+            "src/lib.rs::Widget",
+            "Widget",
+            NodeKind::Struct,
+            "src/lib.rs",
+            9,
+        ));
+        graph.add_node(node(
+            "src/lib.rs::Widget::new",
+            "new",
+            NodeKind::Method,
+            "src/lib.rs",
+            10,
+        ));
+        // `Type::method` 是 Rust 里最自然的写法,不能只认 `.`。
+        assert_eq!(
+            resolve_target(&graph, "Widget::new").expect("解析失败"),
+            "src/lib.rs::Widget::new"
+        );
+        assert_eq!(
+            resolve_target(&graph, "Widget.new").expect("解析失败"),
+            "src/lib.rs::Widget::new"
+        );
+        // 带文件路径的写法仍然按"文件 + 名字"解析,不会被作用域后缀截胡。
+        assert!(resolve_target(&graph, "src/lib.rs::Widget::new").is_ok());
+    }
+
+    #[test]
+    fn resolve_prefers_the_exact_case() {
+        let mut graph = sample();
+        graph.add_node(node(
+            "src/lib.rs::Widget",
+            "Widget",
+            NodeKind::Struct,
+            "src/lib.rs",
+            9,
+        ));
+        graph.add_node(node(
+            "src/lib.rs::widget",
+            "widget",
+            NodeKind::Function,
+            "src/lib.rs",
+            11,
+        ));
+        // 小写的 `widget` 只是另一个符号,不该让 `Widget` 变成多义。
+        assert_eq!(
+            resolve_target(&graph, "Widget").expect("解析失败"),
+            "src/lib.rs::Widget"
+        );
+        assert_eq!(
+            resolve_target(&graph, "widget").expect("解析失败"),
+            "src/lib.rs::widget"
+        );
     }
 
     #[test]

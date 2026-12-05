@@ -149,18 +149,18 @@ impl Linker {
                     return None;
                 }
                 Narrowed::NoMatch => {
-                    // 尾段对不上任何作用域。分两种情况:
-                    // - 单段(`fmt`、`Box`):就是一个包/类型名,本仓没有这个名字 → 外部符号,
-                    //   按名字猜必然连错(`fmt.Errorf` 连到本仓的 `Errorf`);
-                    // - 多段(`futures::stream`、`crate::foo`):可能是模块路径,用导入关系确认。
-                    if !reference.qualifier.contains("::") {
-                        stats.ambiguous += 1;
-                        return None;
-                    }
+                    // 尾段对不上任何作用域。此时**只允许靠导入关系确认**,并且限定段
+                    // 必须就是那个文件自己的模块名:`paths::go_import_dirs` 里的 `paths`
+                    // 对应 `src/paths.rs`(模块不是类型,不在作用域里)。
+                    // 只要"被 import 覆盖"不够——`fmt::Errorf` 的文件也 import 了别的
+                    // 有 `Errorf` 的文件,那会连错。
                     let narrowed: Vec<&Candidate> = matches
                         .iter()
                         .copied()
-                        .filter(|candidate| imported.covers(&candidate.file))
+                        .filter(|candidate| {
+                            imported.covers(&candidate.file)
+                                && file_module_matches(&candidate.file, &reference.qualifier)
+                        })
                         .collect();
                     if narrowed.len() == 1 {
                         stats.resolved += 1;
@@ -341,6 +341,24 @@ impl Imported<'_> {
                     .is_some_and(|rest| rest.starts_with('/'))
             })
     }
+}
+
+/// 文件自己的模块名是不是这个限定段:`src/paths.rs` → `paths`,
+/// `src/paths/mod.rs` → `paths`,`models/db/log.go` → `db` 或 `log`。
+///
+/// 只看最后两段(文件名、所在目录):模块路径不会再往深处套。
+fn file_module_matches(file: &str, qualifier: &str) -> bool {
+    let name = qualifier.rsplit("::").next().unwrap_or(qualifier);
+    if name.is_empty() {
+        return false;
+    }
+    let stem = file.rsplit_once('.').map_or(file, |(head, _)| head);
+    let mut parts: Vec<&str> = stem.split('/').collect();
+    // `mod.rs` / `index.ts`:模块名取所在目录。
+    if matches!(parts.last(), Some(&"mod") | Some(&"index")) {
+        parts.pop();
+    }
+    parts.iter().rev().take(2).any(|part| *part == name)
 }
 
 fn imported_files<'a>(graph: &'a Graph, file: &str) -> Imported<'a> {
@@ -821,6 +839,45 @@ mod tests {
         let reference = call("src/a.rs::caller", "helper", "crate::c::Agent", "src/a.rs");
         let stats = link_into(&mut graph, &[reference]);
         assert_eq!(stats.resolved, 1);
+    }
+
+    #[test]
+    fn bare_module_qualifier_resolves_through_imports() {
+        let mut graph = base_graph();
+        // `paths` 是模块名,不是类型:作用域尾段对不上,只能靠 `use crate::paths;` 的边确认。
+        graph.add_node(symbol(
+            "src/paths.rs::dir_of",
+            NodeKind::Function,
+            "src/paths.rs",
+            4,
+        ));
+        graph.add_edge(Edge {
+            src: "file:src/a.rs".into(),
+            dst: "file:src/paths.rs".into(),
+            relation: Relation::Imports,
+            confidence: Confidence::Extracted,
+            file: Some("src/a.rs".into()),
+            line: 1,
+        });
+        let reference = call("src/a.rs::caller", "dir_of", "paths", "src/a.rs");
+        let stats = link_into(&mut graph, &[reference]);
+        assert_eq!(stats.resolved, 1);
+    }
+
+    #[test]
+    fn bare_module_qualifier_without_import_stays_unlinked() {
+        let mut graph = base_graph();
+        graph.add_node(symbol(
+            "src/paths.rs::dir_of",
+            NodeKind::Function,
+            "src/paths.rs",
+            4,
+        ));
+        // 没有 imports 边就等于是外部模块(`fmt::write`),按名字连就是猜。
+        let reference = call("src/a.rs::caller", "dir_of", "fmt", "src/a.rs");
+        let stats = link_into(&mut graph, &[reference]);
+        assert_eq!(stats.resolved, 0);
+        assert_eq!(stats.ambiguous, 1);
     }
 
     #[test]

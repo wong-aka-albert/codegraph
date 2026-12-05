@@ -11,6 +11,7 @@
 //! - `import <input>`:导入通用 `{nodes, links}` 图;
 //! - `query <text>` / `callers <symbol>` / `callees <symbol>` / `impact <target>`;
 //! - `cycles` / `stats` / `status` / `verify`;
+//! - `viz`:开窗口把图显示成关系图(crate / file / symbol 三层);
 //! - `mcp`:stdio MCP server(stdout 只写协议帧)。
 
 #![forbid(unsafe_code)]
@@ -28,6 +29,8 @@ use codegraph_core::{
 };
 use codegraph_mcp::{GraphService, McpServer};
 use codegraph_rust::RustExtractor;
+use codegraph_viz::run as run_viz;
+use codegraph_viz::{Level, VizOptions};
 
 /// codegraph:给 AI coding agent 的确定性代码图服务。
 #[derive(Debug, Parser)]
@@ -209,6 +212,19 @@ enum Command {
         #[arg(long)]
         no_gitignore: bool,
     },
+    /// 打开窗口,把图显示成关系图(需要图形环境)。
+    Viz {
+        /// 图文件。
+        #[arg(long, default_value = ".codegraph/graph.json")]
+        graph: PathBuf,
+        /// 画哪一层:crate(默认,看 crate 之间怎么依赖)、file(看文件之间怎么连)、
+        /// symbol(看函数/方法/类型之间谁调谁)。
+        #[arg(long, default_value = "crate")]
+        level: String,
+        /// 截到这张图就退出,不开窗口(调试用)。
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -294,7 +310,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 no_gitignore,
             },
         ),
+        Command::Viz {
+            graph,
+            level,
+            snapshot,
+        } => viz(&graph, &level, snapshot),
     }
+}
+
+/// 开窗口看图。层级名字写错就直接报错,不悄悄退回 crate 级。
+fn viz(
+    graph: &std::path::Path,
+    level: &str,
+    snapshot: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let level = Level::parse(level)
+        .ok_or_else(|| format!("不认识的层级 `{level}`(可选:crate、file、symbol)"))?;
+    run_viz(VizOptions {
+        graph: graph.to_path_buf(),
+        level,
+        snapshot,
+    })
+    .map_err(|error| Box::new(std::io::Error::other(error)) as Box<dyn std::error::Error>)
 }
 
 /// 用户可配的扫描开关:`index` 与 `mcp --auto-index/--watch` 共用同一份。

@@ -111,14 +111,24 @@ pub(crate) fn module_files(
 /// 跨 crate 引用时,crate 名对应的几种常见仓库布局。
 ///
 /// 候选不存在就由索引丢掉,所以宁可把布局列全。
+///
+/// 包名里的 `-` 在 `use` 里写成 `_`(`codegraph-core` → `codegraph_core`),
+/// 两种拼法都要给:只按 `use` 里的写法找,带连字符的 crate 目录永远匹配不上。
 fn cross_crate_roots(name: &str) -> Vec<String> {
-    vec![
-        format!("crates/{name}/src"),
-        format!("{name}/src"),
-        format!("src/{name}"),
-        format!("crates/{name}"),
-        name.to_string(),
-    ]
+    let hyphenated = name.replace('_', "-");
+    let mut roots = Vec::new();
+    for name in [name, hyphenated.as_str()] {
+        roots.extend([
+            format!("crates/{name}/src"),
+            format!("{name}/src"),
+            format!("src/{name}"),
+            format!("crates/{name}"),
+            name.to_string(),
+        ]);
+    }
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 /// `mod foo;` → 同目录下的候选子模块文件。
