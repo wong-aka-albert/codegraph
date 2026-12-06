@@ -18,7 +18,11 @@ pub const SERVER_NAME: &str = "codegraph";
 pub fn initialize_result() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "capabilities": { "tools": {} },
+        "capabilities": {
+            "tools": {},
+            "resources": { "subscribe": false, "listChanged": false },
+            "extensions": { "io.modelcontextprotocol/ui": {} }
+        },
         "serverInfo": {
             "name": SERVER_NAME,
             "version": env!("CARGO_PKG_VERSION"),
@@ -59,6 +63,13 @@ mod tests {
         assert_eq!(result["protocolVersion"], PROTOCOL_VERSION);
         assert!(result["capabilities"]["tools"].is_object());
         assert_eq!(result["serverInfo"]["name"], SERVER_NAME);
+    }
+
+    #[test]
+    fn initialize_declares_mcp_apps_resources() {
+        let result = initialize_result();
+        assert!(result["capabilities"]["resources"].is_object());
+        assert!(result["capabilities"]["extensions"]["io.modelcontextprotocol/ui"].is_object());
     }
 
     #[test]

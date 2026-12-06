@@ -6,11 +6,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["fs"]
+fs = ["dep:ignore"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-ignore = { workspace = true }
+ignore = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

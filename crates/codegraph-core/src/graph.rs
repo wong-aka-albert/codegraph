@@ -256,6 +256,11 @@ pub fn same_scope(
 impl Node {
     /// 构造文件节点。ID 统一用 `file:<相对路径>`。
     pub fn file(rel_path: &str) -> Self {
+        Self::file_with_meta(rel_path, 1, None)
+    }
+
+    /// 构造带真实行数与语言的文件节点；空文件在图上仍占第 1 行。
+    pub fn file_with_meta(rel_path: &str, lines: u32, language: Option<&str>) -> Self {
         let label = rel_path
             .rsplit('/')
             .next()
@@ -267,10 +272,48 @@ impl Node {
             kind: NodeKind::File,
             file: rel_path.to_string(),
             line: 1,
-            end_line: 1,
+            end_line: lines.max(1),
             signature: None,
-            language: None,
+            language: language.map(str::to_string),
         }
+    }
+
+    /// 按路径确定性识别测试代码，不依赖具体语言解析器。
+    pub fn is_test_heuristic(&self) -> bool {
+        let path = self.file.replace('\\', "/");
+        let file_name = path.rsplit('/').next().unwrap_or(path.as_str());
+        let stem = file_name.split('.').next().unwrap_or(file_name);
+        path.split('/')
+            .any(|component| matches!(component, "test" | "tests" | "__tests__"))
+            || matches!(stem, "test" | "tests")
+            || stem.ends_with("_test")
+            || file_name.contains(".test.")
+            || file_name.contains(".spec.")
+    }
+
+    /// 从签名派生可见性；未知或非 Rust 风格签名按私有处理。
+    ///
+    /// 返回 `public`、`restricted` 或 `private`，其中 `pub(crate)`、`pub(super)`
+    /// 等受限可见性统一归为 `restricted`。
+    pub fn visibility_heuristic(&self) -> &'static str {
+        let signature = self.signature.as_deref().unwrap_or("").trim_start();
+        if signature.starts_with("pub(") {
+            "restricted"
+        } else if signature
+            .strip_prefix("pub")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        {
+            "public"
+        } else {
+            "private"
+        }
+    }
+
+    /// 按入口文件和入口函数名派生入口点标志。
+    pub fn is_entry_point_heuristic(&self) -> bool {
+        let file_name = self.file.rsplit('/').next().unwrap_or(self.file.as_str());
+        (self.kind == NodeKind::File && matches!(file_name, "main.rs" | "lib.rs"))
+            || (self.kind == NodeKind::Function && self.label == "main")
     }
 }
 
@@ -552,5 +595,34 @@ mod tests {
         assert_eq!(Relation::from_token("imports_from"), Relation::Imports);
         assert_eq!(Relation::from_token("extends"), Relation::Inherits);
         assert_eq!(Relation::from_token("nope"), Relation::References);
+    }
+
+    #[test]
+    fn file_metadata_and_heuristics_are_deterministic() {
+        let file = Node::file_with_meta("src/lib.rs", 0, Some("rust"));
+        assert_eq!(file.end_line, 1);
+        assert_eq!(file.language.as_deref(), Some("rust"));
+        assert!(file.is_entry_point_heuristic());
+        assert!(!file.is_test_heuristic());
+
+        for path in [
+            "tests/integration.rs",
+            "src/tests.rs",
+            "src/parser_test.rs",
+            "web/__tests__/app.ts",
+            "web/app.test.ts",
+        ] {
+            assert!(Node::file(path).is_test_heuristic(), "未识别 {path}");
+        }
+        assert!(!Node::file("src/latest.rs").is_test_heuristic());
+
+        let mut symbol = node("src/lib.rs::run", NodeKind::Function);
+        assert_eq!(symbol.visibility_heuristic(), "private");
+        symbol.signature = Some("pub fn run()".into());
+        assert_eq!(symbol.visibility_heuristic(), "public");
+        symbol.signature = Some("pub(crate) fn run()".into());
+        assert_eq!(symbol.visibility_heuristic(), "restricted");
+        symbol.label = "main".into();
+        assert!(symbol.is_entry_point_heuristic());
     }
 }

@@ -10,7 +10,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod micro;
 pub mod protocol;
+pub mod resources;
 pub mod server;
 pub mod service;
 pub mod tools;

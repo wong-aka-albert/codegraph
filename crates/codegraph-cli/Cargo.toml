@@ -15,6 +15,6 @@ codegraph-core = { path = "../codegraph-core" }
 codegraph-mcp = { path = "../codegraph-mcp" }
 codegraph-rust = { path = "../codegraph-rust" }
 codegraph-langs = { path = "../codegraph-langs" }
-codegraph-viz = { path = "../codegraph-viz" }
+codegraph-viz-server = { path = "../codegraph-viz-server" }
 clap = { workspace = true }
 serde_json = { workspace = true }

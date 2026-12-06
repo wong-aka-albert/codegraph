@@ -1,0 +1,17 @@
+[package]
+name = "codegraph-viz-server"
+description = "Local read-only HTTP bridge for codegraph views"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+codegraph-core = { path = "../codegraph-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tiny_http = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

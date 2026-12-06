@@ -24,13 +24,17 @@ use std::time::UNIX_EPOCH;
 
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use serde::{Deserialize, Serialize};
 
 use crate::error::{CodeGraphError, Result};
 use crate::extract::{ExtractorRegistry, FileFragment, Language, SourceFile, UnresolvedRef};
 use crate::graph::{Confidence, Edge, Graph, Node, NodeKind, Relation};
-use crate::link::{LinkStats, link_into};
-use crate::store::{GraphFile, display_path, now_ms, write_json_atomic};
+use crate::link::link_into;
+use crate::store::{GraphFile, display_path};
+
+pub use crate::manifest::{
+    EXTRACTOR_VERSION, FileStamp, IndexManifest, IndexState, IndexStats, IndexStatus,
+    LanguageCoverage, LinkSummary, StaleReport,
+};
 
 /// 索引选项。
 #[derive(Debug, Clone)]
@@ -127,45 +131,6 @@ impl Default for IndexOptions {
     }
 }
 
-/// 单文件戳:增量判断的最小依据。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileStamp {
-    /// 文件大小(字节)。
-    pub size: u64,
-    /// 修改时间(毫秒时间戳)。
-    pub mtime_ms: u64,
-    /// 内容戳(FNV-1a 64);空 = 未知(老清单或非代码文件)。
-    #[serde(default)]
-    pub hash: String,
-}
-
-/// 单个语言的抽取覆盖度。
-///
-/// `files` 是这个语言的代码文件数,`extracted` 是真正抽到符号的文件数——两者不等
-/// 说明这个语言还没有解析器,查询结果里的"空"不代表代码里没有。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LanguageCoverage {
-    /// 该语言的代码文件数。
-    pub files: usize,
-    /// 实际抽取到符号的文件数。
-    pub extracted: usize,
-}
-
-/// 本次构建的增量统计。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndexStats {
-    /// 扫描到的文件总数。
-    pub files: usize,
-    /// 重新解析的文件数。
-    pub parsed: usize,
-    /// 复用旧分片的文件数(含因解析失败回退的)。
-    pub reused: usize,
-    /// 上次有、这次已经消失的文件数。
-    pub removed: usize,
-    /// 解析失败(含 panic)的文件数。
-    pub failed: usize,
-}
-
 /// 增量重建的输入:上一次落盘的图与清单。
 #[derive(Debug, Clone, Default)]
 pub struct IndexCache {
@@ -227,121 +192,6 @@ pub struct IndexResult {
     pub manifest: IndexManifest,
     /// 本次参与链接的未解析引用(调用方应随图一起落盘)。
     pub unresolved: Vec<UnresolvedRef>,
-}
-
-/// 链接阶段摘要:进了多少边、丢了多少引用。
-///
-/// 放进清单是为了回答"为什么 callers 结果比我预期少"—多义/无候选是设计上的保守,
-/// 不是 bug。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LinkSummary {
-    /// 落成 `INFERRED` 边的引用数。
-    pub resolved: usize,
-    /// 多义被丢弃的引用数。
-    pub ambiguous: usize,
-    /// 无候选被丢弃的引用数。
-    pub missing: usize,
-    /// 端点不存在的边(已丢弃)。
-    pub pruned_edges: usize,
-}
-
-impl From<LinkStats> for LinkSummary {
-    fn from(stats: LinkStats) -> Self {
-        Self {
-            resolved: stats.resolved,
-            ambiguous: stats.ambiguous,
-            missing: stats.missing,
-            pruned_edges: 0,
-        }
-    }
-}
-
-/// 索引清单。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexManifest {
-    /// schema 版本。
-    pub schema: u32,
-    /// 参与解析的语言(逗号分隔);`none` = 只产文件节点。
-    pub extractor: String,
-    /// 解析器语义版本(与 [`EXTRACTOR_VERSION`] 不一致就全量重建)。
-    #[serde(default)]
-    pub extractor_version: u32,
-    /// workspace 根(展示路径)。
-    pub root: String,
-    /// 生成时间(毫秒时间戳)。
-    pub generated_at_ms: u64,
-    /// 文件 → 戳。
-    pub files: BTreeMap<String, FileStamp>,
-    /// 链接阶段摘要(旧清单缺失时为默认值)。
-    #[serde(default)]
-    pub link: LinkSummary,
-    /// 本次构建的增量统计(旧清单缺失时为默认值)。
-    #[serde(default)]
-    pub stats: IndexStats,
-    /// 按语言的抽取覆盖度。
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub coverage: BTreeMap<String, LanguageCoverage>,
-    /// 非致命警告。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-    /// 本次构建按排除规则整目录剪掉的目录(排序稳定)。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pruned_dirs: Vec<String>,
-    /// 按证据保留下来的目录(原本会被目录名规则剪掉)。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub kept_dirs: Vec<String>,
-    /// 被排除模式忽略的单个文件数。
-    #[serde(default)]
-    pub excluded_files: usize,
-    /// 被隐藏项或 `.gitignore` 跳过、但因为被 git 跟踪而救回来的文件数。
-    #[serde(default)]
-    pub restored_files: usize,
-}
-
-impl IndexManifest {
-    /// 新建空清单。
-    pub fn new(root: &Path, extractor: impl Into<String>) -> Self {
-        Self {
-            schema: crate::store::SCHEMA_VERSION,
-            extractor: extractor.into(),
-            extractor_version: EXTRACTOR_VERSION,
-            root: display_path(root),
-            generated_at_ms: now_ms(),
-            files: BTreeMap::new(),
-            link: LinkSummary::default(),
-            stats: IndexStats::default(),
-            coverage: BTreeMap::new(),
-            pruned_dirs: Vec::new(),
-            kept_dirs: Vec::new(),
-            excluded_files: 0,
-            restored_files: 0,
-            warnings: Vec::new(),
-        }
-    }
-
-    /// 从磁盘加载。
-    pub fn load(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)?;
-        let manifest: Self = serde_json::from_str(&text)?;
-        if manifest.schema != crate::store::SCHEMA_VERSION {
-            return Err(CodeGraphError::Unsupported(format!(
-                "清单 schema {} 与本版本 {} 不一致",
-                manifest.schema,
-                crate::store::SCHEMA_VERSION
-            )));
-        }
-        Ok(manifest)
-    }
-
-    /// 原子写盘。
-    pub fn save_atomic(&self, path: &Path) -> Result<()> {
-        write_json_atomic(path, self)
-    }
-
-    /// 文件数。
-    pub fn file_count(&self) -> usize {
-        self.files.len()
-    }
 }
 
 /// 文件发现结果。
@@ -605,9 +455,6 @@ pub fn scan_files(root: &Path, options: &IndexOptions) -> Result<ScanOutcome> {
     Ok(outcome)
 }
 
-/// 解析器语义版本:抽取规则变化时 +1,旧清单的 `extractor_version` 不匹配就全量重建。
-pub const EXTRACTOR_VERSION: u32 = 6;
-
 /// 构建索引(全量):文件节点 + 每个有解析器的语言分片。
 ///
 /// 返回图与清单;非致命问题写进 `manifest.warnings`,不会中断整个索引。
@@ -790,7 +637,16 @@ pub fn build_index_cached(
     // 第二段:先放全部节点(链接阶段需要完整的名字表),再放端点齐全的边。
     let mut graph = Graph::new();
     for relative in &files {
-        graph.add_node(Node::file(relative));
+        // 文件节点始终由本次清单(必要时回退旧戳)构造，不能因分片复用丢失 LOC。
+        let stamp = manifest
+            .files
+            .get(relative)
+            .or_else(|| old_stamps.and_then(|stamps| stamps.get(relative)));
+        let lines = stamp.map_or(1, |stamp| stamp.lines);
+        let language = Language::from_path(relative)
+            .map(|language| language.as_str())
+            .or_else(|| Language::code_tag(relative));
+        graph.add_node(Node::file_with_meta(relative, lines, language));
     }
     if let Some(old_graph) = old_graph {
         for node in &old_graph.nodes {
@@ -1063,10 +919,11 @@ fn process_file(
         .unwrap_or(0);
     let previous = old_stamps.and_then(|stamps| stamps.get(relative));
 
-    // 元数据没变:连文件都不读,直接用旧分片。
+    // 元数据没变且已有 LOC:连文件都不读,直接用旧分片。旧清单缺 LOC 时读一次补齐。
     if let Some(previous) = previous
         && previous.size == size
         && previous.mtime_ms == mtime_ms
+        && previous.lines > 0
     {
         return FileOutcome::Reused {
             relative: relative.to_string(),
@@ -1074,10 +931,41 @@ fn process_file(
         };
     }
 
+    let (source, lossy) = match read_source(path) {
+        Ok(source) => source,
+        Err(error) => {
+            return FileOutcome::Failed {
+                relative: relative.to_string(),
+                warning: format!("{relative}: 读取失败: {error}"),
+            };
+        }
+    };
+    // LOC 必须与内容戳来自同一次 read_source，避免为算行数二次读盘。
+    let lines = u32::try_from(source.lines().count()).unwrap_or(u32::MAX);
+    let hash = content_hash(source.as_bytes());
+
+    // 内容没变(mtime 抖动/回拨):跳过解析,只更新戳；行数沿用本次读取的结果。
+    if let Some(previous) = previous
+        && !previous.hash.is_empty()
+        && previous.size == size
+        && previous.hash == hash
+    {
+        return FileOutcome::Reused {
+            relative: relative.to_string(),
+            stamp: FileStamp {
+                size,
+                mtime_ms,
+                hash,
+                lines,
+            },
+        };
+    }
+
     let stamp = FileStamp {
         size,
         mtime_ms,
-        hash: String::new(),
+        hash,
+        lines,
     };
     let Some(language) = Language::from_path(relative) else {
         return FileOutcome::Unparsed {
@@ -1092,33 +980,6 @@ fn process_file(
         };
     };
 
-    let (source, lossy) = match read_source(path) {
-        Ok(source) => source,
-        Err(error) => {
-            return FileOutcome::Failed {
-                relative: relative.to_string(),
-                warning: format!("{relative}: 读取失败: {error}"),
-            };
-        }
-    };
-    let hash = content_hash(source.as_bytes());
-
-    // 内容没变(mtime 抖动/回拨):跳过解析,只更新戳。
-    if let Some(previous) = previous
-        && !previous.hash.is_empty()
-        && previous.size == size
-        && previous.hash == hash
-    {
-        return FileOutcome::Reused {
-            relative: relative.to_string(),
-            stamp: FileStamp {
-                size,
-                mtime_ms,
-                hash,
-            },
-        };
-    }
-
     if cancel.is_some_and(CancelToken::is_cancelled) {
         return FileOutcome::Cancelled;
     }
@@ -1132,11 +993,7 @@ fn process_file(
     match outcome {
         Ok(Ok(fragment)) => FileOutcome::Parsed {
             relative: relative.to_string(),
-            stamp: FileStamp {
-                size,
-                mtime_ms,
-                hash,
-            },
+            stamp,
             fragment,
             lossy,
         },
@@ -1269,25 +1126,6 @@ fn content_hash(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-/// 过期检测结果:清单里的戳 vs 磁盘现状(只比戳,不读内容)。
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StaleReport {
-    /// 索引后被改过或新增的代码文件数。
-    pub changed: usize,
-    /// 索引里有、磁盘上已经没有的代码文件数。
-    pub removed: usize,
-    /// 样例(最多 5 条),方便人直接去看。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sample: Vec<String>,
-}
-
-impl StaleReport {
-    /// 是否有文件口径变化。
-    pub fn is_stale(&self) -> bool {
-        self.changed + self.removed > 0
-    }
-}
-
 /// 对比清单与磁盘:索引之后哪些代码文件变了。
 ///
 /// 只比 `size` + `mtime`(不读内容),用于回答"这张图还能不能信"。
@@ -1334,148 +1172,6 @@ pub fn detect_stale(
         .filter(|file| !seen.contains(file.as_str()))
         .count();
     Ok(report)
-}
-
-/// 索引状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IndexState {
-    /// 索引可用。
-    Ready,
-    /// 索引文件缺失。
-    Missing,
-    /// 上次构建失败。
-    Failed,
-}
-
-/// 给 MCP `status` 工具用的状态快照。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexStatus {
-    /// 状态。
-    pub state: IndexState,
-    /// workspace 根(展示路径)。
-    pub root: String,
-    /// 文件数。
-    pub files: usize,
-    /// 节点数。
-    pub nodes: usize,
-    /// 边数。
-    pub edges: usize,
-    /// 生成时间(毫秒时间戳;0 = 未知)。
-    pub generated_at_ms: u64,
-    /// 参与解析的语言。
-    pub extractor: String,
-    /// 链接阶段摘要(边是怎么来的、丢了多少引用)。
-    #[serde(default)]
-    pub link: LinkSummary,
-    /// 上次构建的增量统计(重解析/复用/删除/失败)。
-    #[serde(default)]
-    pub stats: IndexStats,
-    /// 按语言的抽取覆盖度。
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub coverage: BTreeMap<String, LanguageCoverage>,
-    /// 索引之后源码又变了多少(由服务层填充;`None` = 没检查)。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stale: Option<StaleReport>,
-    /// 非致命警告。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-    /// 上次构建按排除规则整目录剪掉的目录(排序稳定)。
-    ///
-    /// 空 = 没有被剪掉的目录,或者清单是旧版本写的。查询结果为空时,这一项是
-    /// 区分"代码里没有"和"根本没扫"的直接证据之一。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pruned_dirs: Vec<String>,
-    /// 按证据保留下来的目录(原本会被目录名规则剪掉)。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub kept_dirs: Vec<String>,
-    /// 被排除模式忽略的单个文件数。
-    #[serde(default)]
-    pub excluded_files: usize,
-    /// 被隐藏项或 `.gitignore` 跳过、但因为被 git 跟踪而救回来的文件数。
-    #[serde(default)]
-    pub restored_files: usize,
-}
-
-impl IndexStatus {
-    /// 从图和清单组装状态。
-    pub fn from_parts(graph: &Graph, manifest: Option<&IndexManifest>) -> Self {
-        let stats = graph.stats();
-        Self {
-            state: IndexState::Ready,
-            root: manifest
-                .map(|manifest| manifest.root.clone())
-                .unwrap_or_default(),
-            files: stats.files,
-            nodes: stats.nodes,
-            edges: stats.edges,
-            generated_at_ms: manifest.map_or(0, |manifest| manifest.generated_at_ms),
-            extractor: manifest
-                .map(|manifest| manifest.extractor.clone())
-                .unwrap_or_else(|| "unknown".into()),
-            link: manifest.map(|manifest| manifest.link).unwrap_or_default(),
-            stats: manifest.map(|manifest| manifest.stats).unwrap_or_default(),
-            coverage: manifest
-                .map(|manifest| manifest.coverage.clone())
-                .unwrap_or_default(),
-            stale: None,
-            warnings: manifest
-                .map(|manifest| manifest.warnings.clone())
-                .unwrap_or_default(),
-            pruned_dirs: manifest
-                .map(|manifest| manifest.pruned_dirs.clone())
-                .unwrap_or_default(),
-            kept_dirs: manifest
-                .map(|manifest| manifest.kept_dirs.clone())
-                .unwrap_or_default(),
-            excluded_files: manifest.map_or(0, |manifest| manifest.excluded_files),
-            restored_files: manifest.map_or(0, |manifest| manifest.restored_files),
-        }
-    }
-
-    /// 加载失败状态:server 仍能起来,工具调用返回明确错误(§10.2 失败可降级)。
-    pub fn failed(root: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            state: IndexState::Failed,
-            root: root.into(),
-            files: 0,
-            nodes: 0,
-            edges: 0,
-            generated_at_ms: 0,
-            extractor: "none".into(),
-            link: LinkSummary::default(),
-            stats: IndexStats::default(),
-            coverage: BTreeMap::new(),
-            stale: None,
-            warnings: vec![message.into()],
-            pruned_dirs: Vec::new(),
-            kept_dirs: Vec::new(),
-            excluded_files: 0,
-            restored_files: 0,
-        }
-    }
-
-    /// 缺失状态。
-    pub fn missing(root: impl Into<String>) -> Self {
-        Self {
-            state: IndexState::Missing,
-            root: root.into(),
-            files: 0,
-            nodes: 0,
-            edges: 0,
-            generated_at_ms: 0,
-            extractor: "none".into(),
-            link: LinkSummary::default(),
-            stats: IndexStats::default(),
-            coverage: BTreeMap::new(),
-            stale: None,
-            warnings: Vec::new(),
-            pruned_dirs: Vec::new(),
-            kept_dirs: Vec::new(),
-            excluded_files: 0,
-            restored_files: 0,
-        }
-    }
 }
 
 /// 合成排除匹配器:`--exclude` 模式 + `<root>/.codegraphignore`。
@@ -2036,6 +1732,29 @@ mod tests {
         let loaded = IndexManifest::load(&path).unwrap();
         assert_eq!(loaded.root, manifest.root);
     }
+
+    #[test]
+    fn old_manifest_without_lines_deserializes() {
+        let dir = fixture();
+        let path = dir.path().join("old-manifest.json");
+        fs::write(
+            &path,
+            r#"{
+                "schema": 1,
+                "extractor": "none",
+                "root": "old-root",
+                "generated_at_ms": 0,
+                "files": {
+                    "src/lib.rs": { "size": 12, "mtime_ms": 34 }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = IndexManifest::load(&path).unwrap();
+        assert_eq!(loaded.files["src/lib.rs"].lines, 0);
+        assert_eq!(loaded.schema, crate::store::SCHEMA_VERSION);
+    }
     // ---- 增量重建 ---------------------------------------------------------
 
     /// 把一次构建的产物包成下一次构建的缓存。
@@ -2203,6 +1922,46 @@ mod tests {
         assert_eq!(second.manifest.stats.reused, 2);
         assert!(second.graph.node("src/b.rs::b").is_none());
         assert!(second.graph.node("src/b.rs::renamed").is_some());
+    }
+
+    #[test]
+    fn file_loc_survives_incremental_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.rs"), "fn a\n// a2\n// a3\n").unwrap();
+        fs::write(dir.path().join("src/b.rs"), "fn b\n// b2\n").unwrap();
+        let registry = registry_of(Scripted);
+        let first = build_index_cached(
+            dir.path(),
+            &IndexOptions::default(),
+            &registry,
+            &IndexCache::default(),
+        )
+        .unwrap();
+
+        fn file_node<'a>(graph: &'a Graph, path: &str) -> &'a Node {
+            graph.node(&format!("file:{path}")).unwrap()
+        }
+        assert_eq!(file_node(&first.graph, "src/a.rs").end_line, 3);
+        assert_eq!(file_node(&first.graph, "src/b.rs").end_line, 2);
+        assert_eq!(
+            file_node(&first.graph, "src/a.rs").language.as_deref(),
+            Some("rust")
+        );
+        assert_eq!(first.manifest.files["src/a.rs"].lines, 3);
+        assert_eq!(first.manifest.files["src/b.rs"].lines, 2);
+
+        fs::write(dir.path().join("src/b.rs"), "fn b\n// b2\ncall a\n// b4\n").unwrap();
+        let cache = cache_of(&first, dir.path());
+        let second =
+            build_index_cached(dir.path(), &IndexOptions::default(), &registry, &cache).unwrap();
+
+        assert_eq!(second.manifest.stats.parsed, 1);
+        assert_eq!(second.manifest.stats.reused, 1);
+        assert_eq!(file_node(&second.graph, "src/a.rs").end_line, 3);
+        assert_eq!(file_node(&second.graph, "src/b.rs").end_line, 4);
+        assert_eq!(second.manifest.files["src/a.rs"].lines, 3);
+        assert_eq!(second.manifest.files["src/b.rs"].lines, 4);
     }
 
     #[test]

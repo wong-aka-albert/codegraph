@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use codegraph_core::{
     DEFAULT_IMPACT_RELATIONS, Graph, NodeKind, QueryOptions, Relation, ResolveError, SymbolQuery,
-    callees, callers, code_map, impact_many, import_cycles, resolve_target, search,
+    callees, callers, code_map, impact_many, import_cycles, resolve_target, search, trace_paths,
 };
 use serde_json::{Value, json};
 
+use crate::micro;
 use crate::protocol;
 use crate::service::GraphService;
 
@@ -66,7 +67,7 @@ impl std::fmt::Display for ToolError {
 
 /// `tools/list` 的 result 里的 `tools` 数组。
 pub fn definitions() -> Value {
-    json!([
+    let mut definitions = json!([
         {
             "name": "find_symbol",
             "description": "按符号名/ID/文件路径查找定义。知道符号名时优先于 grep;找任意文本/注释用 grep。返回 JSON {hits:[{id,label,kind,file,line,end_line,signature,score}]}。",
@@ -104,6 +105,25 @@ pub fn definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 30 }
                 },
                 "required": ["symbol"]
+            }
+        },
+        {
+            "name": "trace_path",
+            "description": "追踪起点到终点的有向简单路径，最短路径优先；返回预算化路径子图，每条边保留 confidence 与 file:line。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string", "description": "起点符号名、节点 ID 或文件路径" },
+                    "to": { "type": "string", "description": "终点符号名、节点 ID 或文件路径" },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 4, "default": 4 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+                    "relations": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选:只走这些关系；缺省为 calls"
+                    }
+                },
+                "required": ["from", "to"]
             }
         },
         {
@@ -165,7 +185,16 @@ pub fn definitions() -> Value {
             "description": "从磁盘重新加载图文件(重新 index 后调用)。",
             "inputSchema": { "type": "object", "properties": {} }
         }
-    ])
+    ]);
+    for tool in definitions.as_array_mut().into_iter().flatten() {
+        let name = tool["name"].as_str().unwrap_or_default();
+        if micro::UI_TOOLS.contains(&name)
+            && let Some(object) = tool.as_object_mut()
+        {
+            object.insert("_meta".into(), micro::definition_meta());
+        }
+    }
+    definitions
 }
 
 /// 调度一次工具调用。
@@ -176,6 +205,7 @@ pub fn call(service: &GraphService, name: &str, args: &Value) -> Result<Value, T
         "find_symbol" => find_symbol(service, args),
         "callers" => walk_tool(service, args, WalkDirection::Callers),
         "callees" => walk_tool(service, args, WalkDirection::Callees),
+        "trace_path" => trace_path_tool(service, args),
         "impact" => impact_tool(service, args),
         "code_map" => code_map_tool(service, args),
         "graph_stats" => graph_stats_tool(service),
@@ -345,7 +375,56 @@ fn walk_tool(
             )],
         );
     }
-    Ok(json_text(result))
+    Ok(ui_json_text(
+        match direction {
+            WalkDirection::Callers => "callers",
+            WalkDirection::Callees => "callees",
+        },
+        args,
+        &graph,
+        &result,
+    ))
+}
+
+fn trace_path_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let from = required_str(args, "from")?;
+    let to = required_str(args, "to")?;
+    let depth = optional_usize(args, "depth", 4).clamp(1, 4);
+    let limit = optional_usize(args, "limit", 50).clamp(1, 200);
+    let relations = match args.get("relations") {
+        None | Some(Value::Null) => vec![Relation::Calls],
+        Some(Value::Array(values)) if values.is_empty() => vec![Relation::Calls],
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(Relation::from_token)
+                    .ok_or_else(|| ToolError::invalid("relations 必须是字符串数组"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(ToolError::invalid("relations 必须是字符串数组")),
+    };
+    let graph = graph(service)?;
+    // 两端都走统一解析器；多义时原样透出 AMBIGUOUS 候选，绝不按同名猜测。
+    let from = resolve(&graph, from)?;
+    let to = resolve(&graph, to)?;
+    let traced = trace_paths(
+        &graph,
+        &from,
+        &to,
+        &relations,
+        &QueryOptions {
+            depth,
+            limit,
+            ..Default::default()
+        },
+    );
+    let mut value = json!(traced);
+    if value["paths"].as_array().is_some_and(Vec::is_empty) {
+        add_notes(&mut value, &hints(service, false));
+    }
+    Ok(ui_json_text("trace_path", args, &graph, &value))
 }
 
 fn impact_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
@@ -408,14 +487,21 @@ fn impact_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError>
             )],
         );
     }
-    Ok(json_text(value))
+    Ok(ui_json_text("impact", args, &graph, &value))
 }
 
 fn code_map_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
     let budget = optional_usize(args, "budget", 1_200);
     let graph = graph(service)?;
     let map = code_map(&graph, budget);
-    Ok(protocol::text_result(map.render(), false))
+    let value = serde_json::to_value(&map).map_err(ToolError::internal)?;
+    Ok(micro::attach_text(
+        "code_map",
+        args,
+        &graph,
+        &value,
+        map.render(),
+    ))
 }
 
 fn graph_stats_tool(service: &GraphService) -> Result<Value, ToolError> {
@@ -459,6 +545,11 @@ fn resolve(graph: &Graph, value: &str) -> Result<String, ToolError> {
 fn json_text(value: Value) -> Value {
     let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
     protocol::text_result(text, false)
+}
+
+fn ui_json_text(name: &str, args: &Value, graph: &Graph, value: &Value) -> Value {
+    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into());
+    micro::attach_text(name, args, graph, value, text)
 }
 
 fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
@@ -573,8 +664,35 @@ mod tests {
             .collect();
         assert!(names.contains(&"find_symbol"));
         assert!(names.contains(&"callers"));
+        assert!(names.contains(&"trace_path"));
         assert!(names.contains(&"impact"));
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
+    }
+
+    #[test]
+    fn mcp_app_tools_declare_resource_and_bounded_structured_results() {
+        let tools = definitions();
+        for tool in tools.as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap_or_default();
+            assert_eq!(
+                tool["_meta"]["ui"]["resourceUri"].as_str().is_some(),
+                micro::UI_TOOLS.contains(&name),
+                "unexpected UI metadata on {name}"
+            );
+        }
+        let result = call(&service(), "callers", &json!({"symbol":"run"})).unwrap();
+        assert!(text(&result).contains("\"sites\""));
+        assert_eq!(result["structuredContent"]["kind"], "callers");
+        assert!(
+            result["structuredContent"]["nodes"]
+                .as_array()
+                .map(Vec::len)
+                .is_some_and(|len| len <= 20)
+        );
+        assert_eq!(
+            result["_meta"]["ui"]["resourceUri"],
+            crate::resources::MICRO_VIEW_URI
+        );
     }
 
     #[test]
@@ -591,6 +709,44 @@ mod tests {
         let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
         assert_eq!(parsed["sites"][0]["label"], "main");
         assert_eq!(parsed["sites"][0]["call_line"], 2);
+    }
+
+    #[test]
+    fn trace_path_returns_located_edges_and_rejects_unknown_arguments() {
+        let result = call(
+            &service(),
+            "trace_path",
+            &json!({ "from": "main", "to": "run", "depth": 2 }),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["reachable"], true);
+        assert_eq!(parsed["paths"][0][0], "src/lib.rs::main");
+        assert_eq!(parsed["paths"][0][1], "src/lib.rs::run");
+        assert_eq!(parsed["edges"][0]["file"], "src/lib.rs");
+        assert_eq!(parsed["edges"][0]["line"], 2);
+        assert_eq!(parsed["edges"][0]["confidence"], "EXTRACTED");
+
+        let error = call(
+            &service(),
+            "trace_path",
+            &json!({ "from": "main", "to": "run", "symbol": "run" }),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn trace_path_preserves_ambiguous_candidates() {
+        let error = call(
+            &service(),
+            "trace_path",
+            &json!({ "from": "r", "to": "run" }),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "AMBIGUOUS");
+        assert!(error.message.contains("src/lib.rs:3"));
+        assert!(error.message.contains("src/lib.rs:8"));
     }
 
     #[test]

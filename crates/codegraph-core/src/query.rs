@@ -1,21 +1,23 @@
-//! 查询:符号搜索、目标解析、调用者/被调用者、影响面、代码地图、导入环。
+//! 查询:符号搜索、目标解析、调用者/被调用者、路径、上下文、影响面、代码地图、导入环。
 //!
 //! 本文件包含:
 //! - [`QueryOptions`]/[`SymbolQuery`] —查询预算与符号检索条件;
 //! - [`SymbolHit`]/[`ResolveError`] —检索结果与"不猜"的解析错误;
 //! - [`CallSite`] —带源码位置的调用/被调用点;
+//! - [`PathSubgraph`]/[`PathEdge`] —两点间的预算化路径子图;
+//! - [`SymbolContext`]/[`ContextNode`] —带父作用域和度数的三栏符号上下文;
 //! - [`Impact`]/[`ImpactFile`] —反向影响面;
 //! - [`CodeMap`]/[`CodeMapGroup`]/[`CodeMapEntry`] —仓库地图;
 //! - [`CycleGroup`] —文件级导入环;
 //! - 纯函数:[`search`]、[`resolve_target`]、[`callers`]、[`callees`]、
-//!   [`impact`]、[`code_map`]、[`import_cycles`]。
+//!   [`trace_paths`]、[`symbol_context`]、[`impact`]、[`code_map`]、[`import_cycles`]。
 //!
 //! 纪律:
 //! - 结果是确定性的:所有列表都有稳定的二级排序;
 //! - 歧义不猜:解析不到唯一目标就返回候选,由调用方决定;
 //! - 任何结果都带 `file:line`,方便模型回到源码核实。
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -152,6 +154,112 @@ pub struct CallSite {
     pub confidence: Confidence,
     /// 距离目标几跳。
     pub depth: usize,
+}
+
+/// 路径或上下文里的一条边，完整保留关系、置信度与源码位置。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PathEdge {
+    /// 起点节点 ID。
+    pub src: NodeId,
+    /// 终点节点 ID。
+    pub dst: NodeId,
+    /// 关系。
+    pub relation: Relation,
+    /// 置信度。
+    pub confidence: Confidence,
+    /// 引用所在文件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// 引用所在行（0 = 未知）。
+    pub line: u32,
+}
+
+impl PathEdge {
+    pub(crate) fn from_edge(edge: &Edge) -> Self {
+        Self {
+            src: edge.src.clone(),
+            dst: edge.dst.clone(),
+            relation: edge.relation,
+            confidence: edge.confidence,
+            file: edge.file.clone(),
+            line: edge.line,
+        }
+    }
+}
+
+/// 两点之间的预算化路径子图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathSubgraph {
+    /// 解析后的起点。
+    pub from: NodeId,
+    /// 解析后的终点。
+    pub to: NodeId,
+    /// 是否至少找到一条路径。
+    pub reachable: bool,
+    /// 简单路径（节点 ID 列表），按跳数、完整节点 ID 序列排序。
+    pub paths: Vec<Vec<NodeId>>,
+    /// 路径涉及的节点，按 ID 排序。
+    pub nodes: Vec<Node>,
+    /// 路径涉及的原始边；同一节点对的多条位置证据都会保留。
+    pub edges: Vec<PathEdge>,
+    /// 是否达到路径数或访问预算。
+    pub truncated: bool,
+}
+
+/// 上下文节点所在栏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSide {
+    /// 指向焦点的入向上下文。
+    Inbound,
+    /// 焦点自身。
+    Focus,
+    /// 焦点指向的出向上下文。
+    Outbound,
+}
+
+/// 蝴蝶流/符号上下文里的富节点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextNode {
+    /// 节点 ID。
+    pub id: NodeId,
+    /// 展示名。
+    pub label: String,
+    /// 节点种类。
+    pub kind: NodeKind,
+    /// 所在文件。
+    pub file: String,
+    /// 定义起止行。
+    pub line: u32,
+    /// 定义结束行。
+    pub end_line: u32,
+    /// 签名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// 最近的作用域（不含文件前缀），自由函数可为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_scope: Option<String>,
+    /// 全图入度与出度。
+    pub in_degree: usize,
+    /// 全图出度。
+    pub out_degree: usize,
+    /// 所属栏。
+    pub side: ContextSide,
+    /// 距焦点跳数；焦点为 0。
+    pub depth: usize,
+}
+
+/// 以目标为中心的双向符号上下文。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolContext {
+    /// 焦点节点 ID。
+    pub target: NodeId,
+    /// 三栏节点，按栏、深度、ID 稳定排序。
+    pub nodes: Vec<ContextNode>,
+    /// 选中节点之间的原始边。
+    pub edges: Vec<PathEdge>,
+    /// 是否达到节点数或访问预算。
+    pub truncated: bool,
 }
 
 /// 一个受影响文件。
@@ -626,6 +734,7 @@ pub fn code_map(graph: &Graph, budget_tokens: usize) -> CodeMap {
                     .then_with(|| left.1.label.cmp(&right.1.label))
                     .then_with(|| left.1.file.cmp(&right.1.file))
                     .then_with(|| left.1.line.cmp(&right.1.line))
+                    .then_with(|| left.1.id.cmp(&right.1.id))
             });
             accumulator.top.truncate(top_per_group);
             CodeMapGroup {
@@ -753,6 +862,335 @@ pub fn import_cycles(graph: &Graph, max_cycles: usize) -> Vec<CycleGroup> {
     groups
 }
 
+/// 追踪 `from → to` 的简单路径；BFS 保证最短路径优先，逐路径去环避免死循环。
+///
+/// `options.limit` 限制路径数，`max_visited` 限制已发现的路径状态数。两者都会设置
+/// `truncated`；不可达或端点不存在返回空 `paths`，不是错误。`relations` 为空时不沿边扩展。
+pub fn trace_paths(
+    graph: &Graph,
+    from: &NodeId,
+    to: &NodeId,
+    relations: &[Relation],
+    options: &QueryOptions,
+) -> PathSubgraph {
+    let options = options.clamped();
+    let mut result = PathSubgraph {
+        from: from.clone(),
+        to: to.clone(),
+        reachable: false,
+        paths: Vec::new(),
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        truncated: false,
+    };
+    if graph.node(from).is_none() || graph.node(to).is_none() {
+        return result;
+    }
+    if from == to {
+        result.reachable = true;
+        result.paths.push(vec![from.clone()]);
+        if let Some(node) = graph.node(from) {
+            result.nodes.push(node.clone());
+        }
+        return result;
+    }
+
+    let allowed: HashSet<Relation> = relations.iter().copied().collect();
+    let mut adjacency: BTreeMap<&str, Vec<&Edge>> = BTreeMap::new();
+    for edge in graph
+        .edges()
+        .iter()
+        .filter(|edge| allowed.contains(&edge.relation))
+    {
+        adjacency.entry(edge.src.as_str()).or_default().push(edge);
+    }
+    for edges in adjacency.values_mut() {
+        edges.sort_by(|left, right| compare_raw_edges(left, right));
+    }
+
+    let mut queue: VecDeque<Vec<NodeId>> = VecDeque::from([vec![from.clone()]]);
+    let mut discovered = 1usize;
+    'search: while let Some(path) = queue.pop_front() {
+        let depth = path.len().saturating_sub(1);
+        if depth >= options.depth {
+            continue;
+        }
+        let Some(current) = path.last() else {
+            continue;
+        };
+        let mut previous_destination: Option<&str> = None;
+        for edge in adjacency.get(current.as_str()).into_iter().flatten() {
+            // 并行边是不同源码证据，但只产生一个节点级 BFS 状态。
+            if previous_destination == Some(edge.dst.as_str()) {
+                continue;
+            }
+            previous_destination = Some(edge.dst.as_str());
+            // 只枚举简单路径；环仍可作为其它路径的中间证据，但不会造成无限状态。
+            if path.contains(&edge.dst) {
+                continue;
+            }
+            if discovered >= options.max_visited {
+                result.truncated = true;
+                break 'search;
+            }
+            discovered += 1;
+            let mut next_path = path.clone();
+            next_path.push(edge.dst.clone());
+            if edge.dst.as_str() == to.as_str() {
+                result.paths.push(next_path);
+                if result.paths.len() >= options.limit {
+                    result.truncated = true;
+                    break 'search;
+                }
+            } else {
+                queue.push_back(next_path);
+            }
+        }
+    }
+
+    result
+        .paths
+        .sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
+    result.reachable = !result.paths.is_empty();
+    let node_ids: BTreeSet<NodeId> = result.paths.iter().flatten().cloned().collect();
+    result.nodes = node_ids
+        .iter()
+        .filter_map(|id| graph.node(id).cloned())
+        .collect();
+
+    let path_pairs: BTreeSet<(NodeId, NodeId)> = result
+        .paths
+        .iter()
+        .flat_map(|path| {
+            path.windows(2)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+        })
+        .collect();
+    result.edges = graph
+        .edges()
+        .iter()
+        .filter(|edge| {
+            allowed.contains(&edge.relation)
+                && path_pairs.contains(&(edge.src.clone(), edge.dst.clone()))
+        })
+        .map(PathEdge::from_edge)
+        .collect();
+    result.edges.sort_by(compare_path_edges);
+    result.edges.dedup();
+    result
+}
+
+/// 计算目标两侧的多跳上下文。遍历不含 `contains/defines`，它们只用于恢复归属链。
+pub fn symbol_context(
+    graph: &Graph,
+    target: &NodeId,
+    hops_in: usize,
+    hops_out: usize,
+    options: &QueryOptions,
+) -> SymbolContext {
+    let options = options.clamped();
+    let mut result = SymbolContext {
+        target: target.clone(),
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        truncated: false,
+    };
+    let Some(focus) = graph.node(target) else {
+        return result;
+    };
+    result
+        .nodes
+        .push(context_node(graph, focus, ContextSide::Focus, 0));
+
+    let mut visited_states = 0usize;
+    let (mut inbound, inbound_truncated) = context_side(
+        graph,
+        target,
+        hops_in.min(options.depth),
+        ContextSide::Inbound,
+        &options,
+        &mut visited_states,
+    );
+    let (mut outbound, outbound_truncated) = context_side(
+        graph,
+        target,
+        hops_out.min(options.depth),
+        ContextSide::Outbound,
+        &options,
+        &mut visited_states,
+    );
+    result.truncated = inbound_truncated || outbound_truncated;
+    result.nodes.append(&mut inbound);
+    result.nodes.append(&mut outbound);
+    result.nodes.sort_by(|left, right| {
+        left.side
+            .cmp(&right.side)
+            .then_with(|| left.depth.cmp(&right.depth))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    let selected: HashSet<&str> = result.nodes.iter().map(|node| node.id.as_str()).collect();
+    result.edges = graph
+        .edges()
+        .iter()
+        .filter(|edge| {
+            is_context_relation(edge.relation)
+                && selected.contains(edge.src.as_str())
+                && selected.contains(edge.dst.as_str())
+        })
+        .map(PathEdge::from_edge)
+        .collect();
+    result.edges.sort_by(compare_path_edges);
+    result.edges.dedup();
+    result
+}
+
+fn context_side(
+    graph: &Graph,
+    target: &NodeId,
+    max_hops: usize,
+    side: ContextSide,
+    options: &QueryOptions,
+    visited_states: &mut usize,
+) -> (Vec<ContextNode>, bool) {
+    if max_hops == 0 {
+        return (Vec::new(), false);
+    }
+    let direction = match side {
+        ContextSide::Inbound => Direction::Reverse,
+        ContextSide::Focus => Direction::Forward,
+        ContextSide::Outbound => Direction::Forward,
+    };
+    let mut nodes = Vec::new();
+    let mut seen: HashSet<NodeId> = HashSet::from([target.clone()]);
+    let mut queue = VecDeque::from([(target.clone(), 0usize)]);
+    let mut truncated = false;
+    while let Some((id, depth)) = queue.pop_front() {
+        if *visited_states >= options.max_visited {
+            truncated = true;
+            break;
+        }
+        *visited_states += 1;
+        if depth >= max_hops {
+            continue;
+        }
+        let mut edges: Vec<&Edge> = match direction {
+            Direction::Forward => graph.out_edges(&id).collect(),
+            Direction::Reverse => graph.in_edges(&id).collect(),
+        };
+        edges.retain(|edge| is_context_relation(edge.relation));
+        edges.sort_by(|left, right| compare_raw_edges(left, right));
+        for edge in edges {
+            let other = match direction {
+                Direction::Forward => &edge.dst,
+                Direction::Reverse => &edge.src,
+            };
+            if seen.contains(other) {
+                continue;
+            }
+            let Some(node) = graph.node(other) else {
+                continue;
+            };
+            if nodes.len() >= options.limit {
+                truncated = true;
+                break;
+            }
+            seen.insert(other.clone());
+            nodes.push(context_node(graph, node, side, depth + 1));
+            queue.push_back((other.clone(), depth + 1));
+        }
+        if truncated {
+            break;
+        }
+    }
+    (nodes, truncated)
+}
+
+fn is_context_relation(relation: Relation) -> bool {
+    !matches!(relation, Relation::Contains | Relation::Defines)
+}
+
+pub(crate) fn context_node(
+    graph: &Graph,
+    node: &Node,
+    side: ContextSide,
+    depth: usize,
+) -> ContextNode {
+    let mut parents: Vec<&Node> = graph
+        .in_edges(&node.id)
+        .filter(|edge| edge.relation == Relation::Contains)
+        .filter_map(|edge| graph.node(&edge.src))
+        .collect();
+    parents.sort_by(|left, right| {
+        (left.kind == NodeKind::File)
+            .cmp(&(right.kind == NodeKind::File))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let file = if node.file.is_empty() {
+        parents
+            .iter()
+            .find_map(|parent| {
+                (!parent.file.is_empty() && !parent.file.ends_with('/'))
+                    .then(|| parent.file.clone())
+            })
+            .unwrap_or_default()
+    } else {
+        node.file.clone()
+    };
+    let file_prefix = format!("{}::", node.file);
+    let qualified = node.id.strip_prefix(&file_prefix).unwrap_or(&node.id);
+    let parent_scope = parents
+        .iter()
+        .find(|parent| parent.kind != NodeKind::File)
+        .map(|parent| {
+            let prefix = format!("{}::", parent.file);
+            parent
+                .id
+                .strip_prefix(&prefix)
+                .unwrap_or(&parent.id)
+                .to_string()
+        })
+        .or_else(|| {
+            qualified
+                .rsplit_once("::")
+                .map(|(scope, _)| scope.to_string())
+        });
+    ContextNode {
+        id: node.id.clone(),
+        label: node.label.clone(),
+        kind: node.kind,
+        file,
+        line: node.line,
+        end_line: node.end_line,
+        signature: node.signature.clone(),
+        parent_scope,
+        in_degree: graph.in_edges(&node.id).count(),
+        out_degree: graph.out_edges(&node.id).count(),
+        side,
+        depth,
+    }
+}
+
+fn compare_path_edges(left: &PathEdge, right: &PathEdge) -> std::cmp::Ordering {
+    left.src
+        .cmp(&right.src)
+        .then_with(|| left.dst.cmp(&right.dst))
+        .then_with(|| left.relation.as_str().cmp(right.relation.as_str()))
+        .then_with(|| left.file.cmp(&right.file))
+        .then_with(|| left.line.cmp(&right.line))
+        .then_with(|| left.confidence.cmp(&right.confidence))
+}
+
+fn compare_raw_edges(left: &Edge, right: &Edge) -> std::cmp::Ordering {
+    left.src
+        .cmp(&right.src)
+        .then_with(|| left.dst.cmp(&right.dst))
+        .then_with(|| left.relation.as_str().cmp(right.relation.as_str()))
+        .then_with(|| left.file.cmp(&right.file))
+        .then_with(|| left.line.cmp(&right.line))
+        .then_with(|| left.confidence.cmp(&right.confidence))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
     Forward,
@@ -843,6 +1281,10 @@ fn compare_sites(left: &CallSite, right: &CallSite) -> std::cmp::Ordering {
         .then_with(|| left.node_line.cmp(&right.node_line))
         .then_with(|| left.label.cmp(&right.label))
         .then_with(|| left.id.cmp(&right.id))
+        .then_with(|| left.call_file.cmp(&right.call_file))
+        .then_with(|| left.call_line.cmp(&right.call_line))
+        .then_with(|| left.relation.as_str().cmp(right.relation.as_str()))
+        .then_with(|| left.confidence.cmp(&right.confidence))
 }
 
 fn compare_nodes(left: &Node, right: &Node) -> std::cmp::Ordering {
@@ -885,7 +1327,7 @@ fn group_key(file: &str) -> String {
     }
 }
 
-fn strongly_connected(adjacency: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
+pub(crate) fn strongly_connected(adjacency: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
     let mut visited: HashSet<String> = HashSet::new();
     let mut order: Vec<String> = Vec::new();
     for start in adjacency.keys() {
@@ -1251,5 +1693,161 @@ mod tests {
         let cycles = import_cycles(&graph, 10);
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].files, vec!["src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn trace_paths_handles_cycles_and_budget() {
+        let mut graph = Graph::new();
+        for id in ["a", "b", "c", "d", "isolated"] {
+            graph.add_node(node(id, id, NodeKind::Function, "src/lib.rs", 1));
+        }
+        for (src, dst, line) in [
+            ("a", "b", 2),
+            ("b", "d", 3),
+            ("a", "c", 4),
+            ("c", "d", 5),
+            ("a", "d", 6),
+            ("b", "a", 7),
+        ] {
+            graph.add_edge(edge(src, dst, Relation::Calls, line));
+        }
+        graph.add_edge(edge("a", "d", Relation::Calls, 60));
+        let options = QueryOptions {
+            depth: 4,
+            limit: 10,
+            max_visited: 5_000,
+        };
+        let traced = trace_paths(
+            &graph,
+            &"a".to_string(),
+            &"d".to_string(),
+            &[Relation::Calls],
+            &options,
+        );
+        let rendered: Vec<String> = traced.paths.iter().map(|path| path.join(">")).collect();
+        assert_eq!(rendered, vec!["a>d", "a>b>d", "a>c>d"]);
+        assert!(traced.reachable);
+        assert!(!traced.truncated);
+        let direct = traced
+            .edges
+            .iter()
+            .find(|edge| edge.src == "a" && edge.dst == "d")
+            .expect("直接边应保留");
+        assert_eq!(direct.file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(direct.line, 6);
+        assert_eq!(direct.confidence, Confidence::Extracted);
+        let direct_lines: Vec<u32> = traced
+            .edges
+            .iter()
+            .filter(|edge| edge.src == "a" && edge.dst == "d")
+            .map(|edge| edge.line)
+            .collect();
+        assert_eq!(direct_lines, vec![6, 60], "路径去重不能丢并行调用证据");
+
+        let unreachable = trace_paths(
+            &graph,
+            &"a".to_string(),
+            &"isolated".to_string(),
+            &[Relation::Calls],
+            &options,
+        );
+        assert!(unreachable.paths.is_empty());
+        assert!(!unreachable.reachable);
+        assert!(!unreachable.truncated);
+
+        let limited = trace_paths(
+            &graph,
+            &"a".to_string(),
+            &"d".to_string(),
+            &[Relation::Calls],
+            &QueryOptions {
+                limit: 1,
+                ..options
+            },
+        );
+        assert_eq!(limited.paths.len(), 1);
+        assert!(limited.truncated);
+
+        for index in 0..120 {
+            let id = format!("middle{index:03}");
+            graph.add_node(node(&id, &id, NodeKind::Function, "src/lib.rs", 10));
+            graph.add_edge(edge("a", &id, Relation::Calls, 20));
+            graph.add_edge(edge(&id, "d", Relation::Calls, 21));
+        }
+        let budgeted = trace_paths(
+            &graph,
+            &"a".to_string(),
+            &"d".to_string(),
+            &[Relation::Calls],
+            &QueryOptions {
+                max_visited: 1,
+                ..options
+            },
+        );
+        assert!(budgeted.truncated, "访问预算必须能截断分支爆炸");
+    }
+
+    #[test]
+    fn symbol_context_disambiguates_same_label() {
+        let mut graph = Graph::new();
+        for (file, scope) in [("src/agent.rs", "Agent"), ("src/store.rs", "Store")] {
+            graph.add_node(Node::file(file));
+            let scope_id = format!("{file}::{scope}");
+            let method_id = format!("{scope_id}::new");
+            graph.add_node(node(&scope_id, scope, NodeKind::Struct, file, 1));
+            graph.add_node(node(&method_id, "new", NodeKind::Method, file, 2));
+            graph.add_edge(edge(
+                &format!("file:{file}"),
+                &scope_id,
+                Relation::Contains,
+                1,
+            ));
+            graph.add_edge(edge(&scope_id, &method_id, Relation::Contains, 2));
+        }
+        graph.add_edge(edge(
+            "src/agent.rs::Agent::new",
+            "src/store.rs::Store::new",
+            Relation::Calls,
+            3,
+        ));
+
+        let agent = symbol_context(
+            &graph,
+            &"src/agent.rs::Agent::new".to_string(),
+            0,
+            1,
+            &QueryOptions::default(),
+        );
+        let agent_focus = agent
+            .nodes
+            .iter()
+            .find(|node| node.id == "src/agent.rs::Agent::new")
+            .expect("Agent::new 焦点");
+        assert_eq!(agent_focus.parent_scope.as_deref(), Some("Agent"));
+        assert_eq!(agent_focus.file, "src/agent.rs");
+        assert!(agent.nodes.iter().any(|node| {
+            node.id == "src/store.rs::Store::new" && node.side == ContextSide::Outbound
+        }));
+        assert_eq!(agent.edges[0].file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(agent.edges[0].line, 3);
+
+        let store = symbol_context(
+            &graph,
+            &"src/store.rs::Store::new".to_string(),
+            1,
+            0,
+            &QueryOptions::default(),
+        );
+        let store_focus = store
+            .nodes
+            .iter()
+            .find(|node| node.side == ContextSide::Focus)
+            .expect("Store::new 焦点");
+        assert_eq!(store_focus.parent_scope.as_deref(), Some("Store"));
+        assert_eq!(store_focus.file, "src/store.rs");
+        assert_eq!(store_focus.in_degree, 2);
+        assert!(store.nodes.iter().any(|node| {
+            node.id == "src/agent.rs::Agent::new" && node.side == ContextSide::Inbound
+        }));
     }
 }

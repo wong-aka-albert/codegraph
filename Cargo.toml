@@ -6,15 +6,15 @@ members = [
     "crates/codegraph-cli",
     "crates/codegraph-rust",
     "crates/codegraph-langs",
-    "crates/codegraph-viz",
     "crates/codegraph-viz-web",
+    "crates/codegraph-viz-server",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# bevy 0.20 要求 rustc >= 1.97.1,整个 workspace 跟着它走。
-rust-version = "1.97.1"
+# Rust 2024 let-chain 等语法要求 1.88；不再被 GUI 渲染依赖抬高。
+rust-version = "1.88"
 license = "MIT"
 
 [workspace.dependencies]
@@ -24,6 +24,7 @@ thiserror = "2"
 clap = { version = "4.5", features = ["derive"] }
 ignore = "0.4"
 tempfile = "3"
+tiny_http = "0.12"
 tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-javascript = "0.25"
@@ -32,55 +33,6 @@ tree-sitter-python = "0.25"
 tree-sitter-cpp = "0.23"
 tree-sitter-java = "0.23"
 tree-sitter-go = "0.25"
-# 只取这个 viz 用得上的部分:窗口 + 2D 渲染 + gizmo 画线 + 文字。
-# 默认特性会把 3d / gltf / pbr / 动画 / 音频 / scene / picking / gilrs / sysinfo
-# 全拉进来——wasm 产物会因此大出一截,而这个图一条线都用不到。
-bevy = { version = "0.20", default-features = false, features = [
-    "std",
-    "multi_threaded",
-    "async_executor",
-    "bevy_asset",
-    "bevy_log",
-    "bevy_window",
-    "bevy_winit",
-    "bevy_render",
-    "bevy_core_pipeline",
-    "bevy_sprite",
-    "bevy_sprite_render",
-    "bevy_gizmos",
-    "bevy_gizmos_render",
-    "bevy_text",
-    "bevy_ui",
-    "bevy_ui_render",
-    "default_font",
-    "png",
-    "webgl2",
-    "x11",
-    "wayland",
-] }
-
-# wgsl-parse 0.6 在优化档下会 STATUS_STACK_BUFFER_OVERRUN(0xc0000409),
-# 打包崩溃;它只在启动时解析一次 shader,关掉优化不影响运行速度。
-# `bevy_shader → wesl → wgsl-parse` 没法用 feature 关掉,只能在 profile 里按包降级。
-[profile.release.package.wgsl-parse]
-opt-level = 0
-
-[profile.release.package.wesl]
-opt-level = 0
-
-[profile.release.package.wesl-core]
-opt-level = 0
-
-[profile.release.package.wesl-macros]
-opt-level = 0
-
-# 增量编译在 1.97.1 上编 bevy 会 ICE(verify_ich.rs / evaluate_obligation),
-# 关掉换稳定。
-[profile.dev]
-incremental = false
-
-[profile.release]
-incremental = false
 # 只为 wasm 包体优化的 profile:桌面端继续用普通 release。
 [profile.wasm-release]
 inherits = "release"

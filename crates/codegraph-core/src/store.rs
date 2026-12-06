@@ -13,7 +13,9 @@
 //! 图文件同时保存解析器留下的未解析引用([`crate::extract::UnresolvedRef`]):
 //! 增量重建时这些是链接阶段的输入,否则未变文件的 `INFERRED` 边会凭空消失。
 
+#[cfg(feature = "fs")]
 use std::fs;
+#[cfg(feature = "fs")]
 use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -121,6 +123,7 @@ impl GraphFile {
     }
 
     /// 从磁盘加载。
+    #[cfg(feature = "fs")]
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -143,6 +146,7 @@ impl GraphFile {
     }
 
     /// 原子写盘(先写临时文件再替换;Windows 上先摘旧文件再 rename)。
+    #[cfg(feature = "fs")]
     pub fn save_atomic(&self, path: &Path) -> Result<()> {
         write_json_atomic(path, self)
     }
@@ -270,6 +274,7 @@ fn sort_edges(edges: &mut [Edge]) {
 }
 
 /// 通用 JSON 原子写(先写临时文件,再替换目标)。
+#[cfg(feature = "fs")]
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path
         .parent()
@@ -329,7 +334,7 @@ fn value_u32(value: &Value, keys: &[&str]) -> Option<u32> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fs"))]
 mod tests {
     use super::*;
     use crate::graph::{Node, NodeKind};

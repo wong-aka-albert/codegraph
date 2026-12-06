@@ -1,0 +1,521 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { clientFromLocation } from "./api/client";
+import { archParams } from "./api/params";
+import type { DataClient, SymbolHit, ViewFilters, ViewKind } from "./api/types";
+import { AuditPanel } from "./components/AuditPanel";
+import { BlastPanel } from "./components/BlastPanel";
+import { LeftSidebar } from "./components/LeftSidebar";
+import { RightInspector } from "./components/RightInspector";
+import { SearchPalette } from "./components/SearchPalette";
+import { TopBar } from "./components/TopBar";
+import type { InspectorNode, InspectorValue, SourceRequest } from "./components/ui";
+import { useData } from "./hooks/useData";
+import { NavHistory } from "./state/navHistory";
+import { defaultRecipe, normalizeRecipe, type ViewRecipe } from "./state/recipe";
+import { parseRecipe, serializeRecipe } from "./state/recipeUrl";
+import { ArchView, inspectorFromArch } from "./views/ArchView";
+import { ButterflyView, inspectorFromContext } from "./views/ButterflyView";
+import { DsmView } from "./views/DsmView";
+import { PathView } from "./views/PathView";
+import { TreemapView } from "./views/TreemapView";
+import { expansionDecision } from "./views/expansion";
+import { initialImpactTargets } from "./views/overlayStyle";
+
+const RECIPE_STORAGE_KEY = "codegraph.view-recipe.v1";
+const THEME_STORAGE_KEY = "codegraph.theme.v2";
+
+function loadInitialRecipe(): ViewRecipe {
+  if (window.location.hash.length > 1) return parseRecipe(window.location.hash);
+  try {
+    const stored = window.localStorage.getItem(RECIPE_STORAGE_KEY);
+    if (stored) return parseRecipe(stored);
+  } catch {
+    // 隐私模式禁用存储时，URL 仍提供完整恢复能力。
+  }
+  return defaultRecipe();
+}
+
+function loadInitialTheme(): "dark" | "light" {
+  const queryTheme = new URLSearchParams(window.location.search).get("theme");
+  if (queryTheme === "light" || queryTheme === "dark") return queryTheme;
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === "light" || stored === "dark") return stored;
+  } catch {
+    // ignore
+  }
+  return "light";
+}
+
+export default function App() {
+  const [client, setClient] = useState<DataClient | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    void clientFromLocation().then(setClient).catch((reason: unknown) => {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    });
+  }, []);
+  if (error) return <div className="fatal-message"><strong>无法加载 codegraph 数据</strong><span>{error}</span></div>;
+  if (!client) return <div className="fatal-message"><span className="spinner" /><strong>正在连接工作区…</strong></div>;
+  return <Workbench client={client} />;
+}
+
+function Workbench({ client }: { client: DataClient }) {
+  const [initialRecipe] = useState(loadInitialRecipe);
+  const historyRef = useRef(new NavHistory<ViewRecipe>(
+    initialRecipe,
+    (left, right) => serializeRecipe(left) === serializeRecipe(right),
+  ));
+  const [recipe, setRecipe] = useState(initialRecipe);
+  const [theme, setTheme] = useState<"dark" | "light">(loadInitialTheme);
+  const [leftOpen, setLeftOpen] = useState(true);
+  const [leftWidth, setLeftWidth] = useState(248);
+  const [rightOpen, setRightOpen] = useState(false);
+  const [rightWidth, setRightWidth] = useState(360);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [inspector, setInspector] = useState<InspectorValue | null>(null);
+  const [sourceRequest, setSourceRequest] = useState<SourceRequest | null>(null);
+  const [impactTargets, setImpactTargets] = useState<string[]>([]);
+  const [impactDepthLimit, setImpactDepthLimit] = useState(3);
+  const [dismissedStale, setDismissedStale] = useState<string | null>(null);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    const themeColor = document.querySelector('meta[name="theme-color"]');
+    if (themeColor) {
+      themeColor.setAttribute("content", theme === "dark" ? "#0B0C0F" : "#FAF9F7");
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const status = useData(() => client.status(), [client]);
+  const stale = status.data?.stale ?? null;
+  const staleKey = JSON.stringify(stale);
+  const visibleStale = stale
+    && (stale.changed > 0 || stale.removed > 0)
+    && dismissedStale !== staleKey
+    ? stale
+    : null;
+  const params = useMemo(() => archParams(recipe), [recipe]);
+  const architecture = useData(() => client.arch(params), [client, params]);
+  const audit = useData(
+    () => recipe.audit ? client.audit() : Promise.resolve(null),
+    [client, recipe.audit],
+  );
+  const impact = useData(
+    () => recipe.impact && impactTargets.length > 0
+      ? client.impact(impactTargets, impactDepthLimit, 50)
+      : Promise.resolve(null),
+    [client, recipe.impact, impactTargets, impactDepthLimit],
+  );
+
+  useEffect(() => {
+    const encoded = serializeRecipe(recipe);
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${encoded}`);
+    try {
+      window.localStorage.setItem(RECIPE_STORAGE_KEY, encoded);
+    } catch {
+      // URL 已持久化；存储被禁用不影响当前会话。
+    }
+  }, [recipe]);
+  useEffect(() => {
+    const onHashChange = () => {
+      if (window.location.hash.slice(1) === serializeRecipe(recipe)) return;
+      const next = parseRecipe(window.location.hash);
+      historyRef.current.push(next);
+      setRecipe(next);
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [recipe]);
+
+  const openInspector = useCallback(() => {
+    setRightOpen(true);
+    if (window.innerWidth < 1100) {
+      setLeftOpen(false);
+    }
+  }, []);
+
+  const commit = useCallback((next: ViewRecipe) => {
+    const normalized = normalizeRecipe(next);
+    historyRef.current.push(normalized);
+    setRecipe(normalized);
+  }, []);
+  const navigate = useCallback((direction: "back" | "forward") => {
+    setRecipe(direction === "back" ? historyRef.current.back() : historyRef.current.forward());
+  }, []);
+  const returnFromButterfly = () => {
+    if (historyRef.current.canBack) {
+      navigate("back");
+      return;
+    }
+    commit({ ...recipe, view: "butterfly", focus: null });
+  };
+  const chooseView = (view: ViewKind) => {
+    commit({ ...recipe, view });
+  };
+  const chooseNode = (node: InspectorNode) => {
+    setInspector({ type: "node", node });
+    setSourceRequest(null);
+    openInspector();
+    if (recipe.impact) {
+      setImpactTargets([node.id]);
+    }
+  };
+  const chooseEdge = (title: string, links: import("./api/types").PathEdge[]) => {
+    setInspector({ type: "edge", title, links });
+    const evidence = links.find((link) => link.file);
+    const evidenceFile = evidence?.file;
+    setSourceRequest(evidence && evidenceFile
+      ? { file: evidenceFile, line: evidence.line }
+      : null);
+    openInspector();
+  };
+  const chooseArchEdge = (
+    src: string,
+    dst: string,
+    title: string,
+    samples: import("./api/types").PathEdge[],
+  ) => {
+    chooseEdge(title, samples);
+    void client.contributing(src, dst, 500).then((result) => {
+      setInspector({ type: "edge", title, links: result.links });
+      const evidence = result.links.find((link) => link.file);
+      if (evidence?.file) {
+        setSourceRequest({ file: evidence.file, line: evidence.line });
+      }
+    }).catch((reason: unknown) => {
+      const detail = reason instanceof Error ? reason.message : String(reason);
+      setInspector({ type: "edge", title: `${title} · 明细加载失败: ${detail}`, links: samples });
+    });
+  };
+  const toggleExpand = (group: import("./api/types").ArchNode) => {
+    if (group.kind !== "group") return;
+    const expanded = recipe.expanded.includes(group.path);
+    if (!expanded) {
+      const decision = expansionDecision(
+        architecture.data?.nodes.length ?? 0,
+        group,
+        (count) => window.confirm(`活跃节点将触达 ${count}（护栏 250）。确定切换 DSM；取消则先折叠其他容器。`),
+      );
+      if (decision === "switch-dsm") commit({ ...recipe, view: "dsm" });
+      if (decision !== "allow") return;
+    }
+    const expanded_containers = expanded
+      ? recipe.expanded.filter((path) => path !== group.path)
+      : [...recipe.expanded, group.path];
+    commit({ ...recipe, expanded: expanded_containers });
+  };
+  const toggleImpact = () => {
+    if (recipe.impact) {
+      setImpactTargets([]);
+      commit({ ...recipe, impact: false });
+      return;
+    }
+    commit({ ...recipe, impact: true });
+    const selected = inspector?.type === "node" ? inspector.node.id : recipe.focus;
+    if (selected) setImpactTargets([selected]);
+  };
+  const useDiff = () => {
+    void client.gitDiff().then((diff) => {
+      setImpactTargets(initialImpactTargets(null, recipe.focus, diff));
+    });
+  };
+  const copyRecipe = () => {
+    const url = window.location.href;
+    if (navigator.clipboard) {
+      void navigator.clipboard.writeText(url).catch(() => window.prompt("复制视图配方 URL", url));
+    } else {
+      window.prompt("复制视图配方 URL", url);
+    }
+  };
+  const importRecipe = () => {
+    const value = window.prompt("粘贴含 ViewRecipe 的 URL 或 hash");
+    if (!value?.trim()) return;
+    const text = value.trim();
+    commit(parseRecipe(text.includes("://") ? new URL(text).hash : text));
+  };
+  const chooseSearch = (hit: SymbolHit) => {
+    chooseNode(inspectorFromContext({
+      id: hit.id,
+      label: hit.label,
+      kind: hit.kind,
+      file: hit.file,
+      line: hit.line,
+      end_line: hit.end_line,
+      ...(hit.signature ? { signature: hit.signature } : {}),
+      in_degree: 0,
+      out_degree: 0,
+      side: "focus",
+      depth: 0,
+    }));
+    commit({ ...recipe, view: "butterfly", focus: hit.id });
+  };
+
+  const startResize = (side: "left" | "right", startX: number) => {
+    const initial = side === "left" ? leftWidth : rightWidth;
+    const onMove = (event: PointerEvent) => {
+      const delta = event.clientX - startX;
+      if (side === "left") {
+        setLeftWidth(Math.max(180, Math.min(420, initial + delta)));
+      } else {
+        setRightWidth(Math.max(260, Math.min(560, initial - delta)));
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  useEffect(() => {
+    if (!recipe.impact || impactTargets.length > 0) return;
+    if (recipe.focus) {
+      setImpactTargets([recipe.focus]);
+      return;
+    }
+    void client.gitDiff().then((diff) => {
+      setImpactTargets(initialImpactTargets(null, recipe.focus, diff));
+    });
+  }, [recipe.impact]);
+
+  useEffect(() => {
+    const keyboard = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen(true);
+        return;
+      }
+      if (event.altKey && event.key === "ArrowLeft") {
+        event.preventDefault();
+        navigate("back");
+        return;
+      }
+      if (event.altKey && event.key === "ArrowRight") {
+        event.preventDefault();
+        navigate("forward");
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (target?.matches("input, textarea, select, [contenteditable=true]")) return;
+      if (event.key === "[") {
+        setLeftOpen((value) => !value);
+      } else if (event.key === "]") {
+        setRightOpen((value) => {
+          const next = !value;
+          if (next && window.innerWidth < 1100) setLeftOpen(false);
+          return next;
+        });
+      } else if (event.key.toLowerCase() === "t") {
+        commit({ ...recipe, reduce: !recipe.reduce });
+      }
+    };
+    window.addEventListener("keydown", keyboard);
+    return () => window.removeEventListener("keydown", keyboard);
+  }, [commit, navigate, recipe]);
+
+  const gridStyle = {
+    gridTemplateColumns: [
+      leftOpen ? `${leftWidth}px 4px` : "",
+      "minmax(320px, 1fr)",
+      rightOpen ? `4px ${rightWidth}px` : "",
+    ].filter(Boolean).join(" "),
+  };
+
+  return (
+    <div className="workbench-shell">
+      <TopBar
+        recipe={recipe}
+        theme={theme}
+        leftOpen={leftOpen}
+        rightOpen={rightOpen}
+        canBack={historyRef.current.canBack}
+        canForward={historyRef.current.canForward}
+        onToggleLeft={() => setLeftOpen((value) => !value)}
+        onToggleRight={() => setRightOpen((value) => {
+          const next = !value;
+          if (next && window.innerWidth < 1100) setLeftOpen(false);
+          return next;
+        })}
+        onToggleTheme={toggleTheme}
+        onBack={() => navigate("back")}
+        onForward={() => navigate("forward")}
+        onView={chooseView}
+        onSearch={() => setSearchOpen(true)}
+        onAudit={() => commit({ ...recipe, audit: !recipe.audit })}
+        onImpact={toggleImpact}
+        onCopyRecipe={copyRecipe}
+        onImportRecipe={importRecipe}
+        stale={visibleStale}
+        onDismissStale={() => setDismissedStale(staleKey)}
+      />
+      <div className="workbench-grid" style={gridStyle}>
+        {leftOpen && (
+          <>
+            <LeftSidebar
+              architecture={architecture.data}
+              filters={recipe.filters}
+              reduce={recipe.reduce}
+              expandCross={recipe.expandCross}
+              onFilters={(filters: ViewFilters) => commit({ ...recipe, filters })}
+              onReduce={() => commit({ ...recipe, reduce: !recipe.reduce })}
+              onExpandCross={() => commit({ ...recipe, expandCross: !recipe.expandCross })}
+              onSelect={(node) => chooseNode(inspectorFromArch(node))}
+              onClose={() => setLeftOpen(false)}
+            />
+            <div
+              className="pane-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              title="拖拽调整宽度，双击复位"
+              onPointerDown={(event) => {
+                event.preventDefault();
+                startResize("left", event.clientX);
+              }}
+              onDoubleClick={() => setLeftWidth(248)}
+            />
+          </>
+        )}
+        <main className="center-stage">
+          {(recipe.audit || recipe.impact) && (
+            <div className="diagnostic-bars">
+              {recipe.audit && (
+                <AuditPanel
+                  data={audit.data}
+                  loading={audit.loading}
+                  error={audit.error}
+                  onClose={() => commit({ ...recipe, audit: false })}
+                  onNode={chooseNode}
+                  onSource={(file, line) => {
+                    setSourceRequest({ file, line });
+                    openInspector();
+                  }}
+                />
+              )}
+              {recipe.impact && (
+                <BlastPanel
+                  data={impact.data}
+                  loading={impact.loading}
+                  error={impact.error}
+                  targets={impactTargets}
+                  depth={impactDepthLimit}
+                  onDepth={setImpactDepthLimit}
+                  onClose={() => commit({ ...recipe, impact: false })}
+                  onUseDiff={useDiff}
+                  onNode={chooseNode}
+                  onSource={(file, line) => {
+                    setSourceRequest({ file, line });
+                    openInspector();
+                  }}
+                />
+              )}
+            </div>
+          )}
+          <div className="stage-viewport">
+            {recipe.view === "architecture" && (
+              <ArchView
+                data={architecture.data}
+                loading={architecture.loading}
+                error={architecture.error}
+                audit={audit.data}
+                impact={impact.data}
+                onNode={chooseNode}
+                onToggleExpand={toggleExpand}
+                onEdge={chooseArchEdge}
+              />
+            )}
+            {recipe.view === "butterfly" && (
+              <ButterflyView
+                client={client}
+                recipe={recipe}
+                audit={audit.data}
+                impact={impact.data}
+                canBack={historyRef.current.canBack}
+                onBack={returnFromButterfly}
+                onRecipe={commit}
+                onNode={chooseNode}
+                onEdge={chooseEdge}
+              />
+            )}
+            {recipe.view === "path" && (
+              <PathView
+                client={client}
+                recipe={recipe}
+                audit={audit.data}
+                impact={impact.data}
+                onRecipe={commit}
+                onNode={chooseNode}
+                onEdge={chooseEdge}
+              />
+            )}
+            {recipe.view === "dsm" && (
+              <DsmView
+                client={client}
+                filters={recipe.filters}
+                audit={audit.data}
+                impact={impact.data}
+                onEdge={chooseEdge}
+                onOpenInArch={(paths) => {
+                  const groupPaths = new Set((architecture.data?.nodes ?? [])
+                    .filter((node) => node.kind === "group")
+                    .map((node) => node.path));
+                  const nextExpanded = paths.filter((path) => groupPaths.has(path));
+                  commit({ ...recipe, view: "architecture", expanded: nextExpanded });
+                }}
+              />
+            )}
+            {recipe.view === "treemap" && (
+              <TreemapView
+                client={client}
+                theme={theme}
+                filters={recipe.filters}
+                audit={audit.data}
+                impact={impact.data}
+                onNode={chooseNode}
+                onDrill={(node) => commit({ ...recipe, view: "butterfly", focus: node.id })}
+              />
+            )}
+          </div>
+        </main>
+        {rightOpen && (
+          <>
+            <div
+              className="pane-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              title="拖拽调整宽度，双击复位"
+              onPointerDown={(event) => {
+                event.preventDefault();
+                startResize("right", event.clientX);
+              }}
+              onDoubleClick={() => setRightWidth(360)}
+            />
+            <RightInspector
+              client={client}
+              root={status.data?.root ?? ""}
+              value={inspector}
+              sourceRequest={sourceRequest}
+              onSource={(file, line) => {
+                setSourceRequest({ file, line });
+                openInspector();
+              }}
+              onClose={() => setRightOpen(false)}
+            />
+          </>
+        )}
+      </div>
+      <SearchPalette open={searchOpen} client={client} onClose={() => setSearchOpen(false)} onSelect={chooseSearch} />
+    </div>
+  );
+}

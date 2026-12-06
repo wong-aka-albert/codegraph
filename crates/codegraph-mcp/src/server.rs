@@ -15,6 +15,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::protocol;
+use crate::resources;
 use crate::service::GraphService;
 use crate::tools;
 
@@ -53,6 +54,17 @@ impl McpServer {
         match method {
             "initialize" => Some(protocol::success(id, protocol::initialize_result())),
             "ping" => Some(protocol::success(id, json!({}))),
+            "resources/list" => Some(protocol::success(id, resources::list())),
+            "resources/read" => {
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match resources::read(uri) {
+                    Some(resource) => Some(protocol::success(id, resource)),
+                    None => Some(protocol::error(id, -32602, format!("未知资源 URI: {uri}"))),
+                }
+            }
             "tools/list" => Some(protocol::success(
                 id,
                 json!({ "tools": tools::definitions() }),
@@ -174,6 +186,39 @@ mod tests {
             .handle_value(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .unwrap();
         assert!(list["result"]["tools"].as_array().unwrap().len() >= 5);
+    }
+
+    #[test]
+    fn lists_and_reads_offline_micro_view_resource() {
+        let server = server();
+        let list = server
+            .handle_value(&json!({"jsonrpc":"2.0","id":20,"method":"resources/list"}))
+            .unwrap();
+        assert_eq!(
+            list["result"]["resources"][0]["uri"],
+            resources::MICRO_VIEW_URI
+        );
+        let read = server
+            .handle_value(&json!({
+                "jsonrpc":"2.0","id":21,"method":"resources/read",
+                "params":{"uri":resources::MICRO_VIEW_URI}
+            }))
+            .unwrap();
+        assert_eq!(
+            read["result"]["contents"][0]["mimeType"],
+            resources::MICRO_VIEW_MIME
+        );
+        assert!(
+            read["result"]["contents"][0]["text"]
+                .as_str()
+                .is_some_and(|html| html.contains("ui/initialize"))
+        );
+        let missing = server
+            .handle_value(&json!({
+                "jsonrpc":"2.0","id":22,"method":"resources/read","params":{"uri":"ui://missing"}
+            }))
+            .unwrap();
+        assert_eq!(missing["error"]["code"], -32602);
     }
 
     #[test]

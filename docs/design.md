@@ -83,15 +83,15 @@ AI coding agent 每天都在做三类定位：
 | crate | 职责 | 不允许 |
 |---|---|---|
 | `codegraph-cli` | 参数、终端格式化、进程入口 | 分析逻辑、直接读源码 |
-| `codegraph-viz` | 把图文件画成可缩放/拖动的窗口（bevy） | 索引、链接、查询，任何写图的操作 |
+| `codegraph-viz-server` | 本地只读 HTTP Bridge、静态资源与安全源码读取 | 写操作、非回环监听、图算法 |
+| `codegraph-viz-web` | 纯内存图查询/视图的 WASM 绑定 | 磁盘 I/O、文件遍历、系统时钟 |
 | `codegraph-mcp` | JSON-RPC/MCP、工具调度、图服务 | 图算法、源码解析 |
 | `codegraph-core` | 图模型、索引、查询、存储、抽取接口、跨文件链接 | MCP/CLI/异步运行时/宿主类型 |
 | `codegraph-rust` | Rust 解析器（parser provider） | 图算法、落盘、查询、打印 |
 | `codegraph-langs` | JS/TS/Python/C++/Java/Go 解析器（通用 tree-sitter 引擎 + 语言 spec） | 图算法、落盘、查询、打印 |
 
-`codegraph-viz` 是唯一带图形依赖的 crate（bevy 0.20，要求 rustc ≥ 1.97.1，
-所以整个 workspace 的工具链钉在 1.100.1）。它只读 `graph.json`、只负责画，
-`codegraph viz --level crate|file|symbol` 是它的唯一入口。
+可视化只保留 Web/WASM/HTTP 路径，没有原生 GUI 渲染依赖。workspace 最低 Rust 为 1.88，
+日常构建使用 stable；仅 WASM 的 `build-std` 尺寸优化使用 nightly `rust-src`。
 
 ## 5. 数据模型
 
@@ -113,8 +113,11 @@ AI coding agent 每天都在做三类定位：
 - `id`：稳定身份，不是展示名。文件节点 `file:<rel>`；符号节点
   `<rel>::<作用域>::<名字>`。
 - `kind`：`file/module/function/method/struct/enum/trait/impl/type_alias/const/static/macro/unknown`。
-- `line/end_line` 1 基；未知为 0。
+- `line/end_line` 1 基；未知为 0。文件节点的 `end_line` 是真实源码行数（空文件按 1 展示），
+  行数与文件语言由 `Node::file_with_meta` 一并写入，并在增量复用时保留。
 - `file` 一律工作区相对路径、`/` 分隔。
+- 测试路径、可见性与入口点分别由 `is_test_heuristic`、`visibility_heuristic`、
+  `is_entry_point_heuristic` 从路径和签名确定性派生，不修改图 schema。
 
 ### 5.2 边
 
@@ -362,7 +365,7 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
   "root": "/abs/path",
   "generated_at_ms": 0,
   "files": {
-    "src/lib.rs": {"size": 1234, "mtime_ms": 1795922285082, "hash": "9f2c1b7a43d0e551"}
+    "src/lib.rs": {"size": 1234, "mtime_ms": 1795922285082, "hash": "9f2c1b7a43d0e551", "lines": 42}
   },
   "link": {"resolved": 296, "ambiguous": 72, "missing": 307, "pruned_edges": 230},
   "stats": {"files": 19, "parsed": 2, "reused": 17, "removed": 0, "failed": 0},
@@ -373,14 +376,17 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
 - 清单与图文件同目录（`manifest.json`）；
 - 变更判定按 `size + mtime` 短路，mtime 变了再比内容戳（`hash`，64 位 FNV-1a），
   避免 `touch`/`git checkout` 造成无谓重解析；
+- `lines` 持久化真实行数且带 `#[serde(default)]`：旧清单缺省为 0，下一次构建只在
+  这类旧条目上补读一次源码；行数与 `hash` 都来自同一次 `read_source`，不二次读盘；
 - `extractor`（语言集）+ `extractor_version` 任一变化 → 全量重建，不混用旧分片；
 - `stats` 是本次构建的增量统计，`status` 工具直接透出。
 
 ### 8.3 增量（已实现）
 
 1. 扫描当前文件集；
-2. 对比清单：`size`+`mtime` 未变 → 直接复用（连文件都不读）；`size` 未变但
-   `mtime` 变了 → 读内容比 `hash`，一致则复用；否则重新解析；
+2. 对比清单：`size`+`mtime` 未变且已有 `lines` → 直接复用（连文件都不读）；
+   旧清单缺 `lines` → 补读一次并保留分片；`size` 未变但 `mtime` 变了 → 读内容比
+   `hash`，一致则复用；否则重新解析；
 3. 复用文件的**节点、`EXTRACTED` 边、未解析引用**从上一次的图文件原样取回；
    `INFERRED` 边一律丢弃重算（新增同名符号会让旧边变成多义，不能留）；
 4. 解析失败（含 panic）的文件保留旧分片，且**不写新戳**，下次构建自动重试；
@@ -554,7 +560,17 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   - `depth`、`relation`、`confidence`。
 - 去重键 `(节点 ID, call_file, call_line, relation)`；并行边不重复计数。
 
-### 9.3 `impact`
+### 9.3 `trace_path` / 符号上下文
+
+- `trace_paths` 使用迭代 BFS 枚举简单路径，最短路径优先；`limit` 限制路径数，
+  `max_visited` 限制路径状态数，逐路径排除重复节点以处理环；
+- 路径子图包含排序后的 `paths/nodes/edges`，每条边保留 `confidence` 与 `file:line`；
+  不可达返回空路径和 `reachable=false`，不作为错误；
+- `symbol_context` 分别按 `hops_in/hops_out` 做双向预算化 BFS，输出三栏 `ContextNode`；
+  节点带父作用域、定义文件、出入度，父作用域由节点 ID 与 `contains` 归属边共同恢复；
+- MCP `trace_path` 的两端都先经 `resolve_target`，多义时透传候选，不猜测。
+
+### 9.4 `impact`
 
 - 反向 BFS，默认关系集：
   `calls/imports/references/implements/inherits/uses/contains`；
@@ -563,25 +579,46 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
 - 输出 `files`（按命中数排序）与 `sites`（具体节点）；
 - 预算截断时 `truncated=true`，提示缩小范围。
 
-### 9.4 `code_map`
+### 9.5 `code_map`
 
 - 分组键：`crates/<name>`、`src`、其他顶层目录、根文件 → `.`；
 - 每组统计文件数、符号数；列度数最高的 1–3 个符号；
 - `budget` 近似 token：200–8000；分组上限 4–40；
 - 输出是紧凑文本，不是 JSON；末尾提示用 `find_symbol` 精确定位。
 
-### 9.5 `import_cycles`
+### 9.6 `import_cycles`
 
 - 只取文件节点之间的 `imports` 边；
 - 用迭代式 Kosaraju 求强连通分量，避免递归爆栈；
 - 单节点自环也算；
 - 按环大小、文件列表排序；最多 200 组。
 
-### 9.6 预算与确定性
+### 9.7 预算与确定性
 
 - 所有遍历有 `depth/limit/max_visited`；
 - 所有输出排序稳定；
 - 不返回整张图；不做无界字符串拼接。
+
+### 9.8 视图投影（`codegraph-core::view`）
+
+- 视图层是同步纯数据投影，不依赖 HTTP、MCP、异步运行时或图形库；五个视图分别是
+  `architecture_view`、`butterfly_view`、`trace_paths`、`dsm_view`、`treemap_view`；
+- 架构图先展开 Java/Go `dir:` 包导入，再以共享 SCC 缩点拓扑计算循环边、拓扑层和
+  DAG 传递冗余；孤立外围分组单独进 `isolated_groups`，展开容器按 `Dir → File` 输出
+  父子关系，聚合边保留关系计数与最多 10 条 `file:line` 证据。顶层 `src/` 只作源码根，
+  投影时省略该层但保留 `tests/`、`view/` 等真实目录；纯 `mod` 父入口声明边不参与文件级
+  SCC，若同时存在真实调用/引用仍如实标环；
+- 跨容器边默认收敛到折叠分组边界，只有同组内部、两组均展开或显式设置
+  `expand_cross_edges` 时才落到文件端点，避免展开核心分组后外部边炸成蛛网；
+- 蝴蝶流无焦点只给 `code_map` Top 10 推荐；有焦点时输出三栏富节点、双向预算化边和
+  Type/Trait 镜头；DSM 按 SCC 分块并反向拓扑排序，使非环依赖落在左下三角；
+- Treemap 按文件路径建树并压缩单子目录，文件叶子带 LOC、符号数、跨组耦合、未解析数
+  和孤立符号数；Audit Lens 输出完整覆盖率、未解析清单、可点击孤立符号与边审计；
+  Blast Radius 复用 `impact_many` 输出 d=0/1/2/3 节点和受影响文件；
+- 所有视图使用显式稳定排序；综合夹具断言乱序输入的 JSON 逐字节一致，真实本仓
+  `.codegraph` 的 release 集成测试对每次投影执行 100ms 预算；
+- `ViewRecipe` 只序列化视图、焦点、路径端点、展开容器、跨容器细线、过滤和叠加层开关，
+  不保存坐标；Web 默认开启传递约简；
 
 ## 10. MCP 接口
 
@@ -613,6 +650,7 @@ client → tools/call {name, arguments}
 | `find_symbol` | `query`、`kind?`、`limit?` | JSON `{hits}` |
 | `callers` | `symbol`、`depth?`、`limit?` | JSON `{target,sites}` |
 | `callees` | 同上 | JSON `{target,sites}` |
+| `trace_path` | `from`、`to`、`depth?`、`limit?`、`relations?` | JSON 路径子图 `{paths,nodes,edges,truncated}` |
 | `impact` | `target`、`depth?`、`relations?`、`limit?` | JSON `{target,files,sites,truncated}` |
 | `code_map` | `budget?` | 文本 |
 | `graph_stats` | — | JSON |
@@ -637,6 +675,78 @@ client → tools/call {name, arguments}
 - 工具 schema 只做加法；破坏性变更升 major 并在 `protocol.md` 记录；
 - 图文件 `schema` 独立版本化，不与 crate 版本绑定。
 
+### 10.6 本地只读 Bridge 与纯 WASM
+
+- `codegraph viz` 默认通过 `codegraph-viz-server` 启动同步只读服务，仅绑定
+  `127.0.0.1`；`--port 0` 自动选端口，`--no-open` 禁止打开浏览器，`--dev-ui <dir>`
+  指定只读静态资源目录；没有原生窗口或遗留渲染分支；
+- HTTP API 为 `/api/status`、`/api/search`、`/api/view/{arch,contributing,butterfly,path,dsm,treemap}`、
+  `/api/overlay/audit`、`POST /api/overlay/impact`、`/api/git-diff`、`/api/source`；
+  参数、过滤与预算直接适配 `codegraph-core` 查询，不在服务层实现图算法；
+- `/api/source` 拒绝绝对路径、任何 `..` 与盘符前缀，并对候选路径执行 `canonicalize`
+  和 `starts_with(root)`；符号链接逃逸同样拒绝。每次最多返回 200 行；
+- 非 Git 工作区的 `/api/git-diff` 返回 `{"files":[],"available":false}`，不是 500；
+- `codegraph-core` 默认特性为 `fs`。`viz-web` 使用 `default-features=false`，清单与状态
+  类型仍可序列化，但索引、磁盘加载和源码精度审计不编译；`ignore` 是 `fs` 可选依赖；
+- `VizEngine` 接收 `graph.json` 与可选清单，输出查询/视图 JSON 字符串。`npm run build:wasm`
+  使用 nightly `build-std=std,panic_abort` + `optimize_for_size`、wasm-bindgen 和 Binaryen
+  `-Oz --converge`，实测原始 `codegraph_viz_web_bg.wasm` 为 406,930 字节（397.4 KiB）；
+  脚本对 500 KiB 原始体积设硬门禁，不以 gzip 大小替代；
+- `web/` 是严格 TypeScript + React 四区工作台。`DataClient` 同时由 `HttpBridgeClient`
+  与 `WasmClient` 实现，不使用 mock 数据；顶部提供视图/导航/Cmd+K，左栏提供大纲、过滤
+  与孤立目录，中栏使用 React Flow 富卡片，右栏显示定义、签名、边证据、200 行源码与
+  `vscode://file` 链接；
+- ELK 计算全部在 Worker 中。由于 `elk.bundled` 的伪 Worker 与真实 Worker 语义冲突，
+  `elk.worker.ts` 只运行官方 API，`elk-engine.worker.ts` 运行算法；两层 requestId 闸门
+  丢弃旧结果。架构图使用 DOWN 分层，蝴蝶流使用 RIGHT 三栏，边带对数权重和精确证据；
+- 三种图均使用 ELK `ORTHOGONAL` 走廊。架构边挂到源/目标的最低共同祖先容器，Worker
+  同时保留节点父相对坐标和每条 `section` 的拐点，并按 `edge.container` 的祖先原点转换为
+  画布绝对坐标；`ElkOrthogonalEdge` 绘制圆角折线、固定尺寸实心箭头和弧长中点标签。
+  不得退回丢失拐点的默认贝塞尔直连；节点拖动时才回退动态 SmoothStep；
+- `useInteractiveGraph` 统一三视图的拖动/复位与聚焦：边聚焦保留两端并淡化其余元素，
+  节点聚焦以橙色表示出边、青绿色表示入边、红色表示循环；选中边沿流向显示虚线动画。
+  展开容器空白区不拦截内部边，标题栏仍可拖动；布局或展开变化后重新 `fitView`，MiniMap
+  容器使用半透明填充；
+- `NavHistory<ViewRecipe>` 支持后退、前进与分叉截断。过滤器通过共享参数投影传给客户端，
+  搜索、Pin、单节点展开与 1–3 跳深度均只改变语义状态；
+- 复合容器使用 ELK `INCLUDE_CHILDREN`、BFS 环处理、NETWORK_SIMPLEX 节点放置和
+  LAYER_SWEEP 交叉最小化；Worker 保留相对父坐标，React Flow 使用 `parentId`。核心与视图输入
+  采用确定性排序；`MODEL_ORDER` 不支持 `INCLUDE_CHILDREN` 嵌套子图（ELK 0.12 会显式拒绝，
+  0.11 表现为内部空引用），故复合图不启用该选项。双击或按钮展开/收起，
+  `directory_count + file_count` 给出精确活跃节点数，触达 250 即阻止展开，并提供
+  “切换 DSM / 先折叠其它容器”选择；
+- 聚合边点击进入 `/api/view/contributing` 明细，不以 10 条样例冒充完整清单；端点保留
+  `group:` / `file:` 类型，文件对只查询该对文件，绝不扩大成整组。每条明细
+  都保留原始 src/dst、关系、置信度与 `file:line`，点击后直接定位右栏源码；
+- 路径追踪器提供 A/B 真实候选消歧、最短路径切换和边证据；并行调用边只产生一个节点级
+  BFS 状态，但所有调用行都保留。不可达显式显示，不当作异常；
+- Treemap 使用独立 Canvas 2D 与递归 squarify，面积指标和连续颜色指标可切换，支持 DPR、
+  ResizeObserver、悬停指标、键盘选择与点击文件钻入蝴蝶流。Vitest 验证面积比例、1000 节点
+  边界，以及 5000 文件布局 + 命中 `<30ms`；
+- TopBar 可激活 Audit Lens 与 Blast Radius。Audit 展示含零覆盖语言的完整清单、位置/身份
+  精度、未解析和孤立符号；Blast 优先使用选中节点，否则使用真实 `git diff --name-only`，
+  支持 d1–d3 重算。d1/2/3 在架构、蝴蝶、路径、DSM 和 Treemap 中统一为红/橙/黄，
+  面板显示对应图例；
+- diff 中未纳入图索引的 `file:` 震源由 Bridge 跳过，全部未索引时返回空波及面而非 400。
+  显式符号未找到仍是协议错误。两个面板都只读，诊断行可直接定位右栏源码；
+- DSM 提供分组/文件粒度与 25–200 上限，行列同时虚拟化，sticky 标题、SCC 块、反馈环、
+  上三角标记与单元格证据都来自核心投影；视口只挂载附近单元格，不构造全量矩阵 DOM；
+- 蝴蝶流可切换 Type/Trait 镜头，无焦点推荐也过滤为类型节点。`ViewRecipe` 的全部语义
+  字段（不含布局坐标）规范化后写入 URL hash 与 `localStorage`，刷新、复制 URL 和
+  hashchange 均可恢复；Blast 激活状态会从持久化焦点或 diff 自动重算。
+
+### 10.7 MCP Apps 离线微视图
+
+- `initialize` 同时声明 `resources` 与 `extensions["io.modelcontextprotocol/ui"]`；
+  `resources/list` 返回 `ui://codegraph/micro-view`，`resources/read` 返回
+  `text/html;profile=mcp-app` 的内嵌单文件 HTML，未知 URI 是 `-32602`；
+- `code_map`、`callers`、`callees`、`impact`、`trace_path` 的定义含
+  `_meta.ui.resourceUri`。结果新增 `structuredContent`，硬上限 20 节点/40 边，附 ViewRecipe；
+  原 `content[0].text` 的纯文本/JSON 序列化路径完全不变；
+- `web/mcp.html` 与 `microView.ts` 独立构建为 `codegraph-mcp/src/micro_view.html`。
+  HTML 通过 `ui/initialize`、`ui/notifications/tool-result` 和 `ui/open-link` 做 postMessage
+  JSON-RPC 交互；CSP 禁止网络连接，不引用 CDN、外部脚本或字体。
+
 ## 11. 配置
 
 ### 11.1 CLI（v0.1）
@@ -653,6 +763,9 @@ client → tools/call {name, arguments}
 | `--auto-index` | 关 | `mcp` 启动时先跑一次增量索引 |
 | `--watch <secs>` | 关 | `mcp` 后台看守:源码变了增量重建并热换图 |
 | `impact <target>...` | 一个或多个 | 多目标影响面（并集） |
+| `viz --port <n>` | 0 | 仅 127.0.0.1；0 自动选择空闲端口 |
+| `viz --no-open` | 关 | 启动 Bridge 但不自动打开浏览器 |
+| `viz --dev-ui <dir>` | `<root>/web/dist` | 只读静态前端目录 |
 | `--depth/--limit/--max` | 见各命令 | 查询预算 |
 
 ### 11.2 配置（P2）
@@ -822,11 +935,19 @@ max_file_bytes = 1048576
 |---|---|---|
 | `serde`/`serde_json` | 图/清单/协议序列化 | 核心依赖 |
 | `thiserror` | 错误类型 | 核心依赖 |
-| `ignore` | `.gitignore` 感知的文件遍历 | 核心依赖 |
+| `ignore` | `.gitignore` 感知的文件遍历 | 仅核心 `fs` 特性；WASM 不编译 |
+| `tiny_http` 0.12 | 同步只读本地 HTTP Bridge | MIT/Apache-2.0；仅 `codegraph-viz-server` |
+| `wasm-bindgen` 0.2.120 | `VizEngine` WASM 绑定 | MIT/Apache-2.0；仅 `codegraph-viz-web` |
 | `tree-sitter` / `tree-sitter-rust` | Rust 语法树 | 仅 `codegraph-rust` |
 | `tree-sitter-javascript` / `-typescript` / `-python` / `-cpp` / `-java` / `-go` | 其它语言语法树 | 仅 `codegraph-langs` |
 | `clap` | CLI 参数 | 仅 CLI |
 | `tempfile` | 测试临时目录 | 仅 dev |
+| `react` / `react-dom` | Web 工作台组件 | MIT；仅 `web/` |
+| `@xyflow/react` | 富节点关系图与交互 | MIT；仅 `web/` |
+| `elkjs` 0.11 | 独立 Worker 分层布局 | EPL-2.0；仅 `web/`，为计划指定布局引擎 |
+| `vite` / `typescript` | Web 构建与严格类型检查 | MIT/Apache-2.0；仅 `web/` |
+| `vitest` | Web 单元测试 | MIT；仅 `web/` dev |
+| `binaryen` 132 | `wasm-opt -Oz` 尺寸优化 | Apache-2.0；仅 `web/` 构建期 dev |
 
 P1 待新增：`blake3`（增量 hash）。`tree-sitter` 已作为 `codegraph-rust` 的依赖接入，
 核心层不依赖任何语法实现。

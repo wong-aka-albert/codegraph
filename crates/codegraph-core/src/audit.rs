@@ -14,11 +14,18 @@
 //!
 //! 本模块只读源码,不改图、不打印(输出由 CLI 负责)。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(feature = "fs")]
+use std::collections::HashMap;
+#[cfg(feature = "fs")]
 use std::fs;
+#[cfg(feature = "fs")]
 use std::path::Path;
 
-use crate::graph::{Confidence, Edge, Graph, NodeKind, Relation};
+use crate::graph::Relation;
+#[cfg(feature = "fs")]
+use crate::graph::{Confidence, Edge, Graph, NodeKind};
+use serde::{Deserialize, Serialize};
 
 /// 审计选项。
 #[derive(Debug, Clone)]
@@ -75,6 +82,7 @@ impl EdgeEvidence {
 }
 
 /// 按"能不能当目标"分桶的名字计数。
+#[cfg(feature = "fs")]
 struct LabelCounts<'a> {
     /// 自由函数(链接阶段对无限定调用只认这一种)。
     functions: HashMap<(&'a str, &'a str), usize>,
@@ -87,7 +95,7 @@ struct LabelCounts<'a> {
 }
 
 /// 分组计数。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditCounts {
     /// 核对了多少条。
     pub checked: usize,
@@ -98,7 +106,7 @@ pub struct AuditCounts {
 }
 
 /// 一条没通过核对的边(最多保留前 [`MAX_ISSUES`] 条)。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditIssue {
     /// 边起点。
     pub src: String,
@@ -118,7 +126,7 @@ pub struct AuditIssue {
 pub const MAX_ISSUES: usize = 50;
 
 /// 审计报告。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditReport {
     /// 核对的边数。
     pub checked: usize,
@@ -157,6 +165,7 @@ fn ratio(part: usize, total: usize) -> f64 {
 }
 
 /// 审计一张图。
+#[cfg(feature = "fs")]
 pub fn audit(graph: &Graph, root: &Path, options: &AuditOptions) -> AuditReport {
     let mut report = AuditReport::default();
 
@@ -287,6 +296,7 @@ pub fn audit(graph: &Graph, root: &Path, options: &AuditOptions) -> AuditReport 
 }
 
 /// 记录行附近是否真的出现了目标名。
+#[cfg(feature = "fs")]
 fn locate(graph: &Graph, edge: &Edge, lines: &[String], line_window: u32) -> bool {
     let Some(dst) = graph.node(&edge.dst) else {
         return false;
@@ -304,11 +314,13 @@ fn locate(graph: &Graph, edge: &Edge, lines: &[String], line_window: u32) -> boo
 /// 身份证据:抽取事实 → 唯一名 → 限定路径 → 导入。
 /// 一个文件导入的目标:具体文件 + 包目录。
 #[derive(Default)]
+#[cfg(feature = "fs")]
 struct Imports<'a> {
     files: Vec<&'a str>,
     directories: Vec<&'a str>,
 }
 
+#[cfg(feature = "fs")]
 impl Imports<'_> {
     fn covers(&self, file: &str) -> bool {
         self.files.contains(&file)
@@ -319,6 +331,7 @@ impl Imports<'_> {
     }
 }
 
+#[cfg(feature = "fs")]
 fn evidence<'a>(
     graph: &Graph,
     label_counts: &LabelCounts<'a>,
@@ -377,12 +390,14 @@ fn evidence<'a>(
 }
 
 /// 记录行本身(不扩散到 window),用于判断调用点写法。
+#[cfg(feature = "fs")]
 fn local_line<'a>(edge: &Edge, lines: &'a [String]) -> Option<&'a str> {
     let index = usize::try_from(edge.line).ok()?.checked_sub(1)?;
     lines.get(index).map(String::as_str)
 }
 
 /// 节点 ID 的作用域尾段:`a.rs::Agent::run` → `Agent`。
+#[cfg(feature = "fs")]
 fn scope_tail<'a>(id: &'a str, file: &str) -> Option<&'a str> {
     let scope = id.strip_prefix(file)?.strip_prefix("::")?;
     let (parent, _) = scope.rsplit_once("::")?;
@@ -392,6 +407,7 @@ fn scope_tail<'a>(id: &'a str, file: &str) -> Option<&'a str> {
 /// 读源码行;读不到返回 `None`(跨平台路径、非 UTF-8、越界路径都算读不到)。
 ///
 /// 图文件是外部输入,`..` 逃逸一律不读(§13 路径边界)。
+#[cfg(feature = "fs")]
 fn read_lines(root: &Path, file: &str) -> Option<Vec<String>> {
     if file.split('/').any(|segment| segment == "..") || file.starts_with('/') {
         return None;
@@ -400,7 +416,7 @@ fn read_lines(root: &Path, file: &str) -> Option<Vec<String>> {
     Some(text.lines().map(str::to_string).collect())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fs"))]
 mod tests {
     use super::*;
     use crate::graph::{Edge, Node, NodeKind};

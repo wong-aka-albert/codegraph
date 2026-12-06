@@ -29,8 +29,7 @@ use codegraph_core::{
 };
 use codegraph_mcp::{GraphService, McpServer};
 use codegraph_rust::RustExtractor;
-use codegraph_viz::run as run_viz;
-use codegraph_viz::{Level, VizOptions};
+use codegraph_viz_server::Bridge;
 
 /// codegraph:给 AI coding agent 的确定性代码图服务。
 #[derive(Debug, Parser)]
@@ -212,18 +211,20 @@ enum Command {
         #[arg(long)]
         no_gitignore: bool,
     },
-    /// 打开窗口,把图显示成关系图(需要图形环境)。
+    /// 启动只读本地 Bridge 并打开 Web 工作台。
     Viz {
         /// 图文件。
         #[arg(long, default_value = ".codegraph/graph.json")]
         graph: PathBuf,
-        /// 画哪一层:crate(默认,看 crate 之间怎么依赖)、file(看文件之间怎么连)、
-        /// symbol(看函数/方法/类型之间谁调谁)。
-        #[arg(long, default_value = "crate")]
-        level: String,
-        /// 截到这张图就退出,不开窗口(调试用)。
+        /// 监听 127.0.0.1 的端口；0 = 自动选择空闲端口。
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// 不自动打开浏览器。
         #[arg(long)]
-        snapshot: Option<PathBuf>,
+        no_open: bool,
+        /// 只读托管指定前端构建目录（默认尝试 <root>/web/dist）。
+        #[arg(long, value_name = "DIR")]
+        dev_ui: Option<PathBuf>,
     },
 }
 
@@ -312,26 +313,50 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ),
         Command::Viz {
             graph,
-            level,
-            snapshot,
-        } => viz(&graph, &level, snapshot),
+            port,
+            no_open,
+            dev_ui,
+        } => viz(&graph, port, no_open, dev_ui),
     }
 }
 
-/// 开窗口看图。层级名字写错就直接报错,不悄悄退回 crate 级。
+/// 打开只读本地 Web 工作台。
 fn viz(
     graph: &std::path::Path,
-    level: &str,
-    snapshot: Option<PathBuf>,
+    port: u16,
+    no_open: bool,
+    dev_ui: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let level = Level::parse(level)
-        .ok_or_else(|| format!("不认识的层级 `{level}`(可选:crate、file、symbol)"))?;
-    run_viz(VizOptions {
-        graph: graph.to_path_buf(),
-        level,
-        snapshot,
-    })
-    .map_err(|error| Box::new(std::io::Error::other(error)) as Box<dyn std::error::Error>)
+    let server = Bridge::open(graph, dev_ui)?.spawn(port)?;
+    let url = server.url();
+    println!("codegraph 工作台: {url}（仅监听 127.0.0.1，只读）");
+    if !no_open {
+        open_browser(&url)?;
+    }
+    server.wait()?;
+    Ok(())
+}
+
+fn open_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(url);
+        command
+    };
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    command.spawn().map(|_| ())
 }
 
 /// 用户可配的扫描开关:`index` 与 `mcp --auto-index/--watch` 共用同一份。

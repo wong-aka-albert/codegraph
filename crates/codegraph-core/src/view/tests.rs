@@ -1,0 +1,731 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::extract::{Language, UnresolvedRef};
+use crate::graph::{Confidence, Edge, Graph, Node, NodeKind, Relation};
+use crate::manifest::{IndexManifest, LanguageCoverage};
+use crate::query::{ContextSide, QueryOptions, trace_paths};
+use crate::store::GraphFile;
+
+fn add_file(graph: &mut Graph, path: &str, lines: u32) {
+    let language = Language::from_path(path)
+        .map(|language| language.as_str())
+        .or_else(|| Language::code_tag(path));
+    graph.add_node(Node::file_with_meta(path, lines, language));
+}
+
+fn add_symbol(graph: &mut Graph, file: &str, scope: &str, kind: NodeKind, line: u32) -> String {
+    let id = format!("{file}::{scope}");
+    graph.add_node(Node {
+        id: id.clone(),
+        label: scope.rsplit("::").next().unwrap_or(scope).to_string(),
+        kind,
+        file: file.to_string(),
+        line,
+        end_line: line + 1,
+        signature: None,
+        language: Language::from_path(file).map(|language| language.as_str().to_string()),
+    });
+    graph.add_edge(Edge {
+        src: format!("file:{file}"),
+        dst: id.clone(),
+        relation: Relation::Contains,
+        confidence: Confidence::Extracted,
+        file: Some(file.to_string()),
+        line,
+    });
+    id
+}
+
+fn add_edge(graph: &mut Graph, src: &str, dst: &str, relation: Relation, file: &str, line: u32) {
+    graph.add_edge(Edge {
+        src: src.to_string(),
+        dst: dst.to_string(),
+        relation,
+        confidence: Confidence::Extracted,
+        file: Some(file.to_string()),
+        line,
+    });
+}
+
+fn fixture() -> (Graph, GraphFile, IndexManifest) {
+    let mut graph = Graph::new();
+    let files = [
+        "crates/cycle_a/src/lib.rs",
+        "crates/cycle_b/src/lib.rs",
+        "crates/dag_a/src/lib.rs",
+        "crates/dag_b/src/lib.rs",
+        "crates/dag_c/src/lib.rs",
+        "plugins/go_main/main.go",
+        "plugins/go_lib/lib.go",
+        "web/src/deep/index.ts",
+        "deploy/deploy.sh",
+        "crates/dag_a/tests/a_test.rs",
+    ];
+    for (index, file) in files.iter().enumerate() {
+        add_file(&mut graph, file, 10 + index as u32);
+    }
+    let cycle_a = add_symbol(
+        &mut graph,
+        "crates/cycle_a/src/lib.rs",
+        "run",
+        NodeKind::Function,
+        2,
+    );
+    let cycle_b = add_symbol(
+        &mut graph,
+        "crates/cycle_b/src/lib.rs",
+        "run",
+        NodeKind::Function,
+        2,
+    );
+    let dag_a = add_symbol(
+        &mut graph,
+        "crates/dag_a/src/lib.rs",
+        "run",
+        NodeKind::Function,
+        2,
+    );
+    let dag_b = add_symbol(
+        &mut graph,
+        "crates/dag_b/src/lib.rs",
+        "run",
+        NodeKind::Function,
+        2,
+    );
+    let dag_c = add_symbol(
+        &mut graph,
+        "crates/dag_c/src/lib.rs",
+        "run",
+        NodeKind::Function,
+        2,
+    );
+    add_symbol(
+        &mut graph,
+        "plugins/go_main/main.go",
+        "main",
+        NodeKind::Function,
+        2,
+    );
+    add_symbol(
+        &mut graph,
+        "plugins/go_lib/lib.go",
+        "helper",
+        NodeKind::Function,
+        2,
+    );
+    add_symbol(
+        &mut graph,
+        "web/src/deep/index.ts",
+        "unused",
+        NodeKind::Function,
+        3,
+    );
+    add_symbol(
+        &mut graph,
+        "crates/dag_a/tests/a_test.rs",
+        "works",
+        NodeKind::Function,
+        1,
+    );
+    let agent = add_symbol(
+        &mut graph,
+        "crates/dag_a/src/lib.rs",
+        "Agent",
+        NodeKind::Struct,
+        4,
+    );
+    let agent_new = add_symbol(
+        &mut graph,
+        "crates/dag_a/src/lib.rs",
+        "Agent::new",
+        NodeKind::Method,
+        5,
+    );
+    add_edge(
+        &mut graph,
+        &agent,
+        &agent_new,
+        Relation::Contains,
+        "crates/dag_a/src/lib.rs",
+        5,
+    );
+    let store = add_symbol(
+        &mut graph,
+        "crates/dag_b/src/lib.rs",
+        "Store",
+        NodeKind::Struct,
+        4,
+    );
+    let store_new = add_symbol(
+        &mut graph,
+        "crates/dag_b/src/lib.rs",
+        "Store::new",
+        NodeKind::Method,
+        5,
+    );
+    add_edge(
+        &mut graph,
+        &store,
+        &store_new,
+        Relation::Contains,
+        "crates/dag_b/src/lib.rs",
+        5,
+    );
+    let trait_id = add_symbol(
+        &mut graph,
+        "crates/dag_a/src/lib.rs",
+        "Measurable",
+        NodeKind::Trait,
+        7,
+    );
+    add_edge(
+        &mut graph,
+        &agent,
+        &trait_id,
+        Relation::Implements,
+        "crates/dag_a/src/lib.rs",
+        8,
+    );
+
+    add_edge(
+        &mut graph,
+        &cycle_a,
+        &cycle_b,
+        Relation::Calls,
+        "crates/cycle_a/src/lib.rs",
+        3,
+    );
+    add_edge(
+        &mut graph,
+        &cycle_b,
+        &cycle_a,
+        Relation::Calls,
+        "crates/cycle_b/src/lib.rs",
+        3,
+    );
+    add_edge(
+        &mut graph,
+        &dag_a,
+        &dag_b,
+        Relation::Calls,
+        "crates/dag_a/src/lib.rs",
+        10,
+    );
+    add_edge(
+        &mut graph,
+        &dag_b,
+        &dag_c,
+        Relation::Calls,
+        "crates/dag_b/src/lib.rs",
+        11,
+    );
+    add_edge(
+        &mut graph,
+        &dag_a,
+        &dag_c,
+        Relation::Calls,
+        "crates/dag_a/src/lib.rs",
+        12,
+    );
+
+    graph.add_node(Node {
+        id: "dir:plugins/go_lib".into(),
+        label: "go_lib".into(),
+        kind: NodeKind::Module,
+        file: "plugins/go_lib/".into(),
+        line: 0,
+        end_line: 0,
+        signature: None,
+        language: Some("go".into()),
+    });
+    add_edge(
+        &mut graph,
+        "dir:plugins/go_lib",
+        "file:plugins/go_lib/lib.go",
+        Relation::Contains,
+        "plugins/go_lib/lib.go",
+        0,
+    );
+    add_edge(
+        &mut graph,
+        "file:plugins/go_main/main.go",
+        "dir:plugins/go_lib",
+        Relation::Imports,
+        "plugins/go_main/main.go",
+        1,
+    );
+
+    let unresolved = UnresolvedRef {
+        src: dag_a,
+        relation: Relation::Calls,
+        name: "missing".into(),
+        qualifier: String::new(),
+        file: "crates/dag_a/src/lib.rs".into(),
+        line: 13,
+    };
+    let graph_file = GraphFile::from_parts(&graph, "", vec![unresolved]);
+    let mut manifest = IndexManifest::new(std::path::Path::new(""), "fixture");
+    manifest.coverage.insert(
+        "ruby".into(),
+        LanguageCoverage {
+            files: 2,
+            extracted: 0,
+        },
+    );
+    manifest.coverage.insert(
+        "rust".into(),
+        LanguageCoverage {
+            files: 6,
+            extracted: 6,
+        },
+    );
+    (graph, graph_file, manifest)
+}
+
+fn edge<'a>(view: &'a ArchitectureView, src: &str, dst: &str) -> &'a ArchEdge {
+    view.edges
+        .iter()
+        .find(|edge| edge.src == src && edge.dst == dst)
+        .unwrap_or_else(|| panic!("缺少边 {src} → {dst}: {:?}", view.edges))
+}
+
+fn closure(view: &ArchitectureView, reduce: bool) -> BTreeSet<(String, String)> {
+    let nodes: BTreeSet<String> = view
+        .nodes
+        .iter()
+        .filter(|node| node.kind == ArchNodeKind::Group)
+        .map(|node| node.id.clone())
+        .collect();
+    let mut adjacency: BTreeMap<String, Vec<String>> = nodes
+        .iter()
+        .map(|node| (node.clone(), Vec::new()))
+        .collect();
+    for edge in &view.edges {
+        if reduce && edge.is_transitive_redundant {
+            continue;
+        }
+        adjacency
+            .entry(edge.src.clone())
+            .or_default()
+            .push(edge.dst.clone());
+    }
+    let mut result = BTreeSet::new();
+    for start in nodes {
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::from([start.clone()]);
+        while let Some(current) = queue.pop_front() {
+            for next in adjacency.get(&current).into_iter().flatten() {
+                if seen.insert(next.clone()) {
+                    result.insert((start.clone(), next.clone()));
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn architecture_marks_cycles_reduction_packages_and_isolated_groups() {
+    let (graph, _, _) = fixture();
+    let view = architecture_view(&graph, &ArchOptions::default());
+    assert!(edge(&view, "group:crates/cycle_a", "group:crates/cycle_b").is_feedback_cycle);
+    assert!(edge(&view, "group:crates/cycle_b", "group:crates/cycle_a").is_feedback_cycle);
+    assert!(edge(&view, "group:crates/dag_a", "group:crates/dag_c").is_transitive_redundant);
+    assert!(!edge(&view, "group:crates/dag_a", "group:crates/dag_b").is_transitive_redundant);
+    assert!(!edge(&view, "group:crates/dag_b", "group:crates/dag_c").is_transitive_redundant);
+    assert_eq!(closure(&view, false), closure(&view, true));
+    let isolated: Vec<&str> = view
+        .isolated_groups
+        .iter()
+        .map(|node| node.path.as_str())
+        .collect();
+    assert_eq!(isolated, vec!["deploy", "web"]);
+    assert!(view.nodes.iter().all(|node| node.path != "web"));
+
+    let package = edge(&view, "group:plugins/go_main", "group:plugins/go_lib");
+    assert_eq!(package.ref_count, 1);
+    assert_eq!(package.sample_callsites[0].line, 1);
+    assert_eq!(
+        package.sample_callsites[0].file.as_deref(),
+        Some("plugins/go_main/main.go")
+    );
+    let dag_group = view
+        .nodes
+        .iter()
+        .find(|node| node.path == "crates/dag_a")
+        .expect("DAG 分组");
+    assert_eq!(
+        dag_group.directory_count, 1,
+        "省略 src 源码根，仅保留 tests 目录"
+    );
+    let contributing = contributing_links(&graph, "crates/dag_a", "crates/dag_c", 10);
+    assert_eq!(contributing.len(), 1);
+    assert_eq!(contributing[0].line, 12);
+
+    let reduced = architecture_view(
+        &graph,
+        &ArchOptions {
+            reduce: true,
+            ..ArchOptions::default()
+        },
+    );
+    assert!(
+        reduced
+            .edges
+            .iter()
+            .all(|edge| !edge.is_transitive_redundant)
+    );
+
+    let expanded = architecture_view(
+        &graph,
+        &ArchOptions {
+            expanded_containers: vec!["crates/dag_a".into()],
+            ..ArchOptions::default()
+        },
+    );
+    assert!(expanded.nodes.iter().any(|node| {
+        node.id == "file:crates/dag_a/src/lib.rs"
+            && node.parent.as_deref() == Some("group:crates/dag_a")
+    }));
+    assert!(
+        !expanded
+            .nodes
+            .iter()
+            .any(|node| node.id == "dir:crates/dag_a/src")
+    );
+    assert!(
+        expanded
+            .edges
+            .iter()
+            .any(|edge| { edge.src == "group:crates/dag_a" && edge.dst == "group:crates/dag_b" })
+    );
+    assert!(!expanded.edges.iter().any(|edge| {
+        edge.src == "file:crates/dag_a/src/lib.rs" && edge.dst == "group:crates/dag_b"
+    }));
+
+    let cross = architecture_view(
+        &graph,
+        &ArchOptions {
+            expanded_containers: vec!["crates/dag_a".into()],
+            expand_cross_edges: true,
+            ..ArchOptions::default()
+        },
+    );
+    assert!(cross.edges.iter().any(|edge| {
+        edge.src == "file:crates/dag_a/src/lib.rs" && edge.dst == "group:crates/dag_b"
+    }));
+
+    let compressed = architecture_view(
+        &graph,
+        &ArchOptions {
+            expanded_containers: vec!["crates/dag_b".into()],
+            ..ArchOptions::default()
+        },
+    );
+    assert!(compressed.nodes.iter().any(|node| {
+        node.id == "file:crates/dag_b/src/lib.rs"
+            && node.parent.as_deref() == Some("group:crates/dag_b")
+    }));
+    assert!(
+        !compressed
+            .nodes
+            .iter()
+            .any(|node| node.id == "dir:crates/dag_b/src")
+    );
+
+    let precise = contributing_links_for_endpoints(
+        &graph,
+        "file:crates/dag_a/src/lib.rs",
+        "file:crates/dag_c/src/lib.rs",
+        10,
+    );
+    assert_eq!(precise.len(), 1);
+    assert!(
+        contributing_links_for_endpoints(
+            &graph,
+            "file:crates/dag_a/tests/a_test.rs",
+            "file:crates/dag_c/src/lib.rs",
+            10,
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn rust_module_declarations_do_not_create_false_file_cycles() {
+    let mut graph = Graph::new();
+    for file in [
+        "crates/module_demo/src/lib.rs",
+        "crates/module_demo/src/child.rs",
+        "crates/other/src/lib.rs",
+    ] {
+        add_file(&mut graph, file, 20);
+    }
+    let parent = add_symbol(
+        &mut graph,
+        "crates/module_demo/src/lib.rs",
+        "parent",
+        NodeKind::Function,
+        3,
+    );
+    let child = add_symbol(
+        &mut graph,
+        "crates/module_demo/src/child.rs",
+        "child",
+        NodeKind::Function,
+        3,
+    );
+    let other = add_symbol(
+        &mut graph,
+        "crates/other/src/lib.rs",
+        "other",
+        NodeKind::Function,
+        3,
+    );
+    add_edge(
+        &mut graph,
+        "file:crates/module_demo/src/lib.rs",
+        "file:crates/module_demo/src/child.rs",
+        Relation::Imports,
+        "crates/module_demo/src/lib.rs",
+        1,
+    );
+    add_edge(
+        &mut graph,
+        "file:crates/module_demo/src/child.rs",
+        "file:crates/module_demo/src/lib.rs",
+        Relation::Imports,
+        "crates/module_demo/src/child.rs",
+        1,
+    );
+    add_edge(
+        &mut graph,
+        &child,
+        &other,
+        Relation::Calls,
+        "crates/module_demo/src/child.rs",
+        4,
+    );
+    let options = ArchOptions {
+        expanded_containers: vec!["crates/module_demo".into()],
+        ..ArchOptions::default()
+    };
+    let view = architecture_view(&graph, &options);
+    assert!(
+        !edge(
+            &view,
+            "file:crates/module_demo/src/lib.rs",
+            "file:crates/module_demo/src/child.rs",
+        )
+        .is_feedback_cycle
+    );
+    assert!(
+        !edge(
+            &view,
+            "file:crates/module_demo/src/child.rs",
+            "file:crates/module_demo/src/lib.rs",
+        )
+        .is_feedback_cycle
+    );
+    assert!(
+        view.nodes
+            .iter()
+            .filter(|node| node.kind == ArchNodeKind::File)
+            .all(|node| !node.has_cycle)
+    );
+
+    // 一旦父模块也真实调用子模块，双向关系仍然是有效循环，不能被过滤。
+    add_edge(
+        &mut graph,
+        &parent,
+        &child,
+        Relation::Calls,
+        "crates/module_demo/src/lib.rs",
+        5,
+    );
+    let cyclic = architecture_view(&graph, &options);
+    assert!(
+        edge(
+            &cyclic,
+            "file:crates/module_demo/src/lib.rs",
+            "file:crates/module_demo/src/child.rs",
+        )
+        .is_feedback_cycle
+    );
+    assert!(
+        edge(
+            &cyclic,
+            "file:crates/module_demo/src/child.rs",
+            "file:crates/module_demo/src/lib.rs",
+        )
+        .is_feedback_cycle
+    );
+}
+
+#[test]
+fn butterfly_dsm_treemap_and_overlays_are_complete() {
+    let (graph, graph_file, manifest) = fixture();
+    let recommendations = butterfly_view(&graph, None, &ButterflyOptions::default());
+    assert!(!recommendations.recommendations.is_empty());
+    assert!(recommendations.recommendations.len() <= 10);
+    assert!(recommendations.nodes.is_empty());
+    let focused = butterfly_view(
+        &graph,
+        Some(&"crates/dag_a/src/lib.rs::run".to_string()),
+        &ButterflyOptions {
+            hops_in: 1,
+            hops_out: 2,
+            ..ButterflyOptions::default()
+        },
+    );
+    assert!(
+        focused
+            .nodes
+            .iter()
+            .any(|node| node.side == ContextSide::Focus)
+    );
+    assert!(
+        focused
+            .nodes
+            .iter()
+            .any(|node| node.side == ContextSide::Outbound)
+    );
+    assert!(focused.edges.iter().all(|edge| edge.file.is_some()));
+    let typed = butterfly_view(
+        &graph,
+        Some(&"crates/dag_a/src/lib.rs::Agent".to_string()),
+        &ButterflyOptions {
+            type_model_only: true,
+            ..ButterflyOptions::default()
+        },
+    );
+    assert!(typed.nodes.iter().all(|node| {
+        matches!(
+            node.kind,
+            NodeKind::Struct | NodeKind::Enum | NodeKind::Trait | NodeKind::Impl
+        )
+    }));
+    assert!(typed.edges.iter().all(|edge| {
+        matches!(
+            edge.relation,
+            Relation::Implements | Relation::Inherits | Relation::References
+        )
+    }));
+
+    let dsm = dsm_view(&graph, &DsmOptions::default());
+    assert!(!dsm.items.is_empty());
+    assert!(!dsm.cells.is_empty());
+    assert!(dsm.cycle_blocks.iter().any(|block| {
+        block.items.contains(&"group:crates/cycle_a".to_string())
+            && block.items.contains(&"group:crates/cycle_b".to_string())
+    }));
+    assert!(
+        dsm.cells
+            .iter()
+            .filter(|cell| !cell.is_cycle)
+            .all(|cell| !cell.in_upper_triangle)
+    );
+    let file_dsm = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::File,
+            ..DsmOptions::default()
+        },
+    );
+    assert!(file_dsm.items.len() >= 10);
+
+    let treemap = treemap_view(&graph, &graph_file, &TreemapOptions::default());
+    fn find_file<'a>(nodes: &'a [TreemapNode], path: &str) -> Option<&'a TreemapNode> {
+        for node in nodes {
+            if node.path == path && node.kind == TreemapNodeKind::File {
+                return Some(node);
+            }
+            if let Some(found) = find_file(&node.children, path) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let dag_file = find_file(&treemap.roots, "crates/dag_a/src/lib.rs").expect("文件叶子");
+    assert_eq!(dag_file.loc, 12);
+    assert!(dag_file.symbol_count >= 4);
+    assert_eq!(dag_file.unresolved_count, 1);
+    assert!(dag_file.cross_coupling >= 2);
+    let web_file = find_file(&treemap.roots, "web/src/deep/index.ts").expect("Web 文件");
+    assert_eq!(web_file.isolated_symbol_count, 1);
+    assert!(treemap.roots.iter().any(|node| node.label.contains('/')));
+
+    let audit = audit_overlay(&graph, &graph_file, &manifest);
+    assert_eq!(audit.coverage["ruby"].extracted, 0);
+    assert_eq!(audit.unresolved.len(), 1);
+    assert!(audit.isolated_symbols.iter().any(|node| {
+        node.id == "web/src/deep/index.ts::unused"
+            && node.file == "web/src/deep/index.ts"
+            && node.line == 3
+    }));
+    assert!(!audit.source_available);
+
+    let impact = impact_overlay(&graph, &[dag_target()], 3, 50);
+    assert!(impact.nodes.iter().any(|node| node.depth == 0));
+    assert!(
+        impact
+            .nodes
+            .iter()
+            .any(|node| { node.id == "crates/dag_a/src/lib.rs::run" && node.depth == 1 })
+    );
+    assert!(!impact.files.is_empty());
+}
+
+fn dag_target() -> String {
+    "crates/dag_c/src/lib.rs::run".to_string()
+}
+
+#[test]
+fn shuffled_inputs_produce_byte_identical_view_json() {
+    let (graph, graph_file, manifest) = fixture();
+    let mut shuffled_file = graph_file.clone();
+    shuffled_file.nodes.reverse();
+    shuffled_file.edges.reverse();
+    shuffled_file.unresolved.reverse();
+    let shuffled = Graph::from_parts(shuffled_file.nodes.clone(), shuffled_file.edges.clone());
+
+    fn all_views(graph: &Graph, file: &GraphFile, manifest: &IndexManifest) -> Value {
+        json!({
+            "arch": architecture_view(graph, &ArchOptions {
+                expanded_containers: vec!["crates/dag_a".into()],
+                ..ArchOptions::default()
+            }),
+            "butterfly": butterfly_view(graph, Some(&"crates/dag_a/src/lib.rs::run".to_string()), &ButterflyOptions {
+                hops_in: 2,
+                hops_out: 2,
+                ..ButterflyOptions::default()
+            }),
+            "path": trace_paths(graph, &"crates/dag_a/src/lib.rs::run".to_string(), &dag_target(), &[Relation::Calls], &QueryOptions { depth: 4, limit: 20, ..QueryOptions::default() }),
+            "dsm": dsm_view(graph, &DsmOptions::default()),
+            "treemap": treemap_view(graph, file, &TreemapOptions::default()),
+            "audit": audit_overlay(graph, file, manifest),
+            "impact": impact_overlay(graph, &[dag_target()], 3, 50),
+        })
+    }
+    let first = serde_json::to_string(&all_views(&graph, &graph_file, &manifest)).unwrap();
+    let second = serde_json::to_string(&all_views(&shuffled, &shuffled_file, &manifest)).unwrap();
+    assert_eq!(first, second);
+}
+
+#[test]
+fn grouping_and_recipe_are_stable() {
+    assert_eq!(group_of("crates/foo/src/lib.rs"), "crates/foo");
+    assert_eq!(group_of("plugins/demo/index.ts"), "plugins/demo");
+    assert_eq!(group_of("web/app.ts"), "web");
+    assert_eq!(group_of("build.rs"), "(root)");
+    let mut recipe = ViewRecipe {
+        expanded_containers: vec!["z".into(), "a".into(), "z".into()],
+        ..ViewRecipe::default()
+    };
+    recipe.normalize();
+    assert_eq!(recipe.expanded_containers, vec!["a", "z"]);
+}

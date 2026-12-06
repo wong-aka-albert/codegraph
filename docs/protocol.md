@@ -13,8 +13,10 @@
 
 ```
 client → initialize
-server → {protocolVersion, capabilities:{tools:{}}, serverInfo, instructions}
+server → {protocolVersion, capabilities:{tools:{},resources:{},extensions:{"io.modelcontextprotocol/ui":{}}}, serverInfo, instructions}
 client → notifications/initialized
+client → resources/list                 # MCP Apps 客户端可选
+server → {resources:[{uri:"ui://codegraph/micro-view",mimeType:"text/html;profile=mcp-app"}]}
 client → tools/list
 server → {tools:[...]}
 client → tools/call {name, arguments}
@@ -35,6 +37,21 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 - `root`（P2 多 workspace）：由宿主注入，必须是 canonical 路径；v0.1 单图，
   传入不一致的 root 会报 `INVALID_ARGUMENT`；
 - 错误码：`INVALID_ARGUMENT`、`NOT_FOUND`、`AMBIGUOUS`、`INTERNAL`。
+
+### 3.1 MCP Apps（SEP-1865，加法能力）
+
+- `resources/read {uri:"ui://codegraph/micro-view"}` 返回单个 `contents` 项：
+  `{uri,mimeType:"text/html;profile=mcp-app",text:"<!doctype html>..."}`。未知 URI 返回
+  JSON-RPC `-32602`；资源完全内嵌，不读取磁盘；
+- `code_map`、`callers`、`callees`、`impact`、`trace_path` 的 `tools/list` 定义增加
+  `_meta:{"ui":{"resourceUri":"ui://codegraph/micro-view"}}`，其它工具没有此字段；
+- 这五个工具的成功结果增加 `structuredContent`：
+  `{version:1,kind,title,budget:{maxNodes:20,maxEdges:40},truncated,nodes,edges,recipe}`。
+  节点只含 `id/label/kind/file/line/depth/side`，边保留关系、置信度与 `file:line`；
+- **兼容保证**：`content[0].text`、`isError` 及原有文本 JSON 字段不变；微视图是额外投影，
+  不返回整图。不支持 MCP Apps 的客户端可完全忽略 `structuredContent` 与 `_meta`；
+- 微视图 HTML 由 `cd web && npm run build:mcp` 重建。它只通过 postMessage 接收
+  `ui/notifications/tool-result`，按钮发送 `ui/open-link` 并携带 ViewRecipe；CSP 禁止联网。
 
 ## 4. 工具
 
@@ -118,7 +135,78 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 
 正向 `calls`，参数/响应同 `callers`（`sites` 是被调用者）。
 
-### 4.4 `impact`
+### 4.4 `trace_path`
+
+追踪两个已消歧目标之间的有向简单路径。使用迭代 BFS，最短路径优先；路径内不重复节点，
+因此有环图不会死循环。`limit` 限制路径数，内部访问状态上限为 5,000；达到预算时
+`truncated=true`。不可达不是错误，而是 `reachable=false` 与空 `paths`。
+
+请求：
+
+```json
+{
+  "name": "trace_path",
+  "arguments": {
+    "from": "src/main.rs::main",
+    "to": "save_atomic",
+    "depth": 4,
+    "limit": 20,
+    "relations": ["calls", "references"]
+  }
+}
+```
+
+响应（`content[0].text` 是 JSON）：
+
+```json
+{
+  "from": "src/main.rs::main",
+  "to": "src/store.rs::save_atomic",
+  "reachable": true,
+  "paths": [["src/main.rs::main", "src/store.rs::save_atomic"]],
+  "nodes": [
+    {
+      "id": "src/main.rs::main",
+      "label": "main",
+      "kind": "function",
+      "file": "src/main.rs",
+      "line": 1,
+      "end_line": 4,
+      "language": "rust"
+    },
+    {
+      "id": "src/store.rs::save_atomic",
+      "label": "save_atomic",
+      "kind": "function",
+      "file": "src/store.rs",
+      "line": 8,
+      "end_line": 12,
+      "language": "rust"
+    }
+  ],
+  "edges": [
+    {
+      "src": "src/main.rs::main",
+      "dst": "src/store.rs::save_atomic",
+      "relation": "calls",
+      "confidence": "INFERRED",
+      "file": "src/main.rs",
+      "line": 3
+    }
+  ],
+  "truncated": false
+}
+```
+
+- `from`、`to` 必填，分别经 `resolve_target` 解析；任一端多义都返回原有 `AMBIGUOUS`
+  候选列表，绝不按同名猜目标；
+- `depth` 默认 4，范围 1–4；`limit` 默认 50，范围 1–200；
+- `relations` 缺省为 `["calls"]`，可指定其它关系；空数组等价于缺省；
+- `paths` 按跳数、完整节点 ID 序列稳定排序；`nodes` 按 ID 排序；`edges` 按端点、关系、
+  位置稳定排序，并保留原始 `confidence` 与 `file:line`；
+- `from == to` 时返回一条仅含该节点的零跳路径。
+
+### 4.5 `impact`
 
 评估改动一个或多个目标的波及面。
 
@@ -172,7 +260,7 @@ server → {content:[{type:"text",text:"..."}], isError:false}
   `calls/imports/references/implements/inherits/uses/contains`；
 - `truncated=true` 表示预算截断，建议缩小范围。
 
-### 4.5 `code_map`
+### 4.6 `code_map`
 
 紧凑仓库地图（文本，不是 JSON）。
 
@@ -199,7 +287,7 @@ src — 5 files, 30 symbols
 - 分组上限 4–40；每组最多 3 个符号；
 - 末尾可能提示“还有更多分组”。
 
-### 4.6 `graph_stats`
+### 4.7 `graph_stats`
 
 请求：`{ "name": "graph_stats", "arguments": {} }`
 
@@ -216,7 +304,7 @@ src — 5 files, 30 symbols
 }
 ```
 
-### 4.7 `import_cycles`
+### 4.8 `import_cycles`
 
 检测文件级循环导入（强连通分量）。
 
@@ -238,7 +326,7 @@ src — 5 files, 30 symbols
 - `max` 默认 20，上限 200；
 - 单节点自环也会返回。
 
-### 4.8 `status`
+### 4.9 `status`
 
 请求：`{ "name": "status", "arguments": {} }`
 
@@ -320,7 +408,7 @@ src — 5 files, 30 symbols
   说明增量生效；`failed` > 0 表示有文件读取/解析失败（见 `warnings`），这些文件
   保留了旧分片且没有写入新戳，下次 index 会重试。
 
-### 4.9 `refresh`
+### 4.10 `refresh`
 
 从磁盘重新加载图文件（重新 `codegraph index` 后调用）。
 
