@@ -8,11 +8,14 @@
 //! 工具面只暴露"任务级"查询(找符号、谁调用、影响面、仓库地图),
 //! 不暴露整张图;所有结果带 `file:line`,并受 `limit`/`budget` 约束。
 
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use codegraph_core::{
-    DEFAULT_IMPACT_RELATIONS, Graph, NodeKind, QueryOptions, Relation, ResolveError, SymbolQuery,
-    callees, callers, code_map, impact_many, import_cycles, resolve_target, search, trace_paths,
+    ArchOptions, ContextSide, DEFAULT_IMPACT_RELATIONS, FilterOptions, Graph, Node, NodeKind,
+    QueryOptions, Relation, ResolveError, SymbolQuery, architecture_view, callees, callers,
+    code_map, contributing_links_for_endpoints, impact_many, import_cycles, resolve_target, search,
+    symbol_context, trace_paths,
 };
 use serde_json::{Value, json};
 
@@ -143,10 +146,54 @@ pub fn definitions() -> Value {
                     "relations": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "可选:只走这些关系(calls/imports/references/implements/inherits/uses/contains)"
+                        "description": "可选:只走这些关系(calls/imports/references/implements/inherits/uses)"
+                    },
+                    "hide_tests": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "可选:是否从结果中过滤测试代码"
                     }
                 },
                 "required": []
+            }
+        },
+        {
+            "name": "symbol_context",
+            "description": "单次调用获取符号的定义位置、签名、作用域、双向多关系上下文(calls/references/implements/inherits)与本文件未解析盲区提示。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string", "description": "符号名、节点 ID 或路径" },
+                    "hops_in": { "type": "integer", "minimum": 0, "maximum": 2, "default": 1 },
+                    "hops_out": { "type": "integer", "minimum": 0, "maximum": 2, "default": 1 },
+                    "relations": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选:过滤边关系(calls/references/implements/inherits/imports/uses)"
+                    },
+                    "hide_tests": { "type": "boolean", "default": false, "description": "可选:是否隐藏测试邻域" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 40 }
+                },
+                "required": ["symbol"]
+            }
+        },
+        {
+            "name": "architecture",
+            "description": "返回模块/crate 分层拓扑(topo_layer、跨组聚合边、循环反馈边与孤立组)；同时传入 src 与 dst 时下钻两模块之间的精确引用证据。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "expanded": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选:展开指定分组路径到内部文件"
+                    },
+                    "src": { "type": "string", "description": "可选:与 dst 成对传入，查看两模块/文件间的精确贡献引用" },
+                    "dst": { "type": "string", "description": "可选:目标模块/文件路径" },
+                    "hide_tests": { "type": "boolean", "default": true },
+                    "reduce": { "type": "boolean", "default": false, "description": "传递约简，折叠跨层冗余边" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                }
             }
         },
         {
@@ -207,6 +254,8 @@ pub fn call(service: &GraphService, name: &str, args: &Value) -> Result<Value, T
         "callees" => walk_tool(service, args, WalkDirection::Callees),
         "trace_path" => trace_path_tool(service, args),
         "impact" => impact_tool(service, args),
+        "symbol_context" => symbol_context_tool(service, args),
+        "architecture" => architecture_tool(service, args),
         "code_map" => code_map_tool(service, args),
         "graph_stats" => graph_stats_tool(service),
         "import_cycles" => import_cycles_tool(service, args),
@@ -281,15 +330,15 @@ fn find_symbol(service: &GraphService, args: &Value) -> Result<Value, ToolError>
     // 空结果,或者只按**文件名**命中(该语言没有解析器):都要把口径说清楚。
     let file_only = !hits.is_empty() && hits.iter().all(|hit| hit.kind == NodeKind::File);
     if hits.is_empty() || file_only {
-        add_notes(&mut result, &hints(service, file_only));
+        add_notes(&mut result, &hints(service, file_only, None));
     }
     Ok(json_text(result))
 }
 
-/// 空结果时附带的口径提示:索引过期 / 有语言没被抽取。
+/// 空结果时附带的口径提示:索引过期 / 相关语言未被抽取。
 ///
-/// 这两件事都会让"没找到"变成假否定,必须在结果里说清楚,而不是让模型自己猜。
-fn hints(service: &GraphService, file_only: bool) -> Vec<String> {
+/// 传入 `target_lang` 时只汇报该目标自身的未覆盖语言，避免查已抽取的 TS/Rust 时误报无关的 shell 覆盖率。
+fn hints(service: &GraphService, file_only: bool, target_lang: Option<&str>) -> Vec<String> {
     let status = service.status();
     let mut notes = Vec::new();
     if let Some(stale) = status.index.stale.as_ref()
@@ -304,7 +353,10 @@ fn hints(service: &GraphService, file_only: bool) -> Vec<String> {
         .index
         .coverage
         .iter()
-        .filter(|(_, coverage)| coverage.extracted < coverage.files)
+        .filter(|(language, coverage)| {
+            coverage.extracted < coverage.files
+                && target_lang.is_none_or(|expected| expected == language.as_str())
+        })
         .map(|(language, coverage)| format!("{language} {}/{}", coverage.extracted, coverage.files))
         .collect();
     if !uncovered.is_empty() {
@@ -365,8 +417,23 @@ fn walk_tool(
         WalkDirection::Callees => callees(&graph, &target, &options),
     };
     let mut result = json!({ "target": target, "sites": sites });
+    let target_lang = graph.node(&target).and_then(|n| n.language.as_deref());
     if sites.is_empty() {
-        add_notes(&mut result, &hints(service, false));
+        let mut notes = hints(service, false, target_lang);
+        if let Some(file) = graph
+            .node(&target)
+            .map(|n| n.file.as_str())
+            .filter(|f| !f.is_empty())
+        {
+            let unresolved = service.unresolved_in_file(file);
+            if !unresolved.is_empty() {
+                notes.push(format!(
+                    "所在文件 {file} 存在 {} 条未解析/多义引用,空结果建议配合 grep/read 核实",
+                    unresolved.len()
+                ));
+            }
+        }
+        add_notes(&mut result, &notes);
     } else if sites.len() >= limit {
         add_notes(
             &mut result,
@@ -422,7 +489,8 @@ fn trace_path_tool(service: &GraphService, args: &Value) -> Result<Value, ToolEr
     );
     let mut value = json!(traced);
     if value["paths"].as_array().is_some_and(Vec::is_empty) {
-        add_notes(&mut value, &hints(service, false));
+        let lang = graph.node(&from).and_then(|n| n.language.as_deref());
+        add_notes(&mut value, &hints(service, false, lang));
     }
     Ok(ui_json_text("trace_path", args, &graph, &value))
 }
@@ -445,6 +513,10 @@ fn impact_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError>
     }
     let depth = optional_usize(args, "depth", 2);
     let limit = optional_usize(args, "limit", 50);
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let relations: Vec<Relation> = args
         .get("relations")
         .and_then(Value::as_array)
@@ -462,7 +534,7 @@ fn impact_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError>
     for target in &targets {
         resolved.push(resolve(&graph, target)?);
     }
-    let result = impact_many(
+    let mut result = impact_many(
         &graph,
         &resolved,
         &relations,
@@ -472,13 +544,39 @@ fn impact_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError>
             ..Default::default()
         },
     );
+    if hide_tests {
+        result
+            .sites
+            .retain(|site| !graph.node(&site.id).is_some_and(Node::is_test_heuristic));
+        result
+            .files
+            .retain(|file| !Node::file(&file.file).is_test_heuristic());
+    }
+    let target_files: BTreeSet<&str> = resolved
+        .iter()
+        .filter_map(|id| graph.node(id).map(|node| node.file.as_str()))
+        .filter(|file| !file.is_empty())
+        .collect();
+    let unresolved_in_targets: usize = target_files
+        .iter()
+        .map(|file| service.unresolved_in_file(file).len())
+        .sum();
     let mut value = json!(result);
+    if unresolved_in_targets > 0
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("unresolved_in_targets".into(), json!(unresolved_in_targets));
+    }
     let site_count = value
         .get("sites")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
+    let target_lang = resolved
+        .first()
+        .and_then(|id| graph.node(id))
+        .and_then(|node| node.language.as_deref());
     if site_count == 0 {
-        add_notes(&mut value, &hints(service, false));
+        add_notes(&mut value, &hints(service, false, target_lang));
     } else if site_count >= limit {
         add_notes(
             &mut value,
@@ -488,6 +586,326 @@ fn impact_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError>
         );
     }
     Ok(ui_json_text("impact", args, &graph, &value))
+}
+
+fn symbol_context_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let symbol = required_str(args, "symbol")?;
+    let hops_in = optional_usize(args, "hops_in", 1).min(2);
+    let hops_out = optional_usize(args, "hops_out", 1).min(2);
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let limit = optional_usize(args, "limit", 40).clamp(1, 100);
+    let relation_filter: Option<HashSet<Relation>> = match args.get("relations") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(values)) if values.is_empty() => None,
+        Some(Value::Array(values)) => Some(
+            values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(Relation::from_token)
+                        .ok_or_else(|| ToolError::invalid("relations 必须是字符串数组"))
+                })
+                .collect::<Result<HashSet<_>, _>>()?,
+        ),
+        Some(_) => return Err(ToolError::invalid("relations 必须是字符串数组")),
+    };
+    let graph = graph(service)?;
+    let target = resolve(&graph, symbol)?;
+    let ctx = symbol_context(
+        &graph,
+        &target,
+        hops_in,
+        hops_out,
+        &QueryOptions {
+            depth: hops_in.max(hops_out).max(1),
+            limit: limit.saturating_mul(2).clamp(20, 200),
+            ..Default::default()
+        },
+    );
+    let focus = ctx
+        .nodes
+        .iter()
+        .find(|node| node.id == target)
+        .ok_or_else(|| ToolError::not_found(format!("未找到符号: {target}")))?;
+    let node_map: std::collections::BTreeMap<&str, &codegraph_core::ContextNode> = ctx
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+
+    #[derive(Clone)]
+    struct SideEntry {
+        is_test: bool,
+        depth: usize,
+        relation: Relation,
+        id: String,
+        call_line: u32,
+        json: Value,
+    }
+
+    let make_entry = |peer_id: &str, edge: &codegraph_core::PathEdge| -> Option<SideEntry> {
+        let peer_node = graph.node(peer_id)?;
+        let is_test = peer_node.is_test_heuristic();
+        if hide_tests && is_test {
+            return None;
+        }
+        let depth = node_map.get(peer_id).map_or(1, |n| n.depth.max(1));
+        let mut entry = json!({
+            "id": peer_node.id,
+            "label": peer_node.label,
+            "kind": peer_node.kind,
+            "file": peer_node.file,
+            "line": peer_node.line,
+            "depth": depth,
+            "relation": edge.relation,
+            "confidence": edge.confidence,
+            "call_line": edge.line,
+        });
+        if let Some(call_file) = edge.file.as_deref()
+            && call_file != peer_node.file
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("call_file".into(), json!(call_file));
+        }
+        Some(SideEntry {
+            is_test,
+            depth,
+            relation: edge.relation,
+            id: peer_node.id.clone(),
+            call_line: edge.line,
+            json: entry,
+        })
+    };
+
+    let mut inbound: Vec<SideEntry> = Vec::new();
+    let mut outbound: Vec<SideEntry> = Vec::new();
+    for edge in &ctx.edges {
+        if let Some(allowed) = &relation_filter
+            && !allowed.contains(&edge.relation)
+        {
+            continue;
+        }
+        if edge.src == edge.dst {
+            continue;
+        }
+        let is_in = edge.dst == target
+            || node_map
+                .get(edge.src.as_str())
+                .is_some_and(|n| n.side == ContextSide::Inbound);
+        if is_in && let Some(item) = make_entry(&edge.src, edge) {
+            inbound.push(item);
+        }
+        let is_out = edge.src == target
+            || node_map
+                .get(edge.dst.as_str())
+                .is_some_and(|n| n.side == ContextSide::Outbound);
+        if is_out && let Some(item) = make_entry(&edge.dst, edge) {
+            outbound.push(item);
+        }
+    }
+    let sort_entries = |list: &mut Vec<SideEntry>| {
+        list.sort_by(|left, right| {
+            left.is_test
+                .cmp(&right.is_test)
+                .then_with(|| left.depth.cmp(&right.depth))
+                .then_with(|| left.relation.as_str().cmp(right.relation.as_str()))
+                .then_with(|| left.id.cmp(&right.id))
+                .then_with(|| left.call_line.cmp(&right.call_line))
+        });
+    };
+    sort_entries(&mut inbound);
+    sort_entries(&mut outbound);
+    let mut truncated = ctx.truncated;
+    if inbound.len() > limit {
+        inbound.truncate(limit);
+        truncated = true;
+    }
+    if outbound.len() > limit {
+        outbound.truncate(limit);
+        truncated = true;
+    }
+
+    let unresolved = service.unresolved_in_file(&focus.file);
+    let mut target_obj = json!({
+        "id": focus.id,
+        "label": focus.label,
+        "kind": focus.kind,
+        "file": focus.file,
+        "line": focus.line,
+        "end_line": focus.end_line,
+        "in_degree": focus.in_degree,
+        "out_degree": focus.out_degree,
+    });
+    if let Some(obj) = target_obj.as_object_mut() {
+        if let Some(sig) = &focus.signature {
+            obj.insert("signature".into(), json!(sig));
+        }
+        if let Some(scope) = &focus.parent_scope {
+            obj.insert("parent_scope".into(), json!(scope));
+        }
+    }
+    let mut result = json!({
+        "target": target_obj,
+        "inbound": inbound.into_iter().map(|item| item.json).collect::<Vec<_>>(),
+        "outbound": outbound.into_iter().map(|item| item.json).collect::<Vec<_>>(),
+        "truncated": truncated,
+    });
+    if !unresolved.is_empty()
+        && let Some(obj) = result.as_object_mut()
+    {
+        let sample: Vec<Value> = unresolved
+            .iter()
+            .take(5)
+            .map(|u| {
+                json!({
+                    "name": u.name,
+                    "relation": u.relation,
+                    "line": u.line,
+                })
+            })
+            .collect();
+        obj.insert(
+            "unresolved_in_file".into(),
+            json!({ "count": unresolved.len(), "sample": sample }),
+        );
+    }
+    let target_lang = graph.node(&target).and_then(|n| n.language.as_deref());
+    let notes = hints(service, false, target_lang);
+    add_notes(&mut result, &notes);
+    Ok(json_text(result))
+}
+
+fn architecture_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let src = args
+        .get("src")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dst = args
+        .get("dst")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = optional_usize(args, "limit", 50).clamp(1, 200);
+    let graph = graph(service)?;
+
+    if src.is_some() || dst.is_some() {
+        let (Some(src), Some(dst)) = (src, dst) else {
+            return Err(ToolError::invalid("src 与 dst 需成对传入"));
+        };
+        let links = contributing_links_for_endpoints(&graph, src, dst, limit);
+        let truncated = links.len() >= limit;
+        let mut result = json!({
+            "src": src,
+            "dst": dst,
+            "total": links.len(),
+            "links": links,
+            "truncated": truncated,
+        });
+        let stale_notes: Vec<String> = hints(service, false, None)
+            .into_iter()
+            .filter(|note| note.contains("索引已过期"))
+            .collect();
+        add_notes(&mut result, &stale_notes);
+        return Ok(json_text(result));
+    }
+
+    let expanded_containers: Vec<String> = match args.get("expanded") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .ok_or_else(|| ToolError::invalid("expanded 必须是字符串数组"))
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?
+            .into_iter()
+            .collect(),
+        Some(_) => return Err(ToolError::invalid("expanded 必须是字符串数组")),
+    };
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let reduce = args.get("reduce").and_then(Value::as_bool).unwrap_or(false);
+    let view = architecture_view(
+        &graph,
+        &ArchOptions {
+            filters: FilterOptions {
+                hide_tests,
+                ..Default::default()
+            },
+            expanded_containers,
+            reduce,
+            expand_cross_edges: false,
+        },
+    );
+    let truncated = view.nodes.len() > limit || view.edges.len() > limit;
+    let groups: Vec<Value> = view
+        .nodes
+        .iter()
+        .take(limit)
+        .map(|node| {
+            json!({
+                "id": node.id,
+                "label": node.label,
+                "path": node.path,
+                "kind": node.kind,
+                "topo_layer": node.topo_layer,
+                "file_count": node.file_count,
+                "symbol_count": node.symbol_count,
+                "loc": node.loc,
+                "in_degree": node.in_degree,
+                "out_degree": node.out_degree,
+                "has_cycle": node.has_cycle,
+            })
+        })
+        .collect();
+    let edges: Vec<Value> = view
+        .edges
+        .iter()
+        .take(limit)
+        .map(|edge| {
+            let samples: Vec<&codegraph_core::PathEdge> =
+                edge.sample_callsites.iter().take(3).collect();
+            json!({
+                "src": edge.src,
+                "dst": edge.dst,
+                "ref_count": edge.ref_count,
+                "relation_counts": edge.relation_counts,
+                "is_feedback_cycle": edge.is_feedback_cycle,
+                "sample_callsites": samples,
+            })
+        })
+        .collect();
+    let isolated_groups: Vec<Value> = view
+        .isolated_groups
+        .iter()
+        .map(|node| {
+            json!({
+                "path": node.path,
+                "file_count": node.file_count,
+            })
+        })
+        .collect();
+    let mut result = json!({
+        "groups": groups,
+        "edges": edges,
+        "isolated_groups": isolated_groups,
+        "truncated": truncated,
+    });
+    let stale_notes: Vec<String> = hints(service, false, None)
+        .into_iter()
+        .filter(|note| note.contains("索引已过期"))
+        .collect();
+    add_notes(&mut result, &stale_notes);
+    Ok(json_text(result))
 }
 
 fn code_map_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
@@ -534,21 +952,49 @@ fn graph(service: &GraphService) -> Result<Arc<Graph>, ToolError> {
 
 fn resolve(graph: &Graph, value: &str) -> Result<String, ToolError> {
     resolve_target(graph, value).map_err(|error| {
-        let message = error.to_string();
+        let mut message = error.to_string();
         match error {
-            ResolveError::NotFound { .. } => ToolError::not_found(message),
+            ResolveError::NotFound { .. } => {
+                if let Some((file_hint, _)) = value.split_once("::") {
+                    let file_hint = file_hint.trim();
+                    let mut candidates: Vec<&Node> = graph
+                        .nodes()
+                        .filter(|node| {
+                            node.kind != NodeKind::File
+                                && (node.file == file_hint
+                                    || node.file.ends_with(&format!("/{file_hint}")))
+                        })
+                        .collect();
+                    if !candidates.is_empty() {
+                        candidates.sort_by(|left, right| {
+                            left.is_test_heuristic()
+                                .cmp(&right.is_test_heuristic())
+                                .then_with(|| left.kind.rank().cmp(&right.kind.rank()))
+                                .then_with(|| left.line.cmp(&right.line))
+                                .then_with(|| left.label.cmp(&right.label))
+                        });
+                        let names: Vec<&str> = candidates
+                            .into_iter()
+                            .take(6)
+                            .map(|node| node.label.as_str())
+                            .collect();
+                        message.push_str(&format!("；该文件可用符号: {}", names.join(", ")));
+                    }
+                }
+                ToolError::not_found(message)
+            }
             ResolveError::Ambiguous { .. } => ToolError::ambiguous(message),
         }
     })
 }
 
 fn json_text(value: Value) -> Value {
-    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+    let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
     protocol::text_result(text, false)
 }
 
 fn ui_json_text(name: &str, args: &Value, graph: &Graph, value: &Value) -> Value {
-    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into());
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".into());
     micro::attach_text(name, args, graph, value, text)
 }
 
@@ -666,7 +1112,9 @@ mod tests {
         assert!(names.contains(&"callers"));
         assert!(names.contains(&"trace_path"));
         assert!(names.contains(&"impact"));
-        assert_eq!(names.len(), 10);
+        assert!(names.contains(&"symbol_context"));
+        assert!(names.contains(&"architecture"));
+        assert_eq!(names.len(), 12);
     }
 
     #[test]
@@ -835,10 +1283,104 @@ mod tests {
         )
         .unwrap();
         service.refresh_stale();
-        let notes = hints(&service, false);
+        let notes = hints(&service, false, None);
         assert!(
             notes.iter().any(|note| note.contains("索引已过期")),
             "过期要在提示里说: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn symbol_context_returns_compact_target_and_bidirectional_edges() {
+        let result = call(
+            &service(),
+            "symbol_context",
+            &json!({ "symbol": "src/lib.rs::run", "hops_in": 1, "hops_out": 1 }),
+        )
+        .unwrap();
+        let raw = text(&result);
+        assert!(!raw.contains("\n  "), "输出应为紧凑 JSON，不含 pretty 缩进");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["target"]["label"], "run");
+        assert_eq!(parsed["target"]["signature"], "fn run()");
+        assert_eq!(parsed["inbound"][0]["label"], "main");
+        assert_eq!(parsed["inbound"][0]["relation"], "calls");
+        assert_eq!(parsed["inbound"][0]["call_line"], 2);
+    }
+
+    #[test]
+    fn architecture_returns_topology_and_contributing_links() {
+        let mut graph = Graph::new();
+        graph.add_node(Node::file_with_meta(
+            "crates/a/src/lib.rs",
+            10,
+            Some("rust"),
+        ));
+        graph.add_node(Node::file_with_meta(
+            "crates/b/src/lib.rs",
+            10,
+            Some("rust"),
+        ));
+        graph.add_node(Node {
+            id: "crates/a/src/lib.rs::foo".into(),
+            label: "foo".into(),
+            kind: NodeKind::Function,
+            file: "crates/a/src/lib.rs".into(),
+            line: 1,
+            end_line: 3,
+            signature: Some("pub fn foo()".into()),
+            language: Some("rust".into()),
+        });
+        graph.add_node(Node {
+            id: "crates/b/src/lib.rs::bar".into(),
+            label: "bar".into(),
+            kind: NodeKind::Function,
+            file: "crates/b/src/lib.rs".into(),
+            line: 1,
+            end_line: 3,
+            signature: Some("pub fn bar()".into()),
+            language: Some("rust".into()),
+        });
+        graph.add_edge(Edge {
+            src: "crates/a/src/lib.rs::foo".into(),
+            dst: "crates/b/src/lib.rs::bar".into(),
+            relation: Relation::Calls,
+            confidence: Confidence::Extracted,
+            file: Some("crates/a/src/lib.rs".into()),
+            line: 2,
+        });
+        let svc = GraphService::from_graph(graph, "/repo");
+
+        let overview = call(&svc, "architecture", &json!({})).unwrap();
+        let parsed: Value = serde_json::from_str(&text(&overview)).unwrap();
+        assert_eq!(parsed["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["edges"][0]["src"], "group:crates/a");
+        assert_eq!(parsed["edges"][0]["dst"], "group:crates/b");
+
+        let links = call(
+            &svc,
+            "architecture",
+            &json!({ "src": "crates/a", "dst": "crates/b" }),
+        )
+        .unwrap();
+        let parsed_links: Value = serde_json::from_str(&text(&links)).unwrap();
+        assert_eq!(parsed_links["total"], 1);
+        assert_eq!(parsed_links["links"][0]["line"], 2);
+    }
+
+    #[test]
+    fn not_found_with_file_prefix_suggests_file_symbols() {
+        let error = call(
+            &service(),
+            "trace_path",
+            &json!({ "from": "src/lib.rs::missing", "to": "src/lib.rs::run" }),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "NOT_FOUND");
+        assert!(
+            error.message.contains("该文件可用符号") && error.message.contains("main"),
+            "未命中应提示同文件可用符号: {}",
+            error.message
         );
     }
 }

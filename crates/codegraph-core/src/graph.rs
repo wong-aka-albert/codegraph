@@ -278,7 +278,7 @@ impl Node {
         }
     }
 
-    /// 按路径确定性识别测试代码，不依赖具体语言解析器。
+    /// 按路径与作用域确定性识别测试代码，不依赖具体语言解析器。
     pub fn is_test_heuristic(&self) -> bool {
         let path = self.file.replace('\\', "/");
         let file_name = path.rsplit('/').next().unwrap_or(path.as_str());
@@ -289,6 +289,9 @@ impl Node {
             || stem.ends_with("_test")
             || file_name.contains(".test.")
             || file_name.contains(".spec.")
+            || self.id.contains("::tests::")
+            || self.id.contains("::test::")
+            || self.id.ends_with("::tests")
     }
 
     /// 从签名派生可见性；未知或非 Rust 风格签名按私有处理。

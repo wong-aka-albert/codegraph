@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 
 use codegraph_core::{
     CodeGraphError, Graph, GraphFile, IndexManifest, IndexOptions, IndexStatus, Result,
-    StaleReport, detect_stale,
+    StaleReport, UnresolvedRef, detect_stale,
 };
 use serde::Serialize;
 
@@ -26,6 +26,8 @@ pub struct GraphService {
     failure: RwLock<Option<String>>,
     /// 上次检查时源码相对索引变了多少;`None` = 没检查/不知道。
     stale: RwLock<Option<StaleReport>>,
+    /// 未解析引用清单(供工具汇报局部盲区)。
+    unresolved: RwLock<Vec<UnresolvedRef>>,
 }
 
 /// 服务状态(扁平化索引状态,外加图文件路径)。
@@ -69,6 +71,7 @@ impl GraphService {
                         manifest: RwLock::new(manifest),
                         failure: RwLock::new(None),
                         stale: RwLock::new(None),
+                        unresolved: RwLock::new(file.unresolved),
                     };
                     service.refresh_stale();
                     Ok(service)
@@ -82,6 +85,7 @@ impl GraphService {
                 manifest: RwLock::new(manifest),
                 failure: RwLock::new(None),
                 stale: RwLock::new(None),
+                unresolved: RwLock::new(Vec::new()),
             }),
             Err(error) => Ok(Self::degraded(path, root, manifest, None, error)),
         }
@@ -102,6 +106,7 @@ impl GraphService {
             manifest: RwLock::new(manifest),
             failure: RwLock::new(Some(error.to_string())),
             stale: RwLock::new(None),
+            unresolved: RwLock::new(Vec::new()),
         }
     }
 
@@ -138,6 +143,7 @@ impl GraphService {
             manifest: RwLock::new(None),
             failure: RwLock::new(None),
             stale: RwLock::new(None),
+            unresolved: RwLock::new(Vec::new()),
         }
     }
 
@@ -220,18 +226,53 @@ impl GraphService {
             Ok(file) => {
                 let graph = file.to_graph()?;
                 self.write_graph(Some(Arc::new(graph)));
+                self.write_unresolved(file.unresolved);
                 if !file.root.is_empty()
                     && let Ok(mut root) = self.root.write()
                 {
                     *root = file.root;
                 }
             }
-            Err(CodeGraphError::NotFound(_)) => self.write_graph(None),
+            Err(CodeGraphError::NotFound(_)) => {
+                self.write_graph(None);
+                self.write_unresolved(Vec::new());
+            }
             Err(error) => return Err(error),
         }
         self.write_manifest(IndexManifest::load(&path.with_file_name("manifest.json")).ok());
         self.refresh_stale();
         Ok(self.status())
+    }
+
+    /// 列出指定工作区相对文件内的未解析引用(稳定排序，供工具汇报局部盲区)。
+    pub fn unresolved_in_file(&self, file: &str) -> Vec<UnresolvedRef> {
+        let mut items: Vec<UnresolvedRef> = self
+            .unresolved
+            .read()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|item| item.file == file)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_else(|poisoned| {
+                poisoned
+                    .into_inner()
+                    .iter()
+                    .filter(|item| item.file == file)
+                    .cloned()
+                    .collect()
+            });
+        items.sort_by(|left, right| {
+            left.line
+                .cmp(&right.line)
+                .then_with(|| left.src.cmp(&right.src))
+                .then_with(|| left.relation.as_str().cmp(right.relation.as_str()))
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.qualifier.cmp(&right.qualifier))
+        });
+        items
     }
 
     fn read_graph(&self) -> Option<Arc<Graph>> {
@@ -245,6 +286,13 @@ impl GraphService {
         match self.graph.write() {
             Ok(mut guard) => *guard = graph,
             Err(poisoned) => *poisoned.into_inner() = graph,
+        }
+    }
+
+    fn write_unresolved(&self, unresolved: Vec<UnresolvedRef>) {
+        match self.unresolved.write() {
+            Ok(mut guard) => *guard = unresolved,
+            Err(poisoned) => *poisoned.into_inner() = unresolved,
         }
     }
 

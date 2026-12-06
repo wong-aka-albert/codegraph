@@ -373,7 +373,7 @@ pub struct CycleGroup {
     pub files: Vec<String>,
 }
 
-/// 反向影响分析的默认关系集合。
+/// 反向影响分析的默认关系集合(不含 `Contains`，避免单个符号通过文件节点误波及同文件无关导入)。
 pub const DEFAULT_IMPACT_RELATIONS: &[Relation] = &[
     Relation::Calls,
     Relation::Imports,
@@ -381,7 +381,6 @@ pub const DEFAULT_IMPACT_RELATIONS: &[Relation] = &[
     Relation::Implements,
     Relation::Inherits,
     Relation::Uses,
-    Relation::Contains,
 ];
 
 /// 符号检索:精确名 > 前缀 > 子串 > 多词命中 > 路径/签名命中。
@@ -426,7 +425,12 @@ pub fn search(graph: &Graph, query: &SymbolQuery) -> Vec<SymbolHit> {
         } else {
             continue;
         };
-        hits.push(hit_from_node(node, score));
+        let adjusted_score = if node.is_test_heuristic() {
+            score.saturating_sub(50)
+        } else {
+            score
+        };
+        hits.push(hit_from_node(node, adjusted_score));
     }
     hits.sort_by(|left, right| {
         right
@@ -619,11 +623,31 @@ pub fn impact_many(
     }
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    let mut seed_contained = VecDeque::new();
     for target in targets {
         if visited.insert(target.clone()) {
             queue.push_back((target.clone(), 0));
+            if graph
+                .node(target)
+                .is_some_and(|node| node.kind == NodeKind::File)
+            {
+                seed_contained.push_back(target.clone());
+            }
         }
     }
+    // 目标本身是文件时，一并纳入该文件内定义的符号作为 depth=0 起点，保证既查文件导入也查符号调用。
+    while let Some(container_id) = seed_contained.pop_front() {
+        for edge in graph
+            .out_edges(&container_id)
+            .filter(|edge| edge.relation == Relation::Contains)
+        {
+            if visited.insert(edge.dst.clone()) {
+                queue.push_back((edge.dst.clone(), 0));
+                seed_contained.push_back(edge.dst.clone());
+            }
+        }
+    }
+    let candidate_cap = options.max_visited.max(options.limit);
     let mut truncated = false;
 
     while let Some((id, depth)) = queue.pop_front() {
@@ -643,8 +667,8 @@ pub fn impact_many(
             if impacted.insert(other.clone()) && !node.file.is_empty() {
                 *file_counts.entry(node.file.clone()).or_default() += 1;
             }
-            // 文件节点只用于继续向上遍历,不塞进 sites(否则同一文件会重复出现)。
-            if node.kind != NodeKind::File {
+            // 对非文件节点或文件级 Imports 边记录可定位的 site；纯结构节点不重复挤占明细。
+            if node.kind != NodeKind::File || edge.relation == Relation::Imports {
                 let site = call_site(graph, node, edge, depth + 1);
                 let key = (
                     site.id.clone(),
@@ -652,12 +676,9 @@ pub fn impact_many(
                     site.call_line,
                     site.relation,
                 );
-                // `limit` 只限制**明细条数**。遍历继续,是为了让"受影响文件"保持
-                // 完整:核心类型动辄上千条入边,按截断后的明细聚合会把影响面
-                // 低估两个数量级(实测 bevy 的 Entity:24 个文件 vs 实际几百个)。
-                if sites.len() < options.limit && seen.insert(key) {
+                if sites.len() < candidate_cap && seen.insert(key) {
                     sites.push(site);
-                } else if sites.len() >= options.limit {
+                } else if sites.len() >= candidate_cap {
                     truncated = true;
                 }
             }
@@ -671,7 +692,17 @@ pub fn impact_many(
         }
     }
 
-    sites.sort_by(compare_sites);
+    sites.sort_by(|left, right| {
+        let left_test = graph.node(&left.id).is_some_and(Node::is_test_heuristic);
+        let right_test = graph.node(&right.id).is_some_and(Node::is_test_heuristic);
+        left_test
+            .cmp(&right_test)
+            .then_with(|| compare_sites(left, right))
+    });
+    if sites.len() > options.limit {
+        sites.truncate(options.limit);
+        truncated = true;
+    }
     // 目标自身所在的文件至少算一个受影响文件(没有 contains 边时也能回答)。
     for file in target_files {
         file_counts.entry(file).or_insert(1);
@@ -1849,5 +1880,140 @@ mod tests {
         assert!(store.nodes.iter().any(|node| {
             node.id == "src/agent.rs::Agent::new" && node.side == ContextSide::Inbound
         }));
+    }
+
+    #[test]
+    fn symbol_impact_excludes_unrelated_file_importers_and_prioritizes_production() {
+        let mut graph = Graph::new();
+        for file in [
+            "src/query.rs",
+            "src/view.rs",
+            "src/caller.rs",
+            "src/query_test.rs",
+        ] {
+            graph.add_node(Node::file(file));
+        }
+        graph.add_node(node(
+            "src/query.rs::resolve",
+            "resolve",
+            NodeKind::Function,
+            "src/query.rs",
+            10,
+        ));
+        graph.add_node(node(
+            "src/query.rs::other_helper",
+            "other_helper",
+            NodeKind::Function,
+            "src/query.rs",
+            20,
+        ));
+        graph.add_node(node(
+            "src/caller.rs::use_resolve",
+            "use_resolve",
+            NodeKind::Function,
+            "src/caller.rs",
+            5,
+        ));
+        graph.add_node(node(
+            "src/query_test.rs::test_resolve",
+            "test_resolve",
+            NodeKind::Function,
+            "src/query_test.rs",
+            5,
+        ));
+        graph.add_node(node(
+            "src/query.rs::tests::resolve",
+            "resolve",
+            NodeKind::Function,
+            "src/query.rs",
+            40,
+        ));
+        graph.add_edge(edge(
+            "file:src/query.rs",
+            "src/query.rs::resolve",
+            Relation::Contains,
+            10,
+        ));
+        // `view.rs` 仅导入 `query.rs`，并未调用 `resolve`。
+        graph.add_edge(edge(
+            "file:src/view.rs",
+            "file:src/query.rs",
+            Relation::Imports,
+            1,
+        ));
+        graph.add_edge(edge(
+            "src/caller.rs::use_resolve",
+            "src/query.rs::resolve",
+            Relation::Calls,
+            6,
+        ));
+        graph.add_edge(edge(
+            "src/query_test.rs::test_resolve",
+            "src/query.rs::resolve",
+            Relation::Calls,
+            6,
+        ));
+
+        let sym_impact = impact(
+            &graph,
+            &"src/query.rs::resolve".to_string(),
+            DEFAULT_IMPACT_RELATIONS,
+            &QueryOptions {
+                depth: 2,
+                limit: 1,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !sym_impact.files.iter().any(|f| f.file == "src/view.rs"),
+            "符号 impact 不应沿 contains 误伤仅导入同文件的 view.rs: {:?}",
+            sym_impact.files
+        );
+        assert_eq!(sym_impact.sites.len(), 1);
+        assert_eq!(
+            sym_impact.sites[0].id, "src/caller.rs::use_resolve",
+            "limit=1 时生产代码应优先于测试代码"
+        );
+        assert!(sym_impact.truncated);
+
+        // 文件级 impact 应同时涵盖导入文件（且 sites 非空）与内部符号调用者。
+        let file_impact = impact(
+            &graph,
+            &"file:src/query.rs".to_string(),
+            DEFAULT_IMPACT_RELATIONS,
+            &QueryOptions {
+                depth: 1,
+                limit: 20,
+                ..Default::default()
+            },
+        );
+        assert!(file_impact.files.iter().any(|f| f.file == "src/view.rs"));
+        assert!(
+            file_impact
+                .sites
+                .iter()
+                .any(|s| s.id == "file:src/view.rs" && s.relation == Relation::Imports),
+            "文件导入命中应进入 sites: {:?}",
+            file_impact.sites
+        );
+        assert!(
+            file_impact
+                .sites
+                .iter()
+                .any(|s| s.id == "src/caller.rs::use_resolve"),
+            "文件内符号调用者也应命中"
+        );
+
+        // search 同样把生产符号排在同名测试符号前面。
+        let hits = search(
+            &graph,
+            &SymbolQuery {
+                text: "resolve".into(),
+                kind: None,
+                limit: 10,
+            },
+        );
+        assert_eq!(hits[0].id, "src/query.rs::resolve");
+        assert!(hits[0].score > hits[1].score);
     }
 }

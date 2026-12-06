@@ -243,14 +243,17 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         let Some((qualifier, name)) = self.name_of(node) else {
             return;
         };
-        let kind = match style {
+        let kind = self.type_kind(node).unwrap_or(match style {
             crate::spec::ScopeStyle::Class => NodeKind::Struct,
             crate::spec::ScopeStyle::Namespace => NodeKind::Module,
-        };
+        });
         let id = make_id(self.file, &self.scope, &name);
         let line = line_of(node);
-        self.push_symbol(node, &id, &name, kind, None);
+        let signature = signature_of(node, None, self.source);
+        self.push_symbol(node, &id, &name, kind, signature);
         self.push_edge(parent.clone(), id.clone(), Relation::Contains, line);
+        self.note_type(&name, &id);
+        self.record_heritage(&id, node);
 
         let Some(body) = node.child_by_field_name("body") else {
             return;
@@ -286,7 +289,8 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         id_scope.extend(qualifier.iter().cloned());
         let id = make_id(self.file, &id_scope, &name);
         let line = line_of(node);
-        self.push_symbol(node, &id, &name, kind, None);
+        let signature = signature_of(node, value, self.source);
+        self.push_symbol(node, &id, &name, kind, signature);
         self.push_edge(parent.clone(), id.clone(), Relation::Contains, line);
         self.note_type(&name, &id);
 
@@ -322,15 +326,11 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         };
         let id = make_id(self.file, &self.scope, &name);
         let line = line_of(node);
-        self.push_symbol(node, &id, &name, kind, None);
+        let signature = signature_of(node, None, self.source);
+        self.push_symbol(node, &id, &name, kind, signature);
         self.push_edge(parent.clone(), id.clone(), Relation::Contains, line);
         self.note_type(&name, &id);
-        // 类型的父类/实现(TS `implements`/`extends`,Python 基类)。
-        for field in ["extends_clause", "implements_clause", "superclasses"] {
-            if let Some(clause) = node.child_by_field_name(field) {
-                self.add_type_refs(&id, clause);
-            }
-        }
+        self.record_heritage(&id, node);
     }
 
     fn visit_import(&mut self, node: TsNode<'tree>) {
@@ -530,6 +530,51 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         scope: &[String],
         locals: &Locals,
     ) {
+        if matches!(
+            call.kind(),
+            "jsx_opening_element" | "jsx_self_closing_element"
+        ) {
+            let Some(name_node) = call.child_by_field_name("name") else {
+                return;
+            };
+            let target = match name_node.kind() {
+                "identifier" => {
+                    let name = text_of(name_node, self.source);
+                    name.bytes()
+                        .next()
+                        .is_some_and(|byte| byte.is_ascii_uppercase())
+                        .then(|| (name, Receiver::None, line_of(name_node)))
+                }
+                "member_expression" | "nested_identifier" => {
+                    let prop = name_node.child_by_field_name("property");
+                    let obj = name_node.child_by_field_name("object");
+                    prop.and_then(|prop_node| {
+                        let name = text_of(prop_node, self.source);
+                        name.bytes()
+                            .next()
+                            .is_some_and(|byte| byte.is_ascii_uppercase())
+                            .then(|| {
+                                let qualifier = obj
+                                    .and_then(|object| text_opt(object, self.source))
+                                    .map(|object| normalize_type(&object))
+                                    .unwrap_or_default();
+                                let recv = if qualifier.is_empty() {
+                                    Receiver::Unknown
+                                } else {
+                                    Receiver::Qualified(qualifier)
+                                };
+                                (name, recv, line_of(prop_node))
+                            })
+                    })
+                }
+                _ => None,
+            };
+            if let Some((name, receiver, line)) = target {
+                self.emit_call(owner, scope, locals, name, receiver, Relation::Calls, line);
+            }
+            return;
+        }
+
         let relation = if matches!(call.kind(), "new_expression" | "object_creation_expression") {
             Relation::References
         } else {
@@ -823,6 +868,67 @@ impl<'a, 'tree> Walker<'a, 'tree> {
     }
 
     fn push_reference(&mut self, owner: &NodeId, name: &str, qualifier: &str, line: u32) {
+        self.push_type_relation(owner, name, qualifier, Relation::References, line);
+    }
+
+    fn record_heritage(&mut self, owner: &NodeId, node: TsNode<'tree>) {
+        let mut clauses: Vec<(TsNode<'tree>, Relation)> = Vec::new();
+        for child in named_children(node) {
+            match child.kind() {
+                "implements_clause" | "super_interfaces" => {
+                    clauses.push((child, Relation::Implements))
+                }
+                "extends_clause" | "extends_type_clause" | "superclasses" | "superclass" => {
+                    clauses.push((child, Relation::Inherits))
+                }
+                "class_heritage" => {
+                    for sub in named_children(child) {
+                        match sub.kind() {
+                            "implements_clause" => clauses.push((sub, Relation::Implements)),
+                            "extends_clause" | "extends_type_clause" => {
+                                clauses.push((sub, Relation::Inherits))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (clause, relation) in clauses {
+            self.add_relation_refs(owner, clause, relation);
+        }
+    }
+
+    fn add_relation_refs(&mut self, owner: &NodeId, node: TsNode<'tree>, relation: Relation) {
+        match node.kind() {
+            "type_identifier"
+            | "identifier"
+            | "qualified_identifier"
+            | "scoped_type_identifier"
+            | "nested_type_identifier" => {
+                let Some((qualifier, name)) = self.name_parts(node) else {
+                    return;
+                };
+                self.push_type_relation(owner, &name, &qualifier, relation, line_of(node));
+            }
+            "predefined_type" | "primitive_type" | "string" | "comment" | "number" => {}
+            _ => {
+                for child in named_children(node) {
+                    self.add_relation_refs(owner, child, relation);
+                }
+            }
+        }
+    }
+
+    fn push_type_relation(
+        &mut self,
+        owner: &NodeId,
+        name: &str,
+        qualifier: &str,
+        relation: Relation,
+        line: u32,
+    ) {
         let name = name.trim();
         if name.is_empty() || matches!(name, "Self" | "self" | "cls" | "this") {
             return;
@@ -830,17 +936,15 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         if self.spec.is_builtin(name) && !self.types.contains_key(name) {
             return;
         }
-        if let Some(target) =
-            self.resolve_in_file(name, qualifier, &self.scope.clone(), Relation::References)
-        {
+        if let Some(target) = self.resolve_in_file(name, qualifier, &self.scope.clone(), relation) {
             if target != *owner {
-                self.push_edge(owner.clone(), target, Relation::References, line);
+                self.push_edge(owner.clone(), target, relation, line);
             }
             return;
         }
         self.unresolved.push(UnresolvedRef {
             src: owner.clone(),
-            relation: Relation::References,
+            relation,
             name: name.to_string(),
             qualifier: qualifier.to_string(),
             file: self.file.to_string(),
@@ -952,6 +1056,44 @@ fn make_id(file: &str, scope: &[String], name: &str) -> NodeId {
         format!("{file}::{name}")
     } else {
         format!("{file}::{scope}::{name}", scope = scope.join("::"))
+    }
+}
+
+/// 抽取单行签名(截断到 `body` 或首个 `{` / `;`，折叠空白并限长 160 字符)。
+fn signature_of(node: TsNode<'_>, value: Option<TsNode<'_>>, source: &str) -> Option<String> {
+    let start = node.start_byte();
+    let body_start = value
+        .and_then(|val| {
+            val.child_by_field_name("body")
+                .map(|body| body.start_byte())
+        })
+        .or_else(|| {
+            node.child_by_field_name("body")
+                .map(|body| body.start_byte())
+        });
+    let mut end = body_start
+        .unwrap_or_else(|| node.end_byte())
+        .min(source.len());
+    if start >= end {
+        return None;
+    }
+    let slice = source.get(start..end)?;
+    if body_start.is_none()
+        && let Some(brace_offset) = slice.find(['{', ';'])
+    {
+        end = start + brace_offset;
+    }
+    let header = source.get(start..end)?.trim();
+    if header.is_empty() {
+        return None;
+    }
+    let single_line = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let limited: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        Some(format!("{limited}..."))
+    } else {
+        Some(limited)
     }
 }
 

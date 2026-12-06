@@ -219,7 +219,7 @@ server → {content:[{type:"text",text:"..."}], isError:false}
     "target": "run",
     "depth": 2,
     "limit": 50,
-    "relations": ["calls", "imports", "references", "implements", "contains"]
+    "relations": ["calls", "imports", "references", "implements"]
   }
 }
 ```
@@ -253,11 +253,12 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 }
 ```
 
-- `target` 必填；
+- `target` / `targets` 至少给一个；
 - `depth` 默认 2，上限 4；
 - `limit` 默认 50，上限 500；
-- `relations` 可选；缺省走
-  `calls/imports/references/implements/inherits/uses/contains`；
+- `relations` 可选；缺省走 `calls/imports/references/implements/inherits/uses`（不含 `contains`，避免单符号沿文件节点误波及无关导入；当目标本身是 `file:` 节点时会自动纳入文件内定义符号作为起点）；
+- `hide_tests` 可选（默认 `false`）：过滤结果中的测试代码与测试文件；
+- 返回顺序优先排列生产代码，其次再排测试代码；若目标所在文件存在未解析/多义引用，附带 `unresolved_in_targets` 计数；
 - `truncated=true` 表示预算截断，建议缩小范围。
 
 ### 4.6 `code_map`
@@ -415,6 +416,95 @@ src — 5 files, 30 symbols
 请求：`{ "name": "refresh", "arguments": {} }`
 
 响应：同 `status`。
+
+### 4.11 `symbol_context`
+
+单次调用获取目标符号的定义坐标、签名、作用域、双向多关系上下文（`calls`/`references`/`implements`/`inherits` 等）以及所在文件的未解析/多义引用盲区提示，减少串行检索轮次。
+
+请求：
+
+```json
+{
+  "name": "symbol_context",
+  "arguments": {
+    "symbol": "crates/codegraph-mcp/src/tools.rs::call",
+    "hops_in": 1,
+    "hops_out": 1,
+    "relations": ["calls", "references", "implements", "inherits"],
+    "hide_tests": false,
+    "limit": 40
+  }
+}
+```
+
+响应（紧凑 JSON）：
+
+```json
+{
+  "target": {
+    "id": "crates/codegraph-mcp/src/tools.rs::call",
+    "label": "call",
+    "kind": "function",
+    "file": "crates/codegraph-mcp/src/tools.rs",
+    "line": 201,
+    "end_line": 217,
+    "signature": "pub fn call(service: &GraphService, name: &str, args: &Value) -> Result<Value, ToolError>",
+    "in_degree": 3,
+    "out_degree": 15
+  },
+  "inbound": [
+    {
+      "id": "crates/codegraph-mcp/src/server.rs::handle",
+      "label": "handle",
+      "kind": "function",
+      "file": "crates/codegraph-mcp/src/server.rs",
+      "line": 80,
+      "depth": 1,
+      "relation": "calls",
+      "confidence": "EXTRACTED",
+      "call_file": "crates/codegraph-mcp/src/server.rs",
+      "call_line": 92
+    }
+  ],
+  "outbound": [],
+  "unresolved_in_file": {
+    "count": 2,
+    "sample": [{ "name": "parse", "relation": "calls", "line": 42 }]
+  },
+  "truncated": false
+}
+```
+
+### 4.12 `architecture`
+
+返回模块/crate 级分层拓扑（`topo_layer`、跨组聚合边、循环反馈边与孤立组）；同时传入 `src` 与 `dst` 时下钻两个模块或文件之间的精确引用证据（`contributing_links`）。
+
+请求（总览模式）：
+
+```json
+{
+  "name": "architecture",
+  "arguments": {
+    "expanded": [],
+    "hide_tests": true,
+    "reduce": false,
+    "limit": 50
+  }
+}
+```
+
+请求（模块耦合下钻模式）：
+
+```json
+{
+  "name": "architecture",
+  "arguments": {
+    "src": "crates/codegraph-mcp",
+    "dst": "crates/codegraph-core",
+    "limit": 50
+  }
+}
+```
 
 ## 5. 错误示例
 

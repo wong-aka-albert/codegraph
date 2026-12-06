@@ -308,3 +308,94 @@ func Helper() {
         fragment.unresolved
     );
 }
+
+#[test]
+fn tsx_extracts_jsx_calls_interface_trait_implements_and_signatures() {
+    let source = r#"
+export interface Options {
+  retries: number;
+}
+
+export class Worker implements Options {
+  retries = 3;
+  run(options: Options): string {
+    return "ok";
+  }
+}
+
+export function Panel(props: Options) {
+  return (
+    <div>
+      <Badge />
+      <Header title="hi">text</Header>
+    </div>
+  );
+}
+
+function Badge() {
+  return <span>ok</span>;
+}
+"#;
+    let fragment = fragment(Language::TypeScript, "web/src/Panel.tsx", source);
+    let options = fragment
+        .nodes
+        .iter()
+        .find(|node| node.label == "Options")
+        .expect("Options interface");
+    assert_eq!(options.kind, codegraph_core::NodeKind::Trait);
+    assert!(
+        options
+            .signature
+            .as_deref()
+            .is_some_and(|sig| sig.contains("interface Options"))
+    );
+
+    let panel = fragment
+        .nodes
+        .iter()
+        .find(|node| node.label == "Panel")
+        .expect("Panel fn");
+    assert!(
+        panel
+            .signature
+            .as_deref()
+            .is_some_and(|sig| sig.contains("function Panel(props: Options)"))
+    );
+
+    assert!(
+        fragment.edges.iter().any(|edge| {
+            edge.src == "web/src/Panel.tsx::Worker"
+                && edge.dst == "web/src/Panel.tsx::Options"
+                && edge.relation == Relation::Implements
+        }),
+        "class implements interface 应生成 Implements 边: {:?}",
+        fragment.edges
+    );
+    assert!(
+        fragment.edges.iter().any(|edge| {
+            edge.src == "web/src/Panel.tsx::Panel"
+                && edge.dst == "web/src/Panel.tsx::Badge"
+                && edge.relation == Relation::Calls
+        }),
+        "同文件 JSX 组件 <Badge /> 应生成 Calls 边: {:?}",
+        fragment.edges
+    );
+    assert!(
+        fragment
+            .unresolved
+            .iter()
+            .any(|reference| reference.src == "web/src/Panel.tsx::Panel"
+                && reference.name == "Header"
+                && reference.relation == Relation::Calls),
+        "跨文件 JSX 组件 <Header /> 应记录未解析调用: {:?}",
+        fragment.unresolved
+    );
+    assert!(
+        !fragment
+            .unresolved
+            .iter()
+            .any(|reference| reference.name == "div" || reference.name == "span"),
+        "小写 HTML 标签不应记为组件调用: {:?}",
+        fragment.unresolved
+    );
+}
