@@ -648,7 +648,7 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 .dsm-zoom span { min-width: 36px; text-align: center; color: var(--text-muted); font-size: 11px; }
 .dsm-selected { color: var(--text-secondary); font-size: 11px; }
 .dsm-tooltip {
-  position: fixed; z-index: 60; display: none; max-width: 560px; padding: 4px 8px;
+  position: fixed; top: 0; left: 0; z-index: 60; display: none; max-width: 560px; padding: 4px 8px;
   border: 1px solid var(--border-hi); border-radius: 5px; background: var(--bg-card);
   color: var(--text-primary); font-family: var(--mono); font-size: 11px;
   pointer-events: none; box-shadow: 0 8px 22px rgba(0, 0, 0, .18);
@@ -781,7 +781,8 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 .domain-references .elk-edge-label { color: var(--text-muted); }
 @media (max-width: 1180px) {
   .business-toolbar .direction-colors { display: none; }
-  .business-focus small { display: none; }
+  /* 只收执行流入口直接挂在 business-focus 下的路径；焦点表 chip 里的表名是唯一线索，必须留着。 */
+  .business-focus > small { display: none; }
 }
 
 /* 视图 8：接口契约三段图 */
@@ -1000,18 +1001,14 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
   white-space: nowrap; cursor: pointer;
 }
 .data-expand:hover { border-color: var(--accent); background: var(--bg-hover); }
-.data-edge .elk-edge-label { font-size: 9.5px; }
-/* 语义色在 .elk-edge-label.edge-<relation> 上（标签经 EdgeLabelRenderer 渲染在独立层） */
+/* 数据模型边标签的字号与语义色都写在 `.elk-edge-label.edge-<relation>` 上：
+   标签由 EdgeLabelRenderer 渲染到独立层，`.data-edge .elk-edge-label` 这类祖先后代选择器永远匹配不到。 */
 /* 暗色下容器头与推断边标签提高对比度：容器用 bg-hover 托底，标签用更实的背景与更亮的字。 */
 [data-theme="dark"] .data-container-card { background: var(--bg-hover); }
 [data-theme="dark"] .data-container-card small { color: var(--text-secondary); }
 [data-theme="dark"] .data-table-column-card { background: var(--bg-hover); }
-/* 只改底色与描边：读写/外键标签的语义色由 .data-edge-<relation> 决定，不能被覆盖。 */
-[data-theme="dark"] .data-edge .elk-edge-label {
-  background: var(--bg-hover); border-color: var(--border-hi);
-}
 .focus-chip { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
-.focus-chip small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.focus-chip small { display: inline; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip-clear { flex: none; }
 
 .data-empty { height: 100%; overflow: auto; padding: 36px 34px; }

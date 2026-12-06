@@ -4,6 +4,7 @@ import {
   DSM_COL_HEADER,
   DSM_ROW_HEADER,
   cellBucket,
+  cellFill,
   dsmCellAt,
   dsmCellRect,
   dsmExtent,
@@ -131,5 +132,30 @@ describe("DSM canvas 窗口覆盖真实视口", () => {
     const window = dsmWindow({ top: 999_999, left: 999_999 }, { width: 1_173, height: 801 }, small);
     expect(window.rows).toEqual({ start: 9, end: 10 });
     expect(window.columns).toEqual({ start: 9, end: 10 });
+  });
+});
+
+describe("DSM 配色对比度", () => {
+  const palette = {
+    bg: "#fff", grid: "#eee", headerBg: "#f8f8f8", headerText: "#111", headerMuted: "#777",
+    occ: ["#EDF4FF", "#C7DFFE", "#8FBDFC"] as [string, string, string],
+    cycle: "#FEE4E2", cycleHi: "#FCA5A5", cycleText: "#C83226", diag: "#eee", upper: "#C83226",
+    crosshair: "rgba(0,0,0,.05)", selection: "#2563eb", text: "#111", textOnCell: "#111",
+    impact: ["#a", "#b", "#c", "#d"] as [string, string, string, string], audit: "#C83226",
+  };
+
+  it("热力档整体提一档饱和度：2px 的点不融进背景", () => {
+    expect(cellFill(palette, 1, "heat", false, 1)).toBe(palette.occ[1]);
+    expect(cellFill(palette, 3, "heat", false, 20)).toBe(palette.occ[2]);
+    // 精读档仍按 1/2/≥16 三档
+    expect(cellFill(palette, 1, "detail", false, 1)).toBe(palette.occ[0]);
+    expect(cellFill(palette, 2, "detail", false, 5)).toBe(palette.occ[1]);
+    expect(cellFill(palette, 3, "detail", false, 20)).toBe(palette.occ[2]);
+  });
+
+  it("循环格热力档用高饱和填充，精读档用浅填充", () => {
+    expect(cellFill(palette, 1, "heat", true, 2)).toBe(palette.cycleHi);
+    expect(cellFill(palette, 1, "detail", true, 2)).toBe(palette.cycle);
+    expect(cellFill(palette, 1, "detail", true, 20)).toBe(palette.cycleHi);
   });
 });

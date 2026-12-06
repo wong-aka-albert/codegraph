@@ -32,6 +32,8 @@ import {
 
 interface Props {
   client: DataClient;
+  /** 主题由 App 传入：canvas 是位图，切主题必须主动重画一帧，不能等下一次鼠标事件。 */
+  theme: "dark" | "light";
   filters: ViewFilters;
   audit: AuditOverlay | null;
   impact: ImpactOverlay | null;
@@ -63,7 +65,8 @@ function readPalette(): DsmPalette {
       token("--dsm-occ-3", "#3b82f6"),
     ],
     cycle: token("--dsm-cycle", "#fee2e2"),
-    cycleHi: token("--dsm-cycle-hi", "#dc2626"),
+    cycleHi: token("--dsm-cycle-hi", "#fca5a5"),
+    cycleText: token("--sem-risk", "#c83226"),
     diag: token("--bg-card", "#e2e8f0"),
     upper: token("--sem-risk", "#dc2626"),
     crosshair: token("--dsm-crosshair", "rgba(15, 23, 42, 0.08)"),
@@ -80,7 +83,7 @@ function readPalette(): DsmPalette {
   };
 }
 
-export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }: Props) {
+export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenInArch }: Props) {
   const [granularity, setGranularity] = useState<"group" | "file">("group");
   const [limit, setLimit] = useState(50);
   const [cell, setCell] = useState<number>(DSM_CELL);
@@ -108,7 +111,7 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const renderLabelRef = useRef<HTMLSpanElement | null>(null);
   const paletteRef = useRef<DsmPalette | null>(null);
-  const themeKeyRef = useRef("");
+  const paletteThemeRef = useRef<string>("");
   const frameRef = useRef(0);
   const viewRef = useRef<ViewState>({ scroll: { top: 0, left: 0 }, size: { width: 0, height: 0 }, hover: null });
   const zoomAnchorRef = useRef<{ x: number; y: number; col: number; row: number } | null>(null);
@@ -133,10 +136,9 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
     }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    const themeKey = document.documentElement.dataset.theme ?? "light";
-    if (!paletteRef.current || themeKeyRef.current !== themeKey) {
+    if (!paletteRef.current || paletteThemeRef.current !== theme) {
       paletteRef.current = readPalette();
-      themeKeyRef.current = themeKey;
+      paletteThemeRef.current = theme;
     }
     const startedAt = performance.now();
     const stats = drawDsm({
@@ -163,7 +165,7 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
     canvas.dataset.drawCells = String(stats.cells);
     canvas.dataset.drawLod = stats.lod;
     canvas.dataset.drawDims = `${stats.visibleRows}x${stats.visibleColumns}`;
-  }, [auditFlags, count, data, extent.height, extent.width, geometry, impactDepths, rowIndex, selected]);
+  }, [auditFlags, count, data, extent.height, extent.width, geometry, impactDepths, rowIndex, selected, theme]);
 
   const schedule = useCallback(() => {
     if (frameRef.current !== 0) return;
@@ -288,9 +290,19 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
       return;
     }
     const found = rowIndex[hit.row]?.find((item) => item.column === hit.col);
-    tooltip.textContent = `${row.path} → ${col.path} · ${found ? `${found.count} 条` : "0 条"}`;
+    // 空白格不弹提示：满屏「0 条」既挡内容又像 bug；要看方向点一下即可（选中条会写"空"）。
+    if (!found) {
+      tooltip.style.display = "none";
+      return;
+    }
+    tooltip.textContent = `${row.path} → ${col.path} · ${found.count} 条`;
     tooltip.style.display = "block";
-    tooltip.style.transform = `translate(${clientX + 14}px, ${clientY + 16}px)`;
+    // 贴边夹紧：不加这一步，靠右/靠下的格子会把提示框推出视口（position: fixed 以 0,0 为基准）。
+    const width = tooltip.offsetWidth;
+    const height = tooltip.offsetHeight;
+    const x = Math.max(8, Math.min(clientX + 14, window.innerWidth - width - 8));
+    const y = Math.max(8, Math.min(clientY + 16, window.innerHeight - height - 8));
+    tooltip.style.transform = `translate(${x}px, ${y}px)`;
   }, [data, rowIndex]);
 
   const onPointerMove = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -343,6 +355,13 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
     const next = Math.floor(Math.min(usableWidth / count, usableHeight / count));
     setCell(Math.max(DSM_MIN_CELL, Math.min(DSM_MAX_CELL, next)));
   }, [cell, count]);
+
+  // 缩放后旧的悬停格/提示框已经没有意义（鼠标位置对应的格子变了），统一清掉。
+  useEffect(() => {
+    viewRef.current.hover = null;
+    if (tooltipRef.current) tooltipRef.current.style.display = "none";
+    scheduleRef.current();
+  }, [cell]);
 
   const jumpNextCycle = useCallback(() => {
     const blocks = data?.cycle_blocks ?? [];

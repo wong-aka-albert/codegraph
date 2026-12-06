@@ -573,6 +573,7 @@ function Workbench({ client }: { client: DataClient }) {
             {recipe.view === "dsm" && (
               <DsmView
                 client={client}
+                theme={theme}
                 filters={recipe.filters}
                 audit={audit.data}
                 impact={impact.data}

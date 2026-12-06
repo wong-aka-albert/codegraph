@@ -153,6 +153,19 @@ export function cellBucket(count: number): 0 | 1 | 2 | 3 {
   return 1;
 }
 
+/** 单元格填充色：热力档整体提一档饱和度，否则 2px 的点会融进背景。 */
+export function cellFill(
+  palette: DsmPalette,
+  bucket: 0 | 1 | 2 | 3,
+  lod: DsmLod,
+  isCycle: boolean,
+  count: number,
+): string {
+  if (isCycle) return lod === "heat" || count >= 10 ? palette.cycleHi : palette.cycle;
+  if (lod === "heat") return bucket >= 2 ? palette.occ[2] : palette.occ[1];
+  return bucket === 3 ? palette.occ[2] : bucket === 2 ? palette.occ[1] : palette.occ[0];
+}
+
 export function formatCellCount(count: number): string {
   return count > 99 ? "99+" : String(count);
 }
@@ -167,6 +180,8 @@ export interface DsmPalette {
   occ: [string, string, string];
   cycle: string;
   cycleHi: string;
+  /** 循环块边框与循环行名的文字色：必须用高对比语义色，不能拿浅色填充当文字。 */
+  cycleText: string;
   diag: string;
   upper: string;
   crosshair: string;
@@ -205,26 +220,28 @@ export interface DsmDrawStats {
   visibleColumns: number;
 }
 
-function ellipsize(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number,
-  cache: Map<string, string>,
-): string {
+/**
+ * 省略号缓存。跨帧复用（每帧新建等于 0 命中），key 里带字体，
+ * 因为同一段文字在不同格子尺寸/主题下的最大宽度与字号都不同。
+ */
+const labelCache = new Map<string, string>();
+const LABEL_CACHE_LIMIT = 4_000;
+
+function ellipsize(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
   if (maxWidth <= 6) return "";
-  const key = `${maxWidth}|${text}`;
-  const cached = cache.get(key);
+  const key = `${ctx.font}|${maxWidth}|${text}`;
+  const cached = labelCache.get(key);
   if (cached !== undefined) return cached;
-  if (ctx.measureText(text).width <= maxWidth) {
-    cache.set(key, text);
-    return text;
+  let result = text;
+  if (ctx.measureText(text).width > maxWidth) {
+    let value = text;
+    while (value.length > 1 && ctx.measureText(`${value}…`).width > maxWidth) {
+      value = value.slice(0, -1);
+    }
+    result = `${value}…`;
   }
-  let value = text;
-  while (value.length > 1 && ctx.measureText(`${value}…`).width > maxWidth) {
-    value = value.slice(0, -1);
-  }
-  const result = `${value}…`;
-  cache.set(key, result);
+  if (labelCache.size >= LABEL_CACHE_LIMIT) labelCache.clear();
+  labelCache.set(key, result);
   return result;
 }
 
@@ -242,7 +259,6 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
   ctx.fillRect(0, 0, size.width, size.height);
 
   const window = dsmWindow(scroll, size, geometry);
-  const labelCache = new Map<string, string>();
   let drawn = 0;
 
   // 单元格层（裁剪到表头外的可视区，避免把滚出去的行画到表头下面浪费像素）。
@@ -265,9 +281,7 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
       const y = Math.round(rect.y);
       const size2 = Math.max(1, Math.round(geometry.cell) - (lod === "heat" ? 0 : 1));
       const bucket = cellBucket(cell.count);
-      let fill = bucket === 3 ? palette.occ[2] : bucket === 2 ? palette.occ[1] : palette.occ[0];
-      if (cell.is_cycle) fill = cell.count >= 10 ? palette.cycleHi : palette.cycle;
-      ctx.fillStyle = fill;
+      ctx.fillStyle = cellFill(palette, bucket, lod, cell.is_cycle, cell.count);
       ctx.fillRect(x, y, size2, size2);
       drawn += 1;
       // 上三角违例：右下角一个小三角，缩到热力档也能看见方向错乱。
@@ -310,14 +324,14 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
     ctx.fillRect(Math.round(rect.x), Math.round(rect.y), Math.max(1, geometry.cell - 1), Math.max(1, geometry.cell - 1));
   }
 
-  // SCC 循环块：热力档画成 1px 红线，其余档画块边框。
+  // SCC 循环块：按块的**真实**起止画框（外层已 clip 到单元格区）。
+  // 不能先把起止夹到窗口内——那样块只露出一角时会画出多余的闭合边，看着像多了一个环。
   for (const block of input.cycleBlocks) {
-    const start = Math.max(block.start, window.rows.start, window.columns.start);
-    const end = Math.min(block.end, window.rows.end, window.columns.end);
-    if (end <= start) continue;
-    const rect = dsmCellRect(start, start, scroll, geometry);
-    const span = (end - start) * geometry.cell;
-    ctx.strokeStyle = palette.cycleHi;
+    if (block.end <= window.rows.start || block.start >= window.rows.end) continue;
+    if (block.end <= window.columns.start || block.start >= window.columns.end) continue;
+    const rect = dsmCellRect(block.start, block.start, scroll, geometry);
+    const span = (block.end - block.start) * geometry.cell;
+    ctx.strokeStyle = palette.cycleText;
     ctx.lineWidth = geometry.cell < 8 ? 1 : 1.5;
     ctx.strokeRect(
       Math.round(rect.x) + 0.5,
@@ -410,15 +424,15 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
     const y = Math.round(geometry.colHeader + row * geometry.cell - scroll.top);
     if (y + geometry.cell < geometry.colHeader || y > size.height) continue;
     if (lod === "heat" && row % Math.max(1, labelStep) !== 0) continue;
-    ctx.fillStyle = item.is_cycle ? palette.cycleHi : palette.headerMuted;
+    ctx.fillStyle = item.is_cycle ? palette.cycleText : palette.headerMuted;
     ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.textAlign = "right";
     ctx.fillText(String(row + 1), 24, y + geometry.cell / 2);
     if (lod !== "heat") {
-      ctx.fillStyle = item.is_cycle ? palette.cycleHi : palette.headerText;
+      ctx.fillStyle = item.is_cycle ? palette.cycleText : palette.headerText;
       ctx.font = `${Math.max(10, Math.min(12, Math.round(geometry.cell * 0.5)))}px ui-sans-serif, system-ui, sans-serif`;
       ctx.textAlign = "left";
-      const label = ellipsize(ctx, item.label, geometry.rowHeader - 34, labelCache);
+      const label = ellipsize(ctx, item.label, geometry.rowHeader - 34);
       ctx.fillText(label, 30, y + geometry.cell / 2);
     }
   }
