@@ -1,13 +1,34 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+/**
+ * 依赖结构矩阵（DSM）视图：单张 Canvas 2D + 原生滚动条。
+ *
+ * 设计要点:
+ * - **逐格绘制交给 canvas**：矩阵里没有 DOM 单元格。滚动/悬停/缩放只改 ref 并请求一帧，
+ *   React 不参与逐格更新（旧实现 165×165 就有 1,000+ 个 `<button>`，滚动约 25ms/帧）；
+ * - **原生滚动条保留**：`.dsm-space` 用内容总尺寸撑出滚动条，canvas 用 `position: sticky`
+ *   钉在可视区左上角，因此滚轮/触控板/滚动条/键盘的方向键行为都与浏览器一致；
+ * - **语义缩放（LOD）**：2–7px 只画非空热力点与循环块，8–19px 加网格与行名，
+ *   ≥20px 才画数字；Ctrl/⌘ + 滚轮以光标为锚点缩放，工具栏也有 −/+/适应；
+ * - **O(1) 命中**：悬停与点击用 `dsmCellAt` 反算，只遍历行索引里的非空单元格；
+ * - **证据仍在 payload 里**：点击非空单元格把该格的 `sample_callsites` 送进右栏，
+ *   真实调用点不靠 UI 侧猜。
+ */
+
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AuditOverlay, DataClient, DsmCell, ImpactOverlay, PathEdge, ViewFilters } from "../api/types";
 import { useData } from "../hooks/useData";
-import { auditFlag, impactClass, impactDepth } from "./overlayStyle";
+import { auditFlag, impactDepth } from "./overlayStyle";
 import {
-  DSM_CELL as CELL,
-  DSM_COL_HEADER as COL_HEADER,
-  DSM_ROW_HEADER as ROW_HEADER,
-  dsmWindow,
-} from "./dsmVirtual";
+  DSM_CELL,
+  DSM_MAX_CELL,
+  DSM_MIN_CELL,
+  dsmCellAt,
+  dsmExtent,
+  dsmGeometry,
+  drawDsm,
+  indexDsmCells,
+  type DsmPalette,
+  type DsmScroll,
+} from "./dsmCanvas";
 
 interface Props {
   client: DataClient;
@@ -18,110 +39,323 @@ interface Props {
   onOpenInArch(paths: string[]): void;
 }
 
-function cellLevelClass(cell: DsmCell | undefined): string {
-  if (!cell) return "";
-  if (cell.is_cycle || cell.in_upper_triangle) {
-    return cell.count >= 10 ? "occupied occ-cycle-hi" : "occupied occ-cycle";
-  }
-  if (cell.count >= 16) return "occupied occ-3";
-  if (cell.count >= 4) return "occupied occ-2";
-  return "occupied occ-1";
+interface ViewState {
+  scroll: DsmScroll;
+  size: { width: number; height: number };
+  hover: { row: number; col: number } | null;
+}
+
+const LIMITS = [25, 50, 100, 200, 500, 2_000] as const;
+
+/** 从 CSS 变量读一帧的绘制调色板；主题切换时重新读一次即可。 */
+function readPalette(): DsmPalette {
+  const style = getComputedStyle(document.documentElement);
+  const token = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
+  return {
+    bg: token("--bg-canvas", "#ffffff"),
+    grid: token("--border-subtle", "#e2e8f0"),
+    headerBg: token("--bg-shell", "#f8fafc"),
+    headerText: token("--text-primary", "#0f172a"),
+    headerMuted: token("--text-muted", "#64748b"),
+    occ: [
+      token("--dsm-occ-1", "#dbeafe"),
+      token("--dsm-occ-2", "#93c5fd"),
+      token("--dsm-occ-3", "#3b82f6"),
+    ],
+    cycle: token("--dsm-cycle", "#fee2e2"),
+    cycleHi: token("--dsm-cycle-hi", "#dc2626"),
+    diag: token("--bg-card", "#e2e8f0"),
+    upper: token("--sem-risk", "#dc2626"),
+    crosshair: token("--dsm-crosshair", "rgba(15, 23, 42, 0.08)"),
+    selection: token("--accent", "#2563eb"),
+    text: token("--text-primary", "#0f172a"),
+    textOnCell: token("--text-primary", "#0f172a"),
+    impact: [
+      token("--impact-0", "#dc2626"),
+      token("--impact-1", "#ea580c"),
+      token("--impact-2", "#d97706"),
+      token("--impact-3", "#2563eb"),
+    ],
+    audit: token("--sem-risk", "#dc2626"),
+  };
 }
 
 export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }: Props) {
   const [granularity, setGranularity] = useState<"group" | "file">("group");
   const [limit, setLimit] = useState(50);
+  const [cell, setCell] = useState<number>(DSM_CELL);
+  const [selected, setSelected] = useState<{ row: number; col: number } | null>(null);
+  const [cycleIndex, setCycleIndex] = useState(0);
   const params = useMemo(() => ({ ...filters, granularity, limit }), [filters, granularity, limit]);
   const query = useData(() => client.dsm(params), [client, params]);
-  const [scroll, setScroll] = useState({ top: 0, left: 0 });
-  const [viewport, setViewport] = useState({ width: 800, height: 600 });
-  const [hover, setHover] = useState<{ row: number; col: number } | null>(null);
-  const [selectedCell, setSelectedCell] = useState<{ row: number; col: number } | null>(null);
-  const [cycleIndex, setCycleIndex] = useState(0);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const observerRef = useRef<ResizeObserver | null>(null);
   const data = query.data;
-  const cells = useMemo(() => {
-    const map = new Map<string, DsmCell>();
-    for (const cell of data?.cells ?? []) map.set(`${cell.row}:${cell.column}`, cell);
-    return map;
-  }, [data]);
+  const count = data?.items.length ?? 0;
 
-  const measureViewport = useCallback((element: HTMLDivElement) => {
-    const width = element.clientWidth;
-    const height = element.clientHeight;
-    if (width <= 0 && height <= 0) return;
-    setViewport((previous) => (
-      previous.width === width && previous.height === height ? previous : { width, height }
-    ));
+  const geometry = useMemo(() => dsmGeometry(cell, count), [cell, count]);
+  const extent = useMemo(() => dsmExtent(geometry), [geometry]);
+  const rowIndex = useMemo(() => indexDsmCells(data?.cells ?? [], count), [data, count]);
+  const impactDepths = useMemo(
+    () => (data?.items ?? []).map((item) => impactDepth(impact, item.id, item.kind === "file" ? item.path : null, item.path)),
+    [data, impact],
+  );
+  const auditFlags = useMemo(
+    () => (data?.items ?? []).map((item) => auditFlag(audit, item.id, item.kind === "file" ? item.path : null, item.path)),
+    [data, audit],
+  );
+
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const renderLabelRef = useRef<HTMLSpanElement | null>(null);
+  const paletteRef = useRef<DsmPalette | null>(null);
+  const themeKeyRef = useRef("");
+  const frameRef = useRef(0);
+  const viewRef = useRef<ViewState>({ scroll: { top: 0, left: 0 }, size: { width: 0, height: 0 }, hover: null });
+  const zoomAnchorRef = useRef<{ x: number; y: number; col: number; row: number } | null>(null);
+  const pointerRef = useRef<{ x: number; y: number } | null>(null);
+
+  const paint = useCallback(() => {
+    frameRef.current = 0;
+    const canvas = canvasRef.current;
+    const view = viewRef.current;
+    if (!canvas || !data || count === 0) return;
+    const width = Math.round(view.size.width);
+    const height = Math.round(view.size.height);
+    if (width <= 0 || height <= 0) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const pixelWidth = Math.max(1, Math.round(Math.min(width, extent.width) * dpr));
+    const pixelHeight = Math.max(1, Math.round(Math.min(height, extent.height) * dpr));
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+      canvas.style.width = `${pixelWidth / dpr}px`;
+      canvas.style.height = `${pixelHeight / dpr}px`;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const themeKey = document.documentElement.dataset.theme ?? "light";
+    if (!paletteRef.current || themeKeyRef.current !== themeKey) {
+      paletteRef.current = readPalette();
+      themeKeyRef.current = themeKey;
+    }
+    const startedAt = performance.now();
+    const stats = drawDsm({
+      ctx,
+      size: { width: pixelWidth / dpr, height: pixelHeight / dpr },
+      dpr,
+      scroll: view.scroll,
+      geometry,
+      items: data.items,
+      rows: rowIndex,
+      cycleBlocks: data.cycle_blocks,
+      palette: paletteRef.current,
+      hover: view.hover,
+      selected,
+      impactDepth: impactDepths,
+      auditFlags,
+    });
+    if (renderLabelRef.current) {
+      renderLabelRef.current.textContent = `${stats.visibleRows}×${stats.visibleColumns} 窗口 · 绘制 ${stats.cells} 格`;
+    }
+    // 把本帧绘制耗时写到 canvas.dataset：后台标签页会把 rAF 节流到 ~1fps，
+    // 但 drawDsm 本身的耗时不受影响，测性能只能信这个数（也是 e2e 的稳定探针）。
+    canvas.dataset.drawMs = (performance.now() - startedAt).toFixed(3);
+    canvas.dataset.drawCells = String(stats.cells);
+    canvas.dataset.drawLod = stats.lod;
+    canvas.dataset.drawDims = `${stats.visibleRows}x${stats.visibleColumns}`;
+  }, [auditFlags, count, data, extent.height, extent.width, geometry, impactDepths, rowIndex, selected]);
+
+  const schedule = useCallback(() => {
+    if (frameRef.current !== 0) return;
+    frameRef.current = requestAnimationFrame(paint);
+  }, [paint]);
+  // schedule 的身份会随着 paint 依赖（data/选中/缩放）变化；非绘制类副作用必须走 ref，
+  // 否则「粒度变化才重置滚动」这类 effect 会在每次选中时重跑，把刚点中的格子清掉。
+  const scheduleRef = useRef(schedule);
+  useEffect(() => {
+    scheduleRef.current = schedule;
+  }, [schedule]);
+
+  // 数据/缩放/选中变化都要重画；hover 与 scroll 走 ref，不在此列。
+  useEffect(() => {
+    schedule();
+  }, [schedule]);
+
+  useEffect(() => () => {
+    if (frameRef.current !== 0) cancelAnimationFrame(frameRef.current);
+    frameRef.current = 0;
   }, []);
 
-  /**
-   * .dsm-scroll 只在 data 到达后挂载（`{data && ...}`），组件本身却更早挂载。
-   * 因此测量/监听必须绑定到「元素出现」这件事上：回调 ref 在 DOM 提交时立刻用真实
-   * clientWidth/clientHeight 校准视口，并注册 ResizeObserver；元素卸载或重挂载时先
-   * 断掉上一个观察者，避免 effect 空依赖只跑一次的旧写法永久停留在 800×600。
-   */
+  // 滚动容器的回调 ref：元素只在数据到达后才挂载（`{data && ...}`），所以测量、ResizeObserver
+  // 与 non-passive 的 Ctrl+滚轮都必须绑定到「元素出现」这件事上，不能写在 `[]` effect 里。
+  const observerRef = useRef<ResizeObserver | null>(null);
+  const elementCleanupRef = useRef<(() => void) | null>(null);
+  const cellRef = useRef(cell);
+  const countRef = useRef(count);
+  useEffect(() => {
+    cellRef.current = cell;
+    countRef.current = count;
+  }, [cell, count]);
+
   const attachScroller = useCallback((element: HTMLDivElement | null) => {
     observerRef.current?.disconnect();
     observerRef.current = null;
-    scrollRef.current = element;
+    elementCleanupRef.current?.();
+    elementCleanupRef.current = null;
+    scrollerRef.current = element;
     if (!element) return;
-    measureViewport(element);
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => measureViewport(element));
-    observer.observe(element);
-    observerRef.current = observer;
-  }, [measureViewport]);
+    const measure = () => {
+      viewRef.current.size = { width: element.clientWidth, height: element.clientHeight };
+      scheduleRef.current();
+    };
+    measure();
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(measure);
+      observer.observe(element);
+      observerRef.current = observer;
+    }
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const rect = element.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      const base = dsmGeometry(cellRef.current, countRef.current);
+      zoomAnchorRef.current = {
+        x,
+        y,
+        col: (element.scrollLeft + x - base.rowHeader) / base.cell,
+        row: (element.scrollTop + y - base.colHeader) / base.cell,
+      };
+      const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
+      setCell((current) => Math.max(DSM_MIN_CELL, Math.min(DSM_MAX_CELL, Math.round(current * factor))));
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    elementCleanupRef.current = () => element.removeEventListener("wheel", onWheel);
+  }, []);
 
-  // 粒度/上限切换：React 状态归零的同时必须把真实 DOM 滚动位置归零，
-  // 否则新矩阵按旧 scrollLeft 渲染，可视区右侧整片没有单元格。
+  useEffect(() => () => {
+    elementCleanupRef.current?.();
+    observerRef.current?.disconnect();
+  }, []);
+
+  // 缩放后把光标下的那一格钉回原位，避免「缩一下就飘走」。
+  useLayoutEffect(() => {
+    const element = scrollerRef.current;
+    const anchor = zoomAnchorRef.current;
+    if (!element || !anchor) return;
+    zoomAnchorRef.current = null;
+    const next = dsmGeometry(cell, count);
+    element.scrollLeft = next.rowHeader + anchor.col * next.cell - anchor.x;
+    element.scrollTop = next.colHeader + anchor.row * next.cell - anchor.y;
+    viewRef.current.scroll = { top: element.scrollTop, left: element.scrollLeft };
+    scheduleRef.current();
+  }, [cell, count]);
+
+  // 粒度/上限变化：新矩阵的行列轴序整体换掉，滚动位置、悬停与选中都要归零。
   useEffect(() => {
-    const element = scrollRef.current;
+    const element = scrollerRef.current;
     if (element) {
       element.scrollTop = 0;
       element.scrollLeft = 0;
     }
-    setScroll((previous) => (previous.top === 0 && previous.left === 0 ? previous : { top: 0, left: 0 }));
-    setSelectedCell(null);
-    setHover(null);
+    viewRef.current.scroll = { top: 0, left: 0 };
+    viewRef.current.hover = null;
+    if (tooltipRef.current) tooltipRef.current.style.display = "none";
+    setSelected(null);
+    scheduleRef.current();
   }, [granularity, limit]);
 
-  // 新矩阵到达（首次加载、筛选刷新、粒度切换）：行列轴序整体更换，清掉指向旧索引的
-  // 选中/交叉线；同时把 DOM 滚动位置夹到新内容范围内，保证状态与真实滚动位置一致。
-  useEffect(() => {
-    setSelectedCell(null);
-    setHover(null);
-    const element = scrollRef.current;
-    if (!element) {
-      setScroll({ top: 0, left: 0 });
+  const onScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    viewRef.current.scroll = {
+      top: event.currentTarget.scrollTop,
+      left: event.currentTarget.scrollLeft,
+    };
+    schedule();
+  }, [schedule]);
+
+  const paintTooltip = useCallback((hit: { row: number; col: number } | null, clientX: number, clientY: number) => {
+    const tooltip = tooltipRef.current;
+    if (!tooltip) return;
+    if (!hit || !data) {
+      tooltip.style.display = "none";
       return;
     }
-    const maxLeft = Math.max(0, element.scrollWidth - element.clientWidth);
-    const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
-    const left = Math.min(element.scrollLeft, maxLeft);
-    const top = Math.min(element.scrollTop, maxTop);
-    if (left !== element.scrollLeft) element.scrollLeft = left;
-    if (top !== element.scrollTop) element.scrollTop = top;
-    setScroll((previous) => (previous.left === left && previous.top === top ? previous : { top, left }));
-    // 工具栏文案随新矩阵变长/变短会改变容器高度，数据到达时立刻重新测量，
-    // 不依赖下一帧 ResizeObserver 才补齐底部。
-    measureViewport(element);
-  }, [data, measureViewport]);
+    const row = data.items[hit.row];
+    const col = data.items[hit.col];
+    if (!row || !col) {
+      tooltip.style.display = "none";
+      return;
+    }
+    const found = rowIndex[hit.row]?.find((item) => item.column === hit.col);
+    tooltip.textContent = `${row.path} → ${col.path} · ${found ? `${found.count} 条` : "0 条"}`;
+    tooltip.style.display = "block";
+    tooltip.style.transform = `translate(${clientX + 14}px, ${clientY + 16}px)`;
+  }, [data, rowIndex]);
 
-  const count = data?.items.length ?? 0;
+  const onPointerMove = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    pointerRef.current = point;
+    const hit = dsmCellAt(point, viewRef.current.scroll, geometry);
+    const previous = viewRef.current.hover;
+    paintTooltip(hit, event.clientX, event.clientY);
+    if (hit?.row === previous?.row && hit?.col === previous?.col) return;
+    viewRef.current.hover = hit;
+    schedule();
+  }, [geometry, paintTooltip, schedule]);
+
+  const onPointerLeave = useCallback(() => {
+    pointerRef.current = null;
+    viewRef.current.hover = null;
+    if (tooltipRef.current) tooltipRef.current.style.display = "none";
+    schedule();
+  }, [schedule]);
+
+  const selectCell = useCallback((hit: { row: number; col: number } | null) => {
+    if (!hit || !data) return;
+    setSelected(hit);
+    const found = rowIndex[hit.row]?.find((item) => item.column === hit.col);
+    if (!found) return;
+    const row = data.items[hit.row];
+    const col = data.items[hit.col];
+    if (!row || !col) return;
+    onEdge(`DSM · ${row.path} → ${col.path}`, found.sample_callsites);
+  }, [data, onEdge, rowIndex]);
+
+  const onPointerUp = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (event.button !== 0) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    selectCell(dsmCellAt(point, viewRef.current.scroll, geometry));
+  }, [geometry, selectCell]);
+
+  const fit = useCallback(() => {
+    const element = scrollerRef.current;
+    if (!element || count === 0) return;
+    const base = dsmGeometry(cell, count);
+    const usableWidth = Math.max(1, element.clientWidth - base.rowHeader);
+    const usableHeight = Math.max(1, element.clientHeight - base.colHeader);
+    const next = Math.floor(Math.min(usableWidth / count, usableHeight / count));
+    setCell(Math.max(DSM_MIN_CELL, Math.min(DSM_MAX_CELL, next)));
+  }, [cell, count]);
 
   const jumpNextCycle = useCallback(() => {
     const blocks = data?.cycle_blocks ?? [];
     const block = blocks[cycleIndex % Math.max(1, blocks.length)];
-    if (!block || !scrollRef.current) return;
-    scrollRef.current.scrollTo({
-      top: Math.max(0, COL_HEADER + block.start * CELL - CELL),
-      left: Math.max(0, ROW_HEADER + block.start * CELL - CELL),
+    const element = scrollerRef.current;
+    if (!block || !element) return;
+    element.scrollTo({
+      top: Math.max(0, geometry.colHeader + block.start * geometry.cell - geometry.cell),
+      left: Math.max(0, geometry.rowHeader + block.start * geometry.cell - geometry.cell),
       behavior: "smooth",
     });
     setCycleIndex((index) => (index + 1) % blocks.length);
-  }, [data?.cycle_blocks, cycleIndex]);
+  }, [data?.cycle_blocks, cycleIndex, geometry]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -134,19 +368,11 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
     return () => window.removeEventListener("keydown", onKey);
   }, [jumpNextCycle, data?.cycle_blocks.length]);
 
-  const { rows, columns } = dsmWindow(scroll, viewport, count);
-  const rowIndices = Array.from({ length: rows.end - rows.start }, (_, index) => rows.start + index);
-  const columnIndices = Array.from({ length: columns.end - columns.start }, (_, index) => columns.start + index);
-  const axisDepth = (row: number) => {
-    const axis = data?.items[row];
-    return axis ? impactDepth(impact, axis.id, axis.kind === "file" ? axis.path : null, axis.path) : null;
-  };
-  const axisFlag = (row: number) => {
-    const axis = data?.items[row];
-    return axis ? auditFlag(audit, axis.id, axis.kind === "file" ? axis.path : null, axis.path) : false;
-  };
-  const selectedRowItem = selectedCell ? data?.items[selectedCell.row] : undefined;
-  const selectedColItem = selectedCell ? data?.items[selectedCell.col] : undefined;
+  const selectedRow = selected ? data?.items[selected.row] : undefined;
+  const selectedCol = selected ? data?.items[selected.col] : undefined;
+  const selectedCell: DsmCell | undefined = selected
+    ? rowIndex[selected.row]?.find((item) => item.column === selected.col)
+    : undefined;
 
   return (
     <div className="dsm-view">
@@ -165,84 +391,68 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
           setGranularity(event.target.value as "group" | "file");
         }}><option value="group">分组</option><option value="file">文件</option></select></label>
         <label>上限 <select value={limit} onChange={(event) => setLimit(Number(event.target.value))}>
-          {[25, 50, 100, 200].map((value) => <option key={value} value={value}>{value}</option>)}
+          {LIMITS.map((value) => <option key={value} value={value}>{value === 2_000 ? "2000（上限）" : value}</option>)}
         </select></label>
+        <div className="dsm-zoom" role="group" aria-label="矩阵缩放">
+          <button
+            type="button"
+            title="缩小（Ctrl/⌘ + 滚轮）"
+            aria-label="缩小矩阵"
+            disabled={cell <= DSM_MIN_CELL}
+            onClick={() => setCell((current) => Math.max(DSM_MIN_CELL, Math.round(current / 1.25)))}
+          >−</button>
+          <span className="tabular" title="每格边长">{cell}px</span>
+          <button
+            type="button"
+            title="放大（Ctrl/⌘ + 滚轮）"
+            aria-label="放大矩阵"
+            disabled={cell >= DSM_MAX_CELL}
+            onClick={() => setCell((current) => Math.min(DSM_MAX_CELL, Math.round(current * 1.25)))}
+          >+</button>
+          <button type="button" title="缩放到刚好铺满视口" onClick={fit}>适应</button>
+        </div>
         <button className="next-cycle" disabled={!data?.cycle_blocks.length} onClick={jumpNextCycle}>
           下一循环 <kbd>F2</kbd> {data?.cycle_blocks.length ? `(${cycleIndex % data.cycle_blocks.length + 1}/${data.cycle_blocks.length})` : ""}
         </button>
-        {selectedRowItem && selectedColItem && (
+        {selectedRow && selectedCol && (
           <button
             className="dsm-drill"
-            onClick={() => onOpenInArch([selectedRowItem.path, selectedColItem.path])}
+            onClick={() => onOpenInArch([selectedRow.path, selectedCol.path])}
           >在分层图中展开此耦合 ↗</button>
         )}
-        <span className="dsm-legend tabular">行 依赖 列 · 渲染 {rowIndices.length * columnIndices.length} 格</span>
+        {selectedRow && selectedCol && (
+          <span className="dsm-selected tabular">
+            #{selected!.row + 1} → #{selected!.col + 1} · {selectedCell ? `${selectedCell.count} 条` : "空"}
+          </span>
+        )}
+        <span className="dsm-legend tabular">
+          <span ref={renderLabelRef}>—</span>
+        </span>
       </div>
       {query.error && <div className="view-message error">{query.error}</div>}
       {query.loading && !data && <div className="view-message"><span className="spinner" />正在计算 SCC 块与稀疏矩阵…</div>}
-      {data && (
+      {data && count === 0 && <div className="view-message">当前筛选下没有可聚合的文件或分组。</div>}
+      {data && count > 0 && (
         <div
           className="dsm-scroll"
           ref={attachScroller}
-          onScroll={(event) => setScroll({ top: event.currentTarget.scrollTop, left: event.currentTarget.scrollLeft })}
+          onScroll={onScroll}
+          tabIndex={0}
+          role="application"
+          aria-label={`依赖矩阵 ${count} 乘 ${count}，${data.cells.length} 个非空单元格`}
         >
-          <div className="dsm-space" style={{ width: ROW_HEADER + count * CELL, height: COL_HEADER + count * CELL }}>
-            <div className="dsm-corner" style={{ height: COL_HEADER, transform: `translate(${scroll.left}px, ${scroll.top}px)` }}>
-              行(依赖方) ↓ / 列 →
-            </div>
-            {columnIndices.map((col) => {
-              const axis = data.items[col]!;
-              const depth = axisDepth(col);
-              return <div
-                key={`col-${axis.id}`}
-                className={`dsm-column-header compact ${impactClass(depth)} ${axisFlag(col) ? "audit-flag" : ""} ${hover?.col === col ? "crosshair-dst" : ""}`}
-                style={{ height: COL_HEADER, transform: `translate(${ROW_HEADER + col * CELL}px, ${scroll.top}px)` }}
-                title={`${col + 1}. ${axis.path}`}
-              >
-                <span className="tabular">{col + 1}</span>
-              </div>;
-            })}
-            {rowIndices.map((row) => {
-              const axis = data.items[row]!;
-              const depth = axisDepth(row);
-              return <div
-                key={`row-${axis.id}`}
-                className={`dsm-row-header ${impactClass(depth)} ${axisFlag(row) ? "audit-flag" : ""} ${hover?.row === row ? "crosshair-src" : ""}`}
-                style={{ transform: `translate(${scroll.left}px, ${COL_HEADER + row * CELL}px)` }}
-                title={`${row + 1}. ${axis.path} · ${axis.file_count} 文件 · ${axis.symbol_count} 符号`}
-              >
-                <i className="dsm-seq tabular">{row + 1}</i>
-                <strong>{axis.label}</strong>
-                {axis.is_cycle && <span>环</span>}
-              </div>;
-            })}
-            {rowIndices.flatMap((row) => columnIndices.map((col) => {
-              const cell = cells.get(`${row}:${col}`);
-              const isDiag = row === col;
-              const diagonal = data.items[row]?.scc_id !== null
-                && data.items[row]?.scc_id !== undefined
-                && data.items[row]?.scc_id === data.items[col]?.scc_id;
-              const isMirror = Boolean(hover && hover.row !== hover.col && hover.row === col && hover.col === row);
-              const isSelected = Boolean(selectedCell && selectedCell.row === row && selectedCell.col === col);
-              const depth = [axisDepth(row), axisDepth(col)].filter((value): value is number => value !== null).sort()[0] ?? null;
-              return <button
-                key={`${row}:${col}`}
-                className={`dsm-cell tabular ${isDiag ? "diag" : ""} ${cellLevelClass(cell)} ${cell?.is_cycle ? "feedback" : ""} ${cell?.in_upper_triangle ? "upper" : ""} ${diagonal ? "scc-block" : ""} ${hover?.row === row || hover?.col === col ? "crosshair" : ""} ${isMirror ? "mirror-cell" : ""} ${isSelected ? "selected-cell" : ""} ${impactClass(depth)}`}
-                style={{ transform: `translate(${ROW_HEADER + col * CELL}px, ${COL_HEADER + row * CELL}px)` }}
-                title={cell ? `${data.items[row]?.path} → ${data.items[col]?.path} · ${cell.count} 条` : `${data.items[row]?.path} → ${data.items[col]?.path} · 0`}
-                onMouseEnter={() => setHover({ row, col })}
-                onMouseLeave={() => setHover(null)}
-                onClick={() => {
-                  if (cell) {
-                    setSelectedCell({ row, col });
-                    onEdge(`DSM · ${data.items[row]?.path} → ${data.items[col]?.path}`, cell.sample_callsites);
-                  }
-                }}
-              >{isDiag ? "·" : cell ? (cell.count > 99 ? "99+" : cell.count) : ""}</button>;
-            }))}
+          <div className="dsm-space" style={{ width: extent.width, height: extent.height }}>
+            <canvas
+              ref={canvasRef}
+              className="dsm-canvas"
+              onPointerMove={onPointerMove}
+              onPointerLeave={onPointerLeave}
+              onPointerUp={onPointerUp}
+            />
           </div>
         </div>
       )}
+      <div className="dsm-tooltip" ref={tooltipRef} role="tooltip" />
     </div>
   );
 }

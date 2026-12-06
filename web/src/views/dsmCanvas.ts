@@ -1,0 +1,436 @@
+/**
+ * DSM 的 Canvas 2D 渲染层：几何、命中测试与一帧绘制。
+ *
+ * 为什么不是 DOM：165 个文件的矩阵视口里就有 1,000+ 个 `<button>`，每次滚动/悬停都要
+ * 重跑 React 调和与上千个节点的样式重算（实测 25–28ms/帧）。这里把矩阵画进单张 canvas，
+ * 滚动/悬停只改 ref 并请求一帧，React 完全不参与逐格更新。
+ *
+ * 本文件只做纯计算与绘制，不依赖 React：
+ * - [`dsmGeometry`]/[`dsmExtent`] — 格子尺寸、表头宽度与内容总尺寸;
+ * - [`dsmWindow`] — 复用 [`visibleRange`] 的可见行列区间;
+ * - [`dsmCellAt`]/[`dsmCellRect`] — O(1) 坐标反算（悬停、点击、定位到循环块）;
+ * - [`indexDsmCells`] — 按行建索引，绘制时只遍历非空单元格，跳过全部空白格;
+ * - [`drawDsm`] — 单帧绘制：LOD（热力/密度/精读）、SCC 块、十字准星、选中框与冻结表头。
+ */
+
+import type { DsmCell } from "../api/types";
+import { visibleRange, type VirtualRange } from "./dsmVirtual";
+
+/** 默认格子尺寸（精读档）。 */
+export const DSM_CELL = 28;
+/** 行表头宽度（左侧冻结列）。 */
+export const DSM_ROW_HEADER = 220;
+/** 列表头高度（顶部冻结行）。 */
+export const DSM_COL_HEADER = 38;
+/** 缩放下限：2px 时 2,000 个文件也能一屏看完。 */
+export const DSM_MIN_CELL = 2;
+/** 缩放上限。 */
+export const DSM_MAX_CELL = 36;
+
+export interface DsmScroll {
+  top: number;
+  left: number;
+}
+
+export interface DsmSize {
+  width: number;
+  height: number;
+}
+
+export interface DsmGeometry {
+  /** 单元格边长（CSS px）。 */
+  cell: number;
+  rowHeader: number;
+  colHeader: number;
+  /** 行列数（方阵）。 */
+  count: number;
+}
+
+/** 语义缩放档位：2–7px 只看热力点，8–19px 看色块与网格，≥20px 看数字与完整行名。 */
+export type DsmLod = "heat" | "dense" | "detail";
+
+export function dsmLod(cell: number): DsmLod {
+  if (cell < 8) return "heat";
+  if (cell < 20) return "dense";
+  return "detail";
+}
+
+export function dsmGeometry(cell: number, count: number): DsmGeometry {
+  const clamped = Math.max(DSM_MIN_CELL, Math.min(DSM_MAX_CELL, cell));
+  return { cell: clamped, rowHeader: DSM_ROW_HEADER, colHeader: DSM_COL_HEADER, count };
+}
+
+/** 内容总尺寸（含冻结表头），由它撑出原生滚动条。 */
+export function dsmExtent(geometry: DsmGeometry): DsmSize {
+  return {
+    width: geometry.rowHeader + geometry.count * geometry.cell,
+    height: geometry.colHeader + geometry.count * geometry.cell,
+  };
+}
+
+export function dsmWindow(
+  scroll: DsmScroll,
+  size: DsmSize,
+  geometry: DsmGeometry,
+  overscan = 2,
+): { rows: VirtualRange; columns: VirtualRange } {
+  return {
+    rows: visibleRange(scroll.top, size.height, geometry.cell, geometry.count, geometry.colHeader, overscan),
+    columns: visibleRange(scroll.left, size.width, geometry.cell, geometry.count, geometry.rowHeader, overscan),
+  };
+}
+
+/**
+ * 屏幕坐标 → 单元格。
+ *
+ * `point` 是相对滚动容器左上角的 CSS 像素；落在冻结表头上返回 null。
+ * 用 round 而不是 floor：格子左边界落在整数像素上，边界处归属右侧/下侧那一格，
+ * 与绘制时的 `x = rowHeader + col*cell - scroll` 完全互逆。
+ */
+export function dsmCellAt(
+  point: { x: number; y: number },
+  scroll: DsmScroll,
+  geometry: DsmGeometry,
+): { row: number; col: number } | null {
+  const localX = point.x + scroll.left - geometry.rowHeader;
+  const localY = point.y + scroll.top - geometry.colHeader;
+  if (localX < 0 || localY < 0) return null;
+  const col = Math.floor(localX / geometry.cell);
+  const row = Math.floor(localY / geometry.cell);
+  if (row < 0 || col < 0 || row >= geometry.count || col >= geometry.count) return null;
+  return { row, col };
+}
+
+/** 单元格的屏幕矩形（不含滚动偏移的换算已内置）。 */
+export function dsmCellRect(
+  row: number,
+  col: number,
+  scroll: DsmScroll,
+  geometry: DsmGeometry,
+): { x: number; y: number; size: number } {
+  return {
+    x: geometry.rowHeader + col * geometry.cell - scroll.left,
+    y: geometry.colHeader + row * geometry.cell - scroll.top,
+    size: geometry.cell,
+  };
+}
+
+/** 按行索引非空单元格；每行保持 column 升序（核心输出本来就按 row,column 排序）。 */
+export function indexDsmCells(cells: readonly DsmCell[], count: number): DsmCell[][] {
+  const rows: DsmCell[][] = Array.from({ length: count }, () => []);
+  for (const cell of cells) {
+    const bucket = rows[cell.row];
+    if (bucket) bucket.push(cell);
+  }
+  for (const bucket of rows) bucket.sort((left, right) => left.column - right.column);
+  return rows;
+}
+
+/** 取一行里落在 [start,end) 列区间的非空单元格；行内已排序，直接截取。 */
+export function rowCellsInRange(rowCells: DsmCell[], start: number, end: number): DsmCell[] {
+  if (rowCells.length === 0) return [];
+  let low = 0;
+  let high = rowCells.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (rowCells[mid]!.column < start) low = mid + 1;
+    else high = mid;
+  }
+  const result: DsmCell[] = [];
+  for (let index = low; index < rowCells.length; index += 1) {
+    const cell = rowCells[index]!;
+    if (cell.column >= end) break;
+    result.push(cell);
+  }
+  return result;
+}
+
+/** 计数色阶：1–3 条、4–15 条、≥16 条。 */
+export function cellBucket(count: number): 0 | 1 | 2 | 3 {
+  if (count <= 0) return 0;
+  if (count >= 16) return 3;
+  if (count >= 4) return 2;
+  return 1;
+}
+
+export function formatCellCount(count: number): string {
+  return count > 99 ? "99+" : String(count);
+}
+
+/** 当前主题下绘制要用的颜色，全部取自 CSS 变量，亮/暗主题自动一致。 */
+export interface DsmPalette {
+  bg: string;
+  grid: string;
+  headerBg: string;
+  headerText: string;
+  headerMuted: string;
+  occ: [string, string, string];
+  cycle: string;
+  cycleHi: string;
+  diag: string;
+  upper: string;
+  crosshair: string;
+  selection: string;
+  text: string;
+  textOnCell: string;
+  impact: [string, string, string, string];
+  audit: string;
+}
+
+export interface DsmDrawInput {
+  ctx: CanvasRenderingContext2D;
+  /** CSS 像素尺寸。 */
+  size: DsmSize;
+  dpr: number;
+  scroll: DsmScroll;
+  geometry: DsmGeometry;
+  items: ReadonlyArray<{ id: string; label: string; path: string; is_cycle: boolean }>;
+  rows: ReadonlyArray<DsmCell[]>;
+  cycleBlocks: ReadonlyArray<{ scc_id: number; start: number; end: number; items: string[] }>;
+  palette: DsmPalette;
+  hover: { row: number; col: number } | null;
+  selected: { row: number; col: number } | null;
+  /** 每项的最小影响面深度（null = 未命中），绘制时取两端较小值做底色。 */
+  impactDepth: ReadonlyArray<number | null>;
+  /** 每项是否命中审计标记。 */
+  auditFlags: ReadonlyArray<boolean>;
+}
+
+export interface DsmDrawStats {
+  lod: DsmLod;
+  /** 本帧真正绘制的非空单元格数。 */
+  cells: number;
+  /** 本帧的可见行列数（供工具栏显示"渲染 N 格"）。 */
+  visibleRows: number;
+  visibleColumns: number;
+}
+
+function ellipsize(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  cache: Map<string, string>,
+): string {
+  if (maxWidth <= 6) return "";
+  const key = `${maxWidth}|${text}`;
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  if (ctx.measureText(text).width <= maxWidth) {
+    cache.set(key, text);
+    return text;
+  }
+  let value = text;
+  while (value.length > 1 && ctx.measureText(`${value}…`).width > maxWidth) {
+    value = value.slice(0, -1);
+  }
+  const result = `${value}…`;
+  cache.set(key, result);
+  return result;
+}
+
+/**
+ * 画一帧。
+ *
+ * 顺序：背景 → 非空单元格 → 对角线/循环块 → 网格 → 十字准星/选中 → 冻结表头（最后画，
+ * 把滚到表头下面的内容盖住，等价于 sticky）。
+ */
+export function drawDsm(input: DsmDrawInput): DsmDrawStats {
+  const { ctx, size, dpr, scroll, geometry, rows, palette, hover, selected } = input;
+  const lod = dsmLod(geometry.cell);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = palette.bg;
+  ctx.fillRect(0, 0, size.width, size.height);
+
+  const window = dsmWindow(scroll, size, geometry);
+  const labelCache = new Map<string, string>();
+  let drawn = 0;
+
+  // 单元格层（裁剪到表头外的可视区，避免把滚出去的行画到表头下面浪费像素）。
+  const cellArea = {
+    x: geometry.rowHeader,
+    y: geometry.colHeader,
+    width: Math.max(0, size.width - geometry.rowHeader),
+    height: Math.max(0, size.height - geometry.colHeader),
+  };
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(cellArea.x, cellArea.y, cellArea.width, cellArea.height);
+  ctx.clip();
+
+  for (let row = window.rows.start; row < window.rows.end; row += 1) {
+    const rowCells = rowCellsInRange(rows[row] ?? [], window.columns.start, window.columns.end);
+    for (const cell of rowCells) {
+      const rect = dsmCellRect(row, cell.column, scroll, geometry);
+      const x = Math.round(rect.x);
+      const y = Math.round(rect.y);
+      const size2 = Math.max(1, Math.round(geometry.cell) - (lod === "heat" ? 0 : 1));
+      const bucket = cellBucket(cell.count);
+      let fill = bucket === 3 ? palette.occ[2] : bucket === 2 ? palette.occ[1] : palette.occ[0];
+      if (cell.is_cycle) fill = cell.count >= 10 ? palette.cycleHi : palette.cycle;
+      ctx.fillStyle = fill;
+      ctx.fillRect(x, y, size2, size2);
+      drawn += 1;
+      // 上三角违例：右下角一个小三角，缩到热力档也能看见方向错乱。
+      if (cell.in_upper_triangle && geometry.cell >= 6) {
+        ctx.fillStyle = palette.upper;
+        ctx.beginPath();
+        ctx.moveTo(x + size2, y + size2);
+        ctx.lineTo(x + size2 - 4, y + size2);
+        ctx.lineTo(x + size2, y + size2 - 4);
+        ctx.closePath();
+        ctx.fill();
+      }
+      const depth = Math.min(
+        input.impactDepth[row] ?? Number.POSITIVE_INFINITY,
+        input.impactDepth[cell.column] ?? Number.POSITIVE_INFINITY,
+      );
+      if (Number.isFinite(depth)) {
+        ctx.fillStyle = palette.impact[Math.min(3, Math.max(0, depth))]!;
+        ctx.fillRect(x, y, size2, size2);
+      }
+      if (input.auditFlags[row] || input.auditFlags[cell.column]) {
+        ctx.fillStyle = palette.audit;
+        ctx.fillRect(x + size2 - 2, y, 2, 2);
+      }
+      if (lod === "detail") {
+        ctx.fillStyle = palette.textOnCell;
+        ctx.font = `${Math.max(9, Math.round(geometry.cell * 0.4))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(formatCellCount(cell.count), x + size2 / 2, y + size2 / 2);
+      }
+    }
+  }
+
+  // 主对角线：始终画，缩放再小也能看出矩阵方向。
+  ctx.fillStyle = palette.diag;
+  for (let row = window.rows.start; row < window.rows.end; row += 1) {
+    if (row < window.columns.start || row >= window.columns.end) continue;
+    const rect = dsmCellRect(row, row, scroll, geometry);
+    ctx.fillRect(Math.round(rect.x), Math.round(rect.y), Math.max(1, geometry.cell - 1), Math.max(1, geometry.cell - 1));
+  }
+
+  // SCC 循环块：热力档画成 1px 红线，其余档画块边框。
+  for (const block of input.cycleBlocks) {
+    const start = Math.max(block.start, window.rows.start, window.columns.start);
+    const end = Math.min(block.end, window.rows.end, window.columns.end);
+    if (end <= start) continue;
+    const rect = dsmCellRect(start, start, scroll, geometry);
+    const span = (end - start) * geometry.cell;
+    ctx.strokeStyle = palette.cycleHi;
+    ctx.lineWidth = geometry.cell < 8 ? 1 : 1.5;
+    ctx.strokeRect(
+      Math.round(rect.x) + 0.5,
+      Math.round(rect.y) + 0.5,
+      Math.max(2, span - 1),
+      Math.max(2, span - 1),
+    );
+  }
+
+  // 网格：heat 档不画（2px 格子画网格只会糊成一片）。
+  if (lod !== "heat") {
+    ctx.strokeStyle = palette.grid;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let col = window.columns.start; col <= window.columns.end; col += 1) {
+      const x = Math.round(geometry.rowHeader + col * geometry.cell - scroll.left) + 0.5;
+      if (x < geometry.rowHeader) continue;
+      ctx.moveTo(x, geometry.colHeader);
+      ctx.lineTo(x, size.height);
+    }
+    for (let row = window.rows.start; row <= window.rows.end; row += 1) {
+      const y = Math.round(geometry.colHeader + row * geometry.cell - scroll.top) + 0.5;
+      if (y < geometry.colHeader) continue;
+      ctx.moveTo(geometry.rowHeader, y);
+      ctx.lineTo(size.width, y);
+    }
+    ctx.stroke();
+  }
+
+  // 十字准星：整行整列淡色带 + 悬停格描边。
+  if (hover) {
+    ctx.fillStyle = palette.crosshair;
+    if (hover.row >= window.rows.start && hover.row < window.rows.end) {
+      const rect = dsmCellRect(hover.row, 0, scroll, geometry);
+      ctx.fillRect(geometry.rowHeader, Math.round(rect.y), size.width - geometry.rowHeader, geometry.cell);
+    }
+    if (hover.col >= window.columns.start && hover.col < window.columns.end) {
+      const rect = dsmCellRect(0, hover.col, scroll, geometry);
+      ctx.fillRect(Math.round(rect.x), geometry.colHeader, geometry.cell, size.height - geometry.colHeader);
+    }
+    const rect = dsmCellRect(hover.row, hover.col, scroll, geometry);
+    ctx.strokeStyle = palette.selection;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, geometry.cell - 1, geometry.cell - 1);
+  }
+
+  if (selected) {
+    const rect = dsmCellRect(selected.row, selected.col, scroll, geometry);
+    ctx.strokeStyle = palette.selection;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(rect.x - 1, rect.y - 1, geometry.cell + 2, geometry.cell + 2);
+  }
+  ctx.restore();
+
+  // 冻结表头（不透明，最后画）。
+  ctx.fillStyle = palette.headerBg;
+  ctx.fillRect(0, 0, size.width, geometry.colHeader);
+  ctx.fillRect(0, 0, geometry.rowHeader, size.height);
+  ctx.strokeStyle = palette.grid;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, geometry.colHeader + 0.5);
+  ctx.lineTo(size.width, geometry.colHeader + 0.5);
+  ctx.moveTo(geometry.rowHeader + 0.5, 0);
+  ctx.lineTo(geometry.rowHeader + 0.5, size.height);
+  ctx.stroke();
+
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = palette.headerMuted;
+  ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.textAlign = "left";
+  ctx.fillText("行(依赖方) ↓ / 列 →", 8, Math.min(geometry.colHeader, 20) / 2 + 4);
+
+  const labelStep = geometry.cell >= 16 ? 1 : Math.max(1, Math.ceil(14 / geometry.cell));
+  for (let row = window.rows.start; row < window.rows.end; row += 1) {
+    const item = input.items[row];
+    if (!item) continue;
+    const y = Math.round(geometry.colHeader + row * geometry.cell - scroll.top);
+    if (y + geometry.cell < geometry.colHeader || y > size.height) continue;
+    if (lod === "heat" && row % Math.max(1, labelStep) !== 0) continue;
+    ctx.fillStyle = item.is_cycle ? palette.cycleHi : palette.headerMuted;
+    ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "right";
+    ctx.fillText(String(row + 1), 24, y + geometry.cell / 2);
+    if (lod !== "heat") {
+      ctx.fillStyle = item.is_cycle ? palette.cycleHi : palette.headerText;
+      ctx.font = `${Math.max(10, Math.min(12, Math.round(geometry.cell * 0.5)))}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.textAlign = "left";
+      const label = ellipsize(ctx, item.label, geometry.rowHeader - 34, labelCache);
+      ctx.fillText(label, 30, y + geometry.cell / 2);
+    }
+  }
+
+  for (let col = window.columns.start; col < window.columns.end; col += 1) {
+    const x = Math.round(geometry.rowHeader + col * geometry.cell - scroll.left);
+    if (lod === "heat" && col % Math.max(1, labelStep) !== 0) continue;
+    if (lod === "detail") {
+      ctx.fillStyle = palette.headerMuted;
+      ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(String(col + 1), x + geometry.cell / 2, geometry.colHeader / 2 + 2);
+    } else if (col % 10 === 0) {
+      ctx.fillStyle = palette.headerMuted;
+      ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(String(col + 1), x + geometry.cell / 2, geometry.colHeader / 2 + 2);
+    }
+  }
+
+  return {
+    lod,
+    cells: drawn,
+    visibleRows: window.rows.end - window.rows.start,
+    visibleColumns: window.columns.end - window.columns.start,
+  };
+}
