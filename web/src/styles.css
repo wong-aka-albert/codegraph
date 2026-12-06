@@ -637,7 +637,7 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 .next-cycle { border: 1px solid var(--sem-risk); border-radius: 5px; background: rgba(249, 114, 90, 0.12); color: var(--sem-risk); padding: 3px 8px; font-size: 11.5px; cursor: pointer; }
 .dsm-scroll { flex: 1; min-height: 0; overflow: auto; position: relative; background: var(--bg-canvas); }
 .dsm-space { position: relative; }
-.dsm-canvas { position: sticky; top: 0; left: 0; display: block; cursor: crosshair; touch-action: none; }
+.dsm-canvas { position: sticky; top: 0; left: 0; display: block; cursor: crosshair; touch-action: pan-x pan-y; }
 .dsm-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .dsm-zoom { display: flex; align-items: center; gap: 4px; }
 .dsm-zoom button {

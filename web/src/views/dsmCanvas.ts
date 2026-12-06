@@ -386,12 +386,24 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
   ctx.stroke();
 
   ctx.textBaseline = "middle";
+
+  // 三个表头区各自裁剪：滚到表头下面的列号/行名不能画进角落或另一条表头带。
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, geometry.rowHeader, geometry.colHeader);
+  ctx.clip();
   ctx.fillStyle = palette.headerMuted;
   ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.textAlign = "left";
-  ctx.fillText("行(依赖方) ↓ / 列 →", 8, Math.min(geometry.colHeader, 20) / 2 + 4);
+  ctx.fillText("行(依赖方) ↓ / 列 →", 8, geometry.colHeader / 2 + 2);
+  ctx.restore();
 
   const labelStep = geometry.cell >= 16 ? 1 : Math.max(1, Math.ceil(14 / geometry.cell));
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, geometry.colHeader, geometry.rowHeader, Math.max(0, size.height - geometry.colHeader));
+  ctx.clip();
   for (let row = window.rows.start; row < window.rows.end; row += 1) {
     const item = input.items[row];
     if (!item) continue;
@@ -410,9 +422,15 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
       ctx.fillText(label, 30, y + geometry.cell / 2);
     }
   }
+  ctx.restore();
 
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(geometry.rowHeader, 0, Math.max(0, size.width - geometry.rowHeader), geometry.colHeader);
+  ctx.clip();
   for (let col = window.columns.start; col < window.columns.end; col += 1) {
     const x = Math.round(geometry.rowHeader + col * geometry.cell - scroll.left);
+    if (x + geometry.cell < geometry.rowHeader) continue;
     if (lod === "heat" && col % Math.max(1, labelStep) !== 0) continue;
     if (lod === "detail") {
       ctx.fillStyle = palette.headerMuted;
@@ -426,6 +444,7 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
       ctx.fillText(String(col + 1), x + geometry.cell / 2, geometry.colHeader / 2 + 2);
     }
   }
+  ctx.restore();
 
   return {
     lod,
