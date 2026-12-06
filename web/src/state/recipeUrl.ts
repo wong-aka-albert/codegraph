@@ -1,7 +1,17 @@
 import { ALL_RELATIONS, defaultRecipe, normalizeRecipe, type ViewRecipe } from "./recipe";
-import type { Relation, ViewKind } from "../api/types";
+import type { ContractHealth, ContractProtocol, Relation } from "../api/types";
+import { isViewKind } from "./navCategories";
 
-const views = new Set<ViewKind>(["architecture", "flow", "domain", "butterfly", "path", "dsm", "treemap"]);
+const CONTRACT_PROTOCOLS: readonly ContractProtocol[] = ["http", "rpc", "mcp"];
+const CONTRACT_HEALTH: readonly ContractHealth[] = ["connected", "dangling_client", "orphan_server"];
+
+function listValue<T extends string>(raw: string | null, allowed: readonly T[]): T[] {
+  if (raw === null) return [];
+  return raw
+    .split(",")
+    .map((value) => value.trim())
+    .filter((value): value is T => (allowed as readonly string[]).includes(value));
+}
 
 function boolValue(value: string | null, fallback: boolean): boolean {
   if (value === "1" || value === "true") return true;
@@ -48,6 +58,19 @@ export function serializeRecipe(recipe: ViewRecipe): string {
   params.set("hide_isolated", normalized.hideIsolated ? "1" : "0");
   params.set("hide_scaffolding", normalized.hideScaffolding ? "1" : "0");
   params.set("signature_refs", normalized.includeSignatureRefs ? "1" : "0");
+  params.set("protocols", normalized.contractProtocols.join(","));
+  params.set("health", normalized.contractHealth.join(","));
+  if (normalized.contractScope) params.set("contract_scope", normalized.contractScope);
+  if (normalized.contractPathPrefix) params.set("contract_path_prefix", normalized.contractPathPrefix);
+  params.set("contract_limit", String(normalized.contractLimit));
+  params.set("contract_hide_tests", normalized.contractHideTests ? "1" : "0");
+  params.set("data_mode", normalized.dataMode);
+  if (normalized.dataFocusTable) params.set("data_focus_table", normalized.dataFocusTable);
+  if (normalized.dataScope) params.set("data_scope", normalized.dataScope);
+  params.set("shared_writes_only", normalized.dataSharedWritesOnly ? "1" : "0");
+  params.set("erd_hops", String(normalized.dataErdHops));
+  params.set("data_limit", String(normalized.dataLimit));
+  params.set("data_hide_tests", normalized.dataHideTests ? "1" : "0");
   return params.toString();
 }
 
@@ -56,12 +79,12 @@ export function parseRecipe(hash: string): ViewRecipe {
   const raw = hash.startsWith("#") ? hash.slice(1) : hash;
   if (!raw) return defaults;
   const params = new URLSearchParams(raw);
-  const requestedView = params.get("v") as ViewKind | null;
+  const requestedView = params.get("v");
   const relations = params.has("relations")
     ? (params.get("relations") ?? "").split(",").filter((value): value is Relation => ALL_RELATIONS.includes(value as Relation))
     : defaults.filters.relations;
   return normalizeRecipe({
-    view: requestedView && views.has(requestedView) ? requestedView : defaults.view,
+    view: isViewKind(requestedView) ? requestedView : defaults.view,
     focus: params.get("focus") || null,
     from: params.get("from") || null,
     to: params.get("to") || null,
@@ -93,5 +116,22 @@ export function parseRecipe(hash: string): ViewRecipe {
     hideIsolated: boolValue(params.get("hide_isolated"), defaults.hideIsolated),
     hideScaffolding: boolValue(params.get("hide_scaffolding"), defaults.hideScaffolding),
     includeSignatureRefs: boolValue(params.get("signature_refs"), defaults.includeSignatureRefs),
+    contractProtocols: params.has("protocols")
+      ? listValue(params.get("protocols"), CONTRACT_PROTOCOLS)
+      : [...defaults.contractProtocols],
+    contractHealth: params.has("health")
+      ? listValue(params.get("health"), CONTRACT_HEALTH)
+      : [...defaults.contractHealth],
+    contractScope: params.get("contract_scope") || null,
+    contractPathPrefix: params.get("contract_path_prefix") || null,
+    contractLimit: numberValue(params.get("contract_limit"), defaults.contractLimit),
+    contractHideTests: boolValue(params.get("contract_hide_tests"), defaults.contractHideTests),
+    dataMode: params.get("data_mode") === "erd" ? "erd" : defaults.dataMode,
+    dataFocusTable: params.get("data_focus_table") || null,
+    dataScope: params.get("data_scope") || null,
+    dataSharedWritesOnly: boolValue(params.get("shared_writes_only"), defaults.dataSharedWritesOnly),
+    dataErdHops: numberValue(params.get("erd_hops"), defaults.dataErdHops),
+    dataLimit: numberValue(params.get("data_limit"), defaults.dataLimit),
+    dataHideTests: boolValue(params.get("data_hide_tests"), defaults.dataHideTests),
   });
 }

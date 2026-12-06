@@ -1,9 +1,11 @@
 # codegraph 设计文档
 
-> 状态：P0/P1 已完成,P2 的**多语言**部分已完成
+> 状态：P0/P1 已完成,P2 的**多语言**部分与**跨边界业务视图**已完成
 > (JavaScript / TypeScript / Python / C++ / Java / Go),
 > 新鲜度闭环已闭合(过期检测、启动时增量索引、后台看守)。图模型/查询/MCP/CLI/外部图导入、
 > Rust tree-sitter 解析器、跨文件链接、增量索引、并发解析与取消、精度审计与差分测试均已落地。
+> 业务视图 Phase 2A/2B 也已完成:接口契约图(`Contracts`)、数据模型与表读写所有权图(`DataModel`)、
+> 非 AST 制品提取 crate `codegraph-artifacts`(HTTP/MCP 契约、`.proto`、白名单 OpenAPI、SQL DDL/ORM)。
 > 剩余 P2:多 root 路由、Streamable HTTP、配置分层。
 > 读者：本仓开发者、集成 codegraph 的宿主开发者、代码评审者。
 
@@ -56,26 +58,28 @@ AI coding agent 每天都在做三类定位：
 ## 4. 总体架构
 
 ```
-┌──────────────────────────────┐
-│ MCP client (agent / editor)  │
-└──────────────┬───────────────┘
+┌──────────────────────────────────┐
+│ MCP client (agent / editor)      │
+└──────────────┬───────────────────┘
                │ stdio JSON-RPC (NDJSON)
-┌──────────────▼───────────────┐
-│ codegraph-mcp                │
-│  protocol / tools / service  │
-└──────────────┬───────────────┘
+┌──────────────▼───────────────────┐
+│ codegraph-mcp                    │
+│  protocol / tools / service      │
+└──────────────┬───────────────────┘
                │
-┌──────────────▼───────────────┐
-│ codegraph-core               │
-│  model / extract / index     │
-│  query / store               │
-└──────────────┬───────────────┘
-               │ Extractor trait
-┌──────────────▼───────────────┐
-│ providers                    │
-│  codegraph-rust   (Rust)     │
-│  codegraph-langs  (JS/TS/Py/C++) │
-└──────────────────────────────┘
+┌──────────────▼───────────────────┐
+│ codegraph-core                   │
+│  model / extract / index         │
+│  query / store / view            │
+└──────────────┬───────────────────┘
+               │ Extractor / ArtifactExtractor
+┌──────────────▼───────────────────┐
+│ providers                        │
+│  codegraph-rust      (Rust)      │
+│  codegraph-langs     (JS/TS/Py/…)│
+│  codegraph-artifacts             │
+│   契约与 SQL/ORM 制品(非 AST)     │
+└──────────────────────────────────┘
 ```
 
 依赖方向严格向下：
@@ -84,11 +88,17 @@ AI coding agent 每天都在做三类定位：
 |---|---|---|
 | `codegraph-cli` | 参数、终端格式化、进程入口 | 分析逻辑、直接读源码 |
 | `codegraph-viz-server` | 本地只读 HTTP Bridge、静态资源与安全源码读取 | 写操作、非回环监听、图算法 |
-| `codegraph-viz-web` | 纯内存图查询/视图的 WASM 绑定 | 磁盘 I/O、文件遍历、系统时钟 |
+| `codegraph-viz-web` | 纯内存图查询/视图的 WASM 绑定 | 磁盘 I/O、文件遍历、系统时钟、`codegraph-artifacts`/`sqlparser` |
 | `codegraph-mcp` | JSON-RPC/MCP、工具调度、图服务 | 图算法、源码解析 |
-| `codegraph-core` | 图模型、索引、查询、存储、抽取接口、跨文件链接 | MCP/CLI/异步运行时/宿主类型 |
+| `codegraph-core` | 图模型、索引、查询、存储、抽取接口、跨文件链接、视图投影 | MCP/CLI/异步运行时/宿主类型、任何语法或 SQL 解析库 |
 | `codegraph-rust` | Rust 解析器（parser provider） | 图算法、落盘、查询、打印 |
 | `codegraph-langs` | JS/TS/Python/C++/Java/Go 解析器（通用 tree-sitter 引擎 + 语言 spec） | 图算法、落盘、查询、打印 |
+| `codegraph-artifacts` | 非 AST 制品提取器（HTTP/MCP 契约、`.proto`、白名单 OpenAPI、SQL DDL/ORM/嵌入式 SQL） | 图算法、落盘、查询、打印、文件发现 |
+
+`codegraph-artifacts` 是**唯一**允许依赖 `sqlparser` 的 crate；`codegraph-core` 保持零语法解析
+库依赖，`codegraph-viz-web` 以 `default-features = false` 编译，依赖树里不出现
+`codegraph-artifacts` 或 `sqlparser`。宿主（`codegraph-cli`、`codegraph-mcp`）只通过
+`codegraph_artifacts::registry()` 拿到同一份 `contracts` + `data` 注册表，不各自注册。
 
 可视化只保留 Web/WASM/HTTP 路径，没有原生 GUI 渲染依赖。workspace 最低 Rust 为 1.88，
 日常构建使用 stable；仅 WASM 的 `build-std` 尺寸优化使用 nightly `rust-src`。
@@ -111,8 +121,11 @@ AI coding agent 每天都在做三类定位：
 ```
 
 - `id`：稳定身份，不是展示名。文件节点 `file:<rel>`；符号节点
-  `<rel>::<作用域>::<名字>`。
-- `kind`：`file/module/function/method/struct/enum/trait/impl/type_alias/const/static/macro/unknown`。
+  `<rel>::<作用域>::<名字>`；跨端中间节点见 §5.4。
+- `kind`：`file/module/function/method/struct/enum/trait/impl/type_alias/const/static/macro/api_endpoint/db_table/unknown`。
+- `api_endpoint`/`db_table` 是**语言无关的规范中间节点**（`is_canonical()` 为真）：
+  `language` 恒为 `null`，`label` 由 ID 派生（`endpoint:http:GET:/api/view/arch` → `GET /api/view/arch`，
+  `table:users` → `users`），不参与「同名符号」候选竞争（`rank()` 与文件同级、`is_symbol()` 为假）。
 - `line/end_line` 1 基；未知为 0。文件节点的 `end_line` 是真实源码行数（空文件按 1 展示），
   行数与文件语言由 `Node::file_with_meta` 一并写入，并在增量复用时保留。
 - `file` 一律工作区相对路径、`/` 分隔。
@@ -132,7 +145,21 @@ AI coding agent 每天都在做三类定位：
 }
 ```
 
-关系：`contains/calls/references/has_field/imports/implements/inherits/uses/defines`。
+关系：`contains/calls/references/has_field/imports/implements/inherits/uses/defines`，
+以及 5 种跨边界关系：
+
+| 关系 | 方向 | 含义 |
+|---|---|---|
+| `calls_endpoint` | 客户端函数/文件 → `api_endpoint` | 发起 HTTP/RPC/MCP 调用（`file:line` 指向调用处） |
+| `handled_by` | `api_endpoint` → 服务端处理函数/文件 | 路由注册/分发器绑定的处理器（`file:line` 指向定义/分发处） |
+| `reads_table` | 函数/文件 → `db_table` | 读表 |
+| `writes_table` | 函数/文件 → `db_table` | 写表 |
+| `foreign_key` | 子表 `db_table` → 父表 `db_table` | 外键（方向永远是子 → 父） |
+
+`calls_endpoint` 与 `handled_by` 严格同向拼接成 `Client → Endpoint → Handler`：`trace_paths`
+因此能从调用处一路走到后端处理器，`impact` 也能从后端接口反向穿回所有调用点；
+`architecture` 与 `dsm` 无需特殊分支就能经由端点把前端和后端文件连通。5 条关系同时进
+`FilterOptions::default().relations`、`DEFAULT_IMPACT_RELATIONS` 与 `verify` 默认审计集合。
 `has_field` 只表达字段/枚举变体的拥有关系（拥有方 → 字段类型）；函数签名、类型别名与常量位置仍用
 `references`，同位置不双写。字段类型会递归解包 `Vec<Arc<Item>>` 等容器，并过滤语言内建类型。
 置信度：`EXTRACTED/INFERRED`。
@@ -164,6 +191,23 @@ AI coding agent 每天都在做三类定位：
 | impl 方法 | `src/agent.rs::Agent::run` |
 | trait 方法 | `src/store.rs::Store::get`（与 impl 方法同一套作用域规则） |
 | 嵌套定义 | 用 `::` 连接作用域；重名时由解析器带上父作用域 |
+| HTTP 端点 | `endpoint:http:<METHOD>:<canonical_path>`，如 `endpoint:http:GET:/api/view/arch` |
+| gRPC RPC | `endpoint:rpc:<Package.Service/Method>`，如 `endpoint:rpc:demo.Api/Ping` |
+| MCP 工具 | `endpoint:mcp:<tool_name>`，与 `tools/list` 注册名严格一致 |
+| 数据库表 | `table:<normalized_name>`，如 `table:users` |
+
+端点/表 ID 的归一化规则（全部是「归一化不出来的就丢弃」，不猜）：
+
+- HTTP 方法大写，只接受 1–16 位字母（扩展方法如 `PROPFIND` 保留）；
+- 路径必须 `/` 开头；去掉 `?query`/`#fragment` 与多余尾斜杠；路径参数
+  `:id` / `{userId}` / `{id:int}` / `<int:id>` / `${expr}` 统一归一成 `{param}`；
+  全部段都是参数（`/:id`）或静态段里残留空白/引号/`{}`/`<>` 等拼串痕迹时返回 `None`；
+- 表名去引号/反引号/方括号、丢弃显式 schema 前缀（`public."Users"` → `users`）、转小写；
+- RPC 的 `service`/`method` 只接受字母数字与 `_`/`.`；MCP 工具名只做空白收敛，不折叠大小写。
+
+端点/表节点的 `signature` 用于区分「真实定义」与「占位物化」：`unresolved_endpoint`
+表示链接阶段只见到调用方（契约漂移），`implicit_table` 表示只有读写、没有 DDL/ORM 定义
+（隐式表）。视图与审计都据此判断，绝不把占位当定义。
 
 ID 不保证跨重命名稳定；查询层负责在 ID 变化时仍能按 label/file 找到候选。
 
@@ -200,7 +244,9 @@ pub struct UnresolvedRef {
 - 解析器只负责「一段源码 → 节点/边分片 + 未解析引用」；
 - 文件发现、大小限制、缓存、合并、链接、落盘由 `index` 统一负责；
 - 解析器不碰 I/O、不打印、不持有全局可变状态；
-- 单文件看不到整个工作区，所以跨文件目标只记名字，由 `link` 阶段决定落边还是丢弃。
+- 单文件看不到整个工作区，所以跨文件目标只记名字，由 `link` 阶段决定落边还是丢弃；
+- 非 AST 制品（路由/MCP 注册/.proto/OpenAPI/SQL/ORM）走并列的 `ArtifactExtractor` 通道，
+  产出同样形状的 `FileFragment`，见 §6.6。
 
 ### 6.2 Rust v1 范围（已实现，见 `codegraph-rust`）
 
@@ -315,6 +361,77 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
 - 非 UTF-8/超大文件：跳过并记警告；
 - 解析器 panic：索引器用 `catch_unwind` 隔离（已实现），单文件失败不影响整图。
 
+### 6.6 非 AST 制品抽取（`codegraph-artifacts`，已实现）
+
+跨端契约与数据模型的事实大多不在 AST 里（路由字符串、注册表、SQL、ORM 宏），因此
+在 `Extractor` 之外并列一条**制品抽取**通道。它复用同一套 `FileFragment`，所以链接、
+增量、审计、视图全部零改造就覆盖到新边。
+
+```rust
+pub trait ArtifactExtractor: Send + Sync {
+    fn name(&self) -> &'static str;                       // 进清单，参与增量口径
+    fn detect_artifact(&self, path: &str) -> Option<ArtifactFileKind>;
+    fn extract_artifact(&self, path: &str, source: &str) -> Result<FileFragment>;
+    fn enrich_source(&self, file: &SourceFile<'_>, existing: &FileFragment) -> Result<FileFragment>;
+}
+```
+
+两类入口：
+
+1. **独立制品文件**（`.sql`/`.proto`/`.prisma`/白名单 OpenAPI JSON）由认领它的提取器
+   直接产出完整分片；识别只看文件名白名单（`ArtifactFileKind::from_path`），
+   **绝不盲扫通用 `.json`**：`package-lock.json`/`tsconfig.json`/`graph.json` 一律不碰。
+   `.json` 只在文件名为 `openapi.json`、`swagger.json`、`openapi.*.json`、`*.openapi.json`、
+   `swagger.*.json`、`*.swagger.json` 时才算 OpenAPI；
+2. **普通源码文件**先跑主语言 AST，再串行跑每个提取器的 `enrich_source`；补充分片按
+   「节点同 ID 保留既有者、边与未解析引用追加去重」合并（`merge_fragment`），
+   所以增量复用逻辑不需要为新边写特例。
+
+本仓注册两个提取器（`codegraph_artifacts::registry()`，CLI 与 MCP 共用）：
+
+| 提取器 | 认领的独立制品 | 源码补充扫描 |
+|---|---|---|
+| `contracts`（2A） | `.proto`、白名单 OpenAPI JSON | HTTP 服务端路由/客户端调用、MCP 工具注册 |
+| `data`（2B） | `.sql`、`.prisma` | Diesel/Prisma/SQLAlchemy Schema、嵌入式 SQL 读写 |
+
+**覆盖范围（宁漏不猜）**
+
+| 来源 | 规则 | 产出 |
+|---|---|---|
+| Rust HTTP 服务端 | Axum `Router::route` + 静态 `.nest` 前缀、Actix 属性宏、显式 `(method, path) =>` 分支（内联臂指向所在分发方法） | `api_endpoint` + `handled_by` |
+| JS/TS / Python / Go / Java 服务端 | Express/Fastify `.get/.post`（+`app.use(prefix, router)`）、FastAPI/Flask 装饰器（+`APIRouter(prefix=)`/`include_router(prefix=)`）、Gin 方法路由（+`Group`）、Spring `@GetMapping`/`@RequestMapping`（+类级前缀） | 同上 |
+| HTTP 客户端 | JS/TS `fetch`、`axios.*`、封装型 `this.request(...)`；Rust `reqwest::get`/`reqwest::Client` 变量与 `.send()` 链 | `calls_endpoint` 引用（不建节点） |
+| MCP | `tools/list` 注册名与分发器匹配臂的**交集**（缺一不产） | `endpoint:mcp:<name>` + `handled_by` |
+| Protobuf | `package`/`service`/`rpc` 词法扫描（`service` 之外的 `rpc` 不产端点） | `endpoint:rpc:<Pkg.Svc/Method>` |
+| OpenAPI/Swagger JSON | 顶层 `paths` 的方法键，`operationId`/`summary` 进 `signature` | `api_endpoint` |
+| SQL DDL/迁移 | `sqlparser` 0.58.0（`GenericDialect` 为主，PostgreSQL/MySQL/SQLite 保守回退，整份失败时按 `;` 逐条重试） | `table:<name>`（前 8 列摘要进 `signature`）、列/表级 `REFERENCES` 与 `ALTER TABLE … ADD FOREIGN KEY` → `foreign_key`、DML → 读写 |
+| ORM Schema | Diesel `table!`/`joinable!`、Prisma `model`/`@@map`/`@relation`、SQLAlchemy `__tablename__`/`ForeignKey("parent.col")` | 表定义 + 外键（+ Diesel 精确读写：`insert_into(users::table)` 里的 `::table` 静态归一为 `users`，不产 `table:table` 假表） |
+| 源码嵌入式 SQL | 三段门禁：SQL 动词粗筛 → 占位符（`$1`/`?`/`:name`/`%(name)s`/`%s`/`@p0`/`{}`）归一 → `sqlparser` AST 解析通过 | `reads_table`/`writes_table` |
+
+**已知保守边界（都是有意为之，不是缺陷）**
+
+- 动态 URL（`fetch(url)`、`` `${base}${path}` ``）与动态 SQL（拼接、`format!` 参数）一律不猜；
+  封装型 `request(...)` 只认 `/api/` 或 `/v<数字>/` 起头的字面量，静态资源后缀直接跳过；
+- OpenAPI 只认上文白名单里的 JSON 文件名，`openapi.yaml` 不解析；只读 `paths` 一层——
+  不展开 `servers`/`basePath` 前缀、不解析 `$ref`、不做 schema 校验，超过 4 MiB 的文档跳过；
+- 解析入口先剥离 UTF-8 BOM：Windows 编辑器/导出脚本常带 `U+FEFF`，`sqlparser` 会把它当成
+  首条语句的一部分，导致第一段 `CREATE TABLE` 解析失败、退化成「只有读写没有定义」的隐式表；
+  BOM 只占首行零宽位置，剥离不改变任何 `file:line`；
+- 嵌入式 SQL 必须落在**可核实的数据库调用上下文**里（Rust 的 `sqlx` 宏与
+  `sqlx/diesel/rusqlite/tokio_postgres/…` 限定模块、已知 DB 方法名；TS/JS 带接收者的 DB
+  方法；Python 带接收者的方法与 SQLAlchemy 的 `text(...)`）。日志/提示文案里恰好是合法
+  SQL 的字符串不会被提取——只有「调用上下文 + AST 解析通过」双门禁都过才算事实；
+- 动态 `.nest`/`Group`/`APIRouter` 前缀导致整组丢弃，不用拼接猜测；
+- JVM/Go 常量表达式路径、跨文件路由拼接（超过一层静态前缀）不做；
+- Prisma 外键的证据行取**父表的物理定义行**（`@@map` 行或 `model` 行），不是
+  `@relation(...)` 字段行：这样目标名一定出现在行上，位置精度可核实；`@relation` 只在字段
+  类型能在同一 schema 内解析成模型、且 `fields:`/`references:` 都写全时才发；
+- 无 `CREATE TABLE` 的 `.sql`（只有 DML 的脚本）只产读写引用，节点由 DDL/ORM 或链接阶段
+  物化的隐式表承担。
+
+SQL 解析深度由 `sqlparser` 自带的 recursion limit 兜底（默认 50），不引入 `stacker`；
+`sqlparser` 只开 `std` 特性（`serde`/`bigdecimal`/`visitor`/`recursive-protection` 全部关闭）。
+
 ## 7. 解析与置信度
 
 ### 7.1 解析顺序
@@ -352,13 +469,36 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
 - 工具把候选列表原样交给模型，由模型收窄（加文件限定、用完整 ID）；
 - **绝不**用“第一个匹配”或“度数最高”来猜。
 
+### 7.4 跨端规范引用的链接与占位物化
+
+跨语言/跨端连接**不按名字猜**，只按完整规范 ID 精确汇合：
+
+1. 只有**定义方**产出 `api_endpoint`/`db_table` 节点（路由注册、MCP 注册、`.proto`、
+   OpenAPI、DDL、ORM Schema），节点 `file:line` 锚定权威定义处；
+2. 调用方/读写方只发 `UnresolvedRef { relation: calls_endpoint|reads_table|writes_table|foreign_key,
+   name: "endpoint:…" | "table:…" }`，不建节点；
+3. 链接阶段对这些引用**跳过语言隔离**（前端 TS 调 Rust 后端合法）：
+   - 图里已有该 ID 且种类相符 → 直接落边（`INFERRED`；同文件/同 DDL 内可见时为 `EXTRACTED`）；
+   - 图里没有该 ID → 按确定性顺序物化占位节点（`file:line` 取**引用发生处**，
+     `signature` 为 `unresolved_endpoint`/`implicit_table`），再落边。因此
+     `Graph::validate()` 永远没有悬空边，契约漂移与隐式表能被视图精确标出；
+   - 同一 ID 被别种节点占用（外部导入的脏数据）或 ID 派生不出展示名 → 丢弃并计入
+     `ambiguous`/`missing`，不造节点；
+4. 占位是**可被覆盖的**：真正的定义方后写入即覆盖占位，增量重建后占位自然消失。
+   定义方被删除时，下一轮构建会退回占位（契约漂移重新可见），不会静默留一条假联通边；
+5. `verify` 对这些边单独给口径（§14.1.1）：目标是规范节点时身份天然唯一，
+   `handled_by` 按普通函数/方法的身份证据核对；位置核对按端点静态路径前缀 / RPC 方法名 /
+   MCP 工具名、表按忽略大小写与引号的短名比对，避免 `/api/users/{param}` 与源码里
+   `/api/users/${id}` 这类归一化差异被误报。
+
 ## 8. 索引与增量
 
 ### 8.1 文件发现
 
 - 使用 `ignore` 的 `WalkBuilder`：遵守 `.gitignore`/`.git/info/exclude`；
 - 跳过隐藏文件、符号链接、`.git`/`.codegraph`/`target`/`node_modules`/`dist`/`build`/`vendor`；
-- 只保留可识别语言且在 `languages` 配置里的文件；
+- 只保留可识别语言且在 `languages` 配置里的文件；另有一类**制品白名单**不受 `languages`
+  约束：扩展名 `.sql`/`.proto`/`.prisma`，以及文件名命中 OpenAPI 白名单（见 §6.6）的 `.json`；
 - 单文件大小上限（默认 1 MiB）、文件数上限（默认 20,000）；
 - 结果按相对路径排序，保证确定性。
 
@@ -367,8 +507,8 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
 ```json
 {
   "schema": 1,
-  "extractor": "rust",
-  "extractor_version": 1,
+  "extractor": "cpp,go,java,javascript,python,rust,typescript,artifact:contracts,artifact:data",
+  "extractor_version": 8,
   "root": "/abs/path",
   "generated_at_ms": 0,
   "files": {
@@ -385,7 +525,9 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
   避免 `touch`/`git checkout` 造成无谓重解析；
 - `lines` 持久化真实行数且带 `#[serde(default)]`：旧清单缺省为 0，下一次构建只在
   这类旧条目上补读一次源码；行数与 `hash` 都来自同一次 `read_source`，不二次读盘；
-- `extractor`（语言集）+ `extractor_version` 任一变化 → 全量重建，不混用旧分片；
+- `extractor` 是**语言集 + 制品解析器名**（`artifact:<name>`）的逗号串，
+  `extractor_version` 当前为 **8**（新增 2 种规范节点与 5 种跨端关系，口径变化必须让旧分片
+  全量重建）；两者任一变化 → 全量重建，不混用旧分片；
 - `stats` 是本次构建的增量统计，`status` 工具直接透出。
 
 ### 8.3 增量（已实现）
@@ -396,9 +538,16 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
    `hash`，一致则复用；否则重新解析；
 3. 复用文件的**节点、`EXTRACTED` 边、未解析引用**从上一次的图文件原样取回；
    `INFERRED` 边一律丢弃重算（新增同名符号会让旧边变成多义，不能留）；
-4. 解析失败（含 panic）的文件保留旧分片，且**不写新戳**，下次构建自动重试；
-5. 合并后重写图与清单；
-6. 迁移不满足（语言集/解析器版本/root/schema 不一致）→ 静默降级为全量重建。
+4. 制品文件的处理与普通源码完全同构：独立制品（`.sql`/`.proto`/`.prisma`/OpenAPI）
+   直接产出分片并进 `FileStamp`；普通源码的 `enrich_source` 产物在**同一次解析**里
+   合并进该文件分片，因此复用旧分片就等于复用契约/读写边，增量路径不需要为它们写特例；
+5. 解析失败（含 panic）的文件保留旧分片，且**不写新戳**，下次构建自动重试；
+6. 合并后重写图与清单；
+7. 迁移不满足（语言集/制品解析器集合/解析器版本/root/schema 不一致）→ 静默降级为全量重建。
+
+制品解析器名进清单的副作用是**可见的**：注册表从「只有 `contracts`」变成
+`contracts + data`，或改名，都会让上一轮缓存整体失效并全量重建——旧分片里带着上一版
+契约边留在图里比多解析一遍危险得多。
 
 未解析引用随图文件一起落盘（`GraphFile.unresolved`），这是增量能保持
 `INFERRED` 边不消失的前提。
@@ -440,9 +589,13 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
 还没接入,`status` 直接给出,`warnings` 里也有一条。这样"没抽到"和"代码里没有"
 在输出上就是两件事。
 
-**没有解析器的语言也进图**:只产文件节点,按扩展名标 `php`/`csharp`/`ruby`/`sql`…。
+**没有解析器的语言也进图**:只产文件节点,按扩展名标 `php`/`csharp`/`ruby`/`shell`…。
 否则 mediawiki 这类仓库在 `coverage` 里连"有 3188 个 PHP 文件"都看不到,
 `find_symbol` 的空结果会被当成"代码里没有"(实测就是这么发现的)。
+
+**制品文件同样计入覆盖度**:有 `code_tag` 的按语言标签(`.sql` → `sql`、`.proto` → `protobuf`),
+没有的按制品种类(`prisma`/`openapi`)。被提取器认领并成功解析即算 `extracted`,
+所以「`.sql` 有 42 个文件但 0 个 extracted」会直接暴露解析器的退化。
 
 结果被 `limit` 截断时(CLI 与 MCP)显式说明,避免"只有 30 个调用点"这种假结论。
 
@@ -580,11 +733,15 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
 ### 9.4 `impact`
 
 - 反向 BFS，默认关系集：
-  `calls/imports/references/has_field/implements/inherits/uses/contains`；
+  `calls/imports/references/has_field/implements/inherits/uses`，加上 5 条跨边界关系
+  `calls_endpoint/handled_by/reads_table/writes_table/foreign_key`；
+  `contains` 只用于把「目标本身是文件」映射到文件内符号作为起点；
 - 默认深度 2，上限 4；默认 50 条，上限 500；
-- `contains` 用于把「符号」映射到「文件」，再沿 `imports` 找到消费者；
 - 输出 `files`（按命中数排序）与 `sites`（具体节点）；
 - 预算截断时 `truncated=true`，提示缩小范围。
+- 跨端穿透已验证：改后端接口 → 沿 `handled_by` 反查到端点 → 再沿 `calls_endpoint`
+  反查到前端调用处；改表结构 → 反查到所有读/写方与子表（`foreign_key` 方向是子→父，
+  所以「改父表」会命中引用它的子表）。
 
 ### 9.5 `code_map`
 
@@ -608,9 +765,9 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
 
 ### 9.8 视图投影（`codegraph-core::view`）
 
-- 视图层是同步纯数据投影，不依赖 HTTP、MCP、异步运行时或图形库；七个视图分别是
+- 视图层是同步纯数据投影，不依赖 HTTP、MCP、异步运行时或图形库；九个视图分别是
   `architecture_view`、`entry_flow_view`、`domain_model_view`、`butterfly_view`、`trace_paths`、
-  `dsm_view`、`treemap_view`；
+  `dsm_view`、`treemap_view`、`contracts_view`、`data_model_view`；
 - 架构图先展开 Java/Go `dir:` 包导入，再以共享 SCC 缩点拓扑计算循环边、拓扑层和
   DAG 传递冗余；孤立外围分组单独进 `isolated_groups`，展开容器按 `Dir → File` 输出
   父子关系，聚合边保留关系计数与最多 10 条 `file:line` 证据。顶层 `src/` 只作源码根，
@@ -618,6 +775,12 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   SCC，若同时存在真实调用/引用仍如实标环；
 - 跨容器边默认收敛到折叠分组边界，只有同组内部、两组均展开或显式设置
   `expand_cross_edges` 时才落到文件端点，避免展开核心分组后外部边炸成蛛网；
+- **跨边界关系默认参与架构投影**（`calls_endpoint`/`handled_by`/`reads_table`/`writes_table`/
+  `foreign_key`）：`web → codegraph-viz-server` 的 16 条 HTTP 调用、业务目录经共享表产生的
+  耦合都是真实架构依赖，默认关掉会让「分层架构」与「接口契约/数据模型」对同一仓库给出
+  互相矛盾的结论（`web` 无跨组连边 vs 16 条已联通 HTTP 边）。这类边统一画成虚线，
+  标签带 `HTTP ×N` / `表 ×N` 前缀，语义色来自契约/数据色板；顶层 `isolated_groups` 的提示
+  也明确写出"源码直连与 HTTP/表跨边界关系都算在内"；
 - EntryFlow 无焦点按 `main`、handler/API 名称模式、public API 根三级发现最多 15 个入口；任意函数/方法
   必须经 `resolve_target` 消歧。有焦点时按调用点行号、目标和位置稳定排序做顺序 DFS，`active_stack`
   产生 `BackEdge`，全局 `expanded` 产生 `Revisit`；每个节点最多展开一次。高入度工具停展，
@@ -630,11 +793,52 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
 - Treemap 按文件路径建树并压缩单子目录，文件叶子带 LOC、符号数、跨组耦合、未解析数
   和孤立符号数；Audit Lens 输出完整覆盖率、未解析清单、可点击孤立符号与边审计；
   Blast Radius 复用 `impact_many` 输出 d=0/1/2/3 节点和受影响文件；
+- **Contracts**（视图 8）只消费 `calls_endpoint`/`handled_by`：
+  - 协议（`http`/`rpc`/`mcp`）从规范 ID 精确派生，派生不出的端点保守跳过；
+  - 健康态只看真实边：有调用方且有处理方 = `connected`；只有调用方 = `dangling_client`
+    （含链接阶段物化的 `unresolved_endpoint` 占位）；没有任何站内调用方 = `orphan_server`
+    （端点定义与处理方仍然保留）。既无调用方、也不是定义的占位节点没有可核实事实，直接跳过；
+  - 输出 `summary`（`total_endpoints`/`connected_count`/`dangling_client_count`/
+    `orphan_server_count`）、`client_groups`/`server_groups`（按 `group_of(file)` 聚合的模块容器）、
+    `endpoints` 卡片（`protocol`/`method`/`path`/`label`/`health`/`signature`/`caller_count`/
+    `handler_count`/`file`/`line`）、`parties`（只含真正落在输出边上的去重调用方/处理方）、
+    带 `file:line` 的 `edges`、`truncated` 与 `total_count`；
+  - 过滤顺序固定为 protocols → health → path_prefix → scope → 排序 → 限量；排序键是
+    协议 → 路径 → ID，所以截断时先丢哪一条完全可复现。`summary`/`total_count` 是
+    **过滤后、限量前**口径，健康汇总与可见端点集合永远自洽；
+  - `scope` 除调用方/处理方外也匹配**真实定义**所在文件，否则「只在服务端定义、站内没人调用」
+    的接口会在模块作用域里被过滤器吃掉——而那正是 `orphan_server` 要展示的东西；
+- **DataModel**（视图 9）只消费 `reads_table`/`writes_table`/`foreign_key`：
+  - 所有权状态按优先级从严到宽命中：`implicit_only`（占位表，代码有读写但仓库无 DDL/ORM）>
+    `shared_write`（≥2 个顶层业务分组写入）> `single_owner`（恰好 1 个）> `read_only`
+    （没有任何写入方，含「只被读」与「只有 DDL、业务还没用上」，用 `read_count` 区分）；
+  - **隐式表同时被多域共写时两条风险都保留**：状态取更高优先的 `implicit_only`，
+    `is_shared_write` 仍为真、`writer_groups` 仍列全部分组，`summary` 的
+    `shared_write_count`/`implicit_count` 各自计数，UI 可以同时挂两个徽章；
+  - 两种模式：`ownership` 输出模块容器（含读写方 `parties`）+ 表卡片 + `reads_table`/
+    `writes_table`/表间 `foreign_key` 边；`erd` 只输出焦点表 1–2 跳外键切片（邻域扩展按无向，
+    输出边**不反向**，方向永远是子→父），`parties` 恒为空；
+  - 表卡片的 `columns_summary` 来自定义的 `signature`（前 8 列），隐式表没有列摘要；
+    `foreign_key_out_count`/`foreign_key_in_count` 把「子表引用了几张父表」与「被几张表引用」分开；
+  - 排序是风险优先（共写 → 隐式 → 单域 → 只读 → 只有定义），同风险按中心度**降序**、ID 升序；
+    ERD 切片按跳数升序、ID 升序。`truncated` 只在预算真的截掉东西时为真（ERD 里
+    `tables.len() < total_count` 是正常现象）；焦点表缺失返回空投影 + `hints`，
+    绝不静默换成「随便一张表」；
+  - 空态与「被筛掉」是两件事：没有任何表时给能力边界说明（支持 `.sql`/Diesel/Prisma/SQLAlchemy/
+    嵌入式 SQL），有表但被过滤排除时给「已生效筛选」明细；两者都不渲染空画布假装成功；
 - 所有视图使用显式稳定排序；综合夹具断言乱序输入的 JSON 逐字节一致，真实本仓
   `.codegraph` 的 release 集成测试对每次投影执行 100ms 预算；
+- 视图内部的聚合容器用 `crate::ordered::{OrderedMap, OrderedSet}`（有序 `Vec` + 二分查找），
+  不是 `BTreeMap`/`BTreeSet`：语义、迭代顺序、覆盖与相等性完全等价（`ordered.rs` 里逐条对比
+  标准库实现），但 `BTreeMap<K, V>` 的节点搜索/分裂/合并在每个 `(K, V)` 上都会复制一份，
+  实测 46 个实例化占 WASM 代码段 181 KiB（见 §10.6）。**对外公开且参与序列化的
+  `BTreeMap` 字段保持标准库类型**（`GraphStats`、`ArchNode::relation_counts`、
+  `AuditReport`、`IndexManifest`），只有内部聚合用有序容器；查找仍是 O(log n)，
+  插入/删除是 O(n) 内存搬移，而视图聚合都受既有预算上限约束（≤ 400 节点 / 2,000 边 / 200 端点）；
 - `ViewRecipe` 只序列化视图、焦点、路径端点、展开容器、跨容器细线、过滤、叠加层开关，以及
-  EntryFlow 的泳道/深度/折叠预算和 DomainModel 的作用域/降噪参数；不保存坐标，旧 JSON 缺字段取默认值。
-  Web 默认开启传递约简；
+  EntryFlow 的泳道/深度/折叠预算、DomainModel 的作用域/降噪参数、Contracts 的
+  协议/健康态/scope/路径前缀/端点预算、DataModel 的模式/焦点表/scope/仅共写/外键跳数/表预算；
+  不保存坐标，旧 JSON 缺字段取默认值。Web 默认开启传递约简；
 
 ## 10. MCP 接口
 
@@ -672,13 +876,15 @@ client → tools/call {name, arguments}
 | `architecture` | `expanded?`、`src/dst?`、`reduce?` | JSON 分组拓扑或模块间证据 |
 | `entry_flow` | `entry?`、泳道、深度/步骤、折叠 | JSON `{candidates}` 或 `{entry,lanes,steps,utility_stops,truncated}` |
 | `domain_model` | `scope?`、`limit?`、降噪、签名引用 | JSON `{nodes,edges,total_type_count,fallback,hints}` |
+| `query_contracts` | `protocol?`、`health?`、`path_prefix?`、`scope?`、`limit?` | JSON `{summary,endpoints,truncated,hints}`（端点带 `callers`/`handlers` 的 `file:line`） |
+| `query_tables` | `table?`、`scope?`、`shared_writes_only?`、`limit?` | JSON `{summary,tables,truncated,hints}`（表带 `readers`/`writers`/`foreign_keys` 的 `file:line`） |
 | `code_map` | `budget?` | 文本 |
 | `graph_stats` | — | JSON |
 | `import_cycles` | `max?` | JSON `{cycles}` |
 | `status` | — | JSON |
 | `refresh` | — | JSON |
 
-`codegraph verify`（边精度审计）与夹具差分测试属于**维护手段**，不进 agent 工具面：
+共 16 个工具。`codegraph verify`（边精度审计）与夹具差分测试属于**维护手段**，不进 agent 工具面：
 模型需要的是"回答问题"，不是"检查索引自己"。
 
 详细 schema 与示例见 [protocol.md](protocol.md)。
@@ -700,26 +906,65 @@ client → tools/call {name, arguments}
 - `codegraph viz` 默认通过 `codegraph-viz-server` 启动同步只读服务，仅绑定
   `127.0.0.1`；`--port 0` 自动选端口，`--no-open` 禁止打开浏览器，`--dev-ui <dir>`
   指定只读静态资源目录；没有原生窗口或遗留渲染分支；
-- HTTP API 为 `/api/status`、`/api/search`、`/api/view/{arch,flow,domain,contributing,butterfly,path,dsm,treemap}`、
-  `/api/overlay/audit`、`POST /api/overlay/impact`、`/api/git-diff`、`/api/source`；
-  参数、过滤与预算直接适配 `codegraph-core` 查询，不在服务层实现图算法；
+- HTTP API 为 `/api/status`、`/api/search`、`/api/view/{arch,flow,domain,contracts,data,contributing,butterfly,path,dsm,treemap}`、
+  `/api/overlay/audit`、`POST /api/overlay/impact`、`/api/git-diff`、`/api/source`——共 16 类端点；
+  参数、过滤与预算直接适配 `codegraph-core` 查询，不在服务层实现图算法。
+  `/api/view/contracts` 接受 `protocols`/`health`/`scope`/`path_prefix`/`limit`（默认 100），
+  `/api/view/data` 接受 `mode=ownership|erd`/`focus_table`/`scope`/`shared_writes_only`/`erd_hops`/`limit`
+  （默认 `ownership`/1/80），非法枚举值返回 400，越界预算由核心确定性收敛；
 - `/api/source` 拒绝绝对路径、任何 `..` 与盘符前缀，并对候选路径执行 `canonicalize`
   和 `starts_with(root)`；符号链接逃逸同样拒绝。每次最多返回 200 行；
 - 非 Git 工作区的 `/api/git-diff` 返回 `{"files":[],"available":false}`，不是 500；
 - `codegraph-core` 默认特性为 `fs`。`viz-web` 使用 `default-features=false`，清单与状态
   类型仍可序列化，但索引、磁盘加载和源码精度审计不编译；`ignore` 是 `fs` 可选依赖；
-- `VizEngine` 接收 `graph.json` 与可选清单，输出查询/视图 JSON 字符串。`npm run build:wasm`
-  使用 nightly `build-std=std,panic_abort` + `optimize_for_size`、wasm-bindgen 和 Binaryen
-  `-Oz --converge`，新增 EntryFlow/DomainModel 后实测原始 `codegraph_viz_web_bg.wasm` 为
-  459,061 字节（448.3 KiB）；
-  脚本对 500 KiB 原始体积设硬门禁，不以 gzip 大小替代；
+- `VizEngine` 接收 `graph.json` 与可选清单，输出查询/视图 JSON 字符串，含 `contracts()` 与
+  `data_model()` 两个新绑定（与 HTTP 共用同一份 `ContractOptions`/`DataModelOptions` 口径）。
+  `npm run build:wasm` 使用 nightly `build-std=std,panic_abort` + `optimize_for_size`、wasm-bindgen
+  和 Binaryen `-Oz --converge`；脚本对 500 KiB 原始体积设硬门禁，不以 gzip 大小替代；
+- WASM 包体优化不改变公开 API：视图内部用 `crate::ordered::{OrderedMap, OrderedSet}`（见 §9.8），
+  避免 46 个 `BTreeMap`/`BTreeSet` 实例化重复复制 B 树算法；公开序列化字段仍保留标准库类型，
+  再经 Binaryen `-Oz --converge` 收敛。最终同口径实测 **435,013 字节（424.8 KiB）**，
+  距 500 KiB 门禁还有 75.2 KiB 余量；上一轮（EntryFlow/DomainModel）为 459,061 字节（448.3 KiB）。
+  不裁剪 panic 源码位置或 `Debug` 字段，桌面与 WASM 的诊断行为保持一致；
 - `web/` 是严格 TypeScript + React 四区工作台。`DataClient` 同时由 `HttpBridgeClient`
   与 `WasmClient` 实现，不使用 mock 数据；顶部提供视图/导航/Cmd+K，左栏提供大纲、过滤
   与孤立目录，中栏使用 React Flow 富卡片，右栏显示定义、签名、边证据、200 行源码与
-  `vscode://file` 链接；七个视图共享 Recipe、历史、搜索与右侧 Inspector，新视图不使用 mock；
+  `vscode://file` 链接；九个视图共享 Recipe、历史、搜索与右侧 Inspector，新视图不使用 mock；
+- **顶栏是 44px 单行布局**：`模块结构`/`调用流转`/`领域与契约` 三个大类做成 split 按钮——
+  点大类文字直接进入该组「最近访问的子视图」（`lastViewInCategory`，记忆在
+  `localStorage`，读写失败退化为内存记忆），点右侧独立 chevron 才打开该组 3 个子视图的
+  **锚定浮层**。浮层是 `position: fixed` 的 overlay，**不占文档流高度**，顶栏下面直接就是
+  工作区网格；没有 32px 二级子视图条，也没有双行顶栏。**点击已激活大类的主文字区就是开关该组浮层**
+  （旧实现是静默 no-op，必须精准点中窄 chevron），只有未激活大类才是「直达最近视图」；
+  同时最多展开一个大类，点浮层外、Escape/Tab、切换视图/历史/URL 变化、窗口 resize 都会关闭它并把焦点还给 chevron；
+  浮层内 ↑↓←→/Home/End 组内循环。大类只是 UI 分组，URL 仍是扁平
+  `v=architecture|dsm|treemap|flow|butterfly|path|domain|contracts|data_model`，旧书签 100% 兼容；
+- 跨视图联动各自落在**已有工具栏**里，不新增全局布局行：执行流选中入口时 Flow 工具栏出现
+  「在路径追踪中查下游 →」（携带 `path.from = focus`）；接口契约选中服务端 Handler 时契约
+  工具栏出现「展开执行流 →」（携带 `flow.focus = handler`）；
 - EntryFlow 默认渲染确定性泳道时序 SVG：行序严格对应核心步序，跨泳道/同泳道折返/环回/复用分别编码，
   点击步骤打开真实调用位置；只有垂直切片拓扑使用 ELK。DomainModel 使用复合容器类图，活跃节点超过
   250 时阻止渲染并要求缩小 scope。两者边端点用独立几何绘制实心/空心三角与菱形，线身止于符号边界；
+- ContractsView 是 ELK `RIGHT` 三段式水平图：左栏调用方模块复合容器 + 调用函数卡，中栏端点卡
+  （协议徽章、方法+路径、健康态 `✓ 已联通` / `⚠ 悬空调用` / `○ 无站内调用方`），右栏处理方
+  容器 + Handler 卡。**所有筛选（健康态/协议/`scope`/`path_prefix`/`limit`）在左栏**，
+  画布工具栏只保留健康汇总、「展开执行流 →」与重置筛选/布局；工具栏允许换行，
+  右侧 Inspector 把画布压到 ~820px 时也不把 CTA 推出视口（旧实现 `nowrap` + 隐藏滚动条，
+  按钮会被静默裁掉）。点击卡片或连线把调用处/路由定义行送进右栏源码。活跃节点 > 400 或
+  边 > 2,000 时拒绝布局并提示缩小 `scope`/协议/健康态，不渲染半张图；
+- DataModelView 双模式：`ownership` 是「业务模块容器（含真实读写函数/文件卡）↔ 表卡」的
+  多域共写视图，`writes_table` 用醒目实线、`reads_table` 用青蓝虚线；**同一个函数既读又写同一张表
+  时只有一张卡**（角标同时显示 `读 READ` `写 WRITE`，读边/写边各自保留关系与颜色，
+  不再拆成两个同名实体）；表卡展示物理表名、列摘要、
+  `读 N / 写 M`、写入分组数，跨分组共写挂 **`⚠ 多域共写（N 域）`**，隐式表挂
+  `隐式表·无DDL/ORM`（两条风险同时成立时都显示）；`erd` 模式围绕焦点表展开 1–2 跳外键邻域，
+  邻域扩展按无向、输出边仍是子→父。预算护栏与契约图同口径（400 节点 / 2,000 边）。
+  **筛选（模式切换之外的焦点表/scope/跳数/仅共写/上限）在左栏**，焦点表输入框带内联 `×`；
+  工具栏只留模式切换、汇总、Blast Radius 与重置。容器头为 3–4 行摘要预留 84px 顶部内边距，
+  首张子卡片不再压住副标题；暗色主题下容器与边标签使用 `--bg-hover` + `--border-hi` 托底。
+  零表时给诚实空态（说明只支持 `.sql`/Diesel/Prisma/SQLAlchemy/嵌入式 SQL，并区分
+  「工作区没有数据库模型」「被筛选排除」「焦点表不存在」三种口径），**此时工具栏整体收起**，
+  左栏也只留一句说明，不渲染空画布或整套无效筛选；
 - ELK 计算全部在 Worker 中。由于 `elk.bundled` 的伪 Worker 与真实 Worker 语义冲突，
   `elk.worker.ts` 只运行官方 API，`elk-engine.worker.ts` 运行算法；两层 requestId 闸门
   丢弃旧结果。架构图使用 DOWN 分层，蝴蝶流使用 RIGHT 三栏，边带对数权重和精确证据；
@@ -754,9 +999,17 @@ client → tools/call {name, arguments}
 - diff 中未纳入图索引的 `file:` 震源由 Bridge 跳过，全部未索引时返回空波及面而非 400。
   显式符号未找到仍是协议错误。两个面板都只读，诊断行可直接定位右栏源码；
 - DSM 提供分组/文件粒度与 25–200 上限，行列同时虚拟化，sticky 标题、SCC 块、反馈环、
-  上三角标记与单元格证据都来自核心投影；视口只挂载附近单元格，不构造全量矩阵 DOM；
+  上三角标记与单元格证据都来自核心投影；视口只挂载附近单元格，不构造全量矩阵 DOM。
+  **触达上限时按耦合强度（出入引用数）选行/列**，同分按路径，结果对同一份图完全确定；
+  投影额外给出 `total_items`（截断前总数），工具栏显式写出 `已显示 50/165 · 截断` 并说明
+  "未显示的项不参与矩阵"——按路径字典序切前 N 会把大仓库的矩阵削成"文件名靠前"的一段，
+  看上去像项目真的没有别的依赖；
 - 蝴蝶流可切换 Type/Trait 镜头，无焦点推荐也过滤为类型节点。EntryFlow 的 focus 兼作入口，
-  Flow/Domain 默认各自隐藏测试而不污染旧五视图的共享过滤。`ViewRecipe` 的全部语义
+  Flow/Domain/Contracts/DataModel 各自带独立的隐藏测试开关，不污染旧视图的共享过滤；
+  契约图默认只消费 `calls_endpoint`/`handled_by`，数据模型默认只消费
+  `reads_table`/`writes_table`/`foreign_key`（Web 侧显式传同一组 `relations`），
+  不会被别的视图改过的共享口径带偏。
+  `ViewRecipe` 的全部语义
   字段（不含布局坐标）规范化后写入 URL hash 与 `localStorage`，刷新、复制 URL 和
   hashchange 均可恢复；Blast 激活状态会从持久化焦点或 diff 自动重算。
 
@@ -818,6 +1071,12 @@ max_file_bytes = 1048576
 | code_map 预算 | 1200 | 8000 |
 | EntryFlow 深度 / 步骤 / 节点 / 访问 | 5 / 120 / 80 / 5000（MCP 为 4 / 60 / 80 / 5000） | 8 / 400（MCP 200）/ 200 / 20000 |
 | DomainModel 类型（MCP 默认 50） | 80 | 200（MCP 150） |
+| Contracts 端点（MCP 默认 40） | 100 | 200 |
+| Contracts 单端点每侧参与方 | — | 12（MCP 紧凑输出） |
+| DataModel 表（MCP 默认 40） | 80 | 200 |
+| DataModel ERD 外键跳数 | 1 | 2 |
+| DataModel 单表每侧读写方 / 外键 | — | 12 / 12（MCP 紧凑输出） |
+| 视图防御性边预算（契约/数据） | — | 4,000（核心投影） |
 
 ## 12. 性能
 
@@ -842,6 +1101,8 @@ max_file_bytes = 1048576
 ## 13. 安全
 
 - **不执行被索引仓库的代码**：不跑 `cargo`/`npm`/构建脚本/宏；
+- **制品解析同样只做静态分析**：SQL 只在进程内用 `sqlparser` 解析文本，不连数据库、
+  不执行 DDL/DML、不读 `.env` 或迁移配置之外的任何凭据；
 - **路径边界**：只索引 root 内文件；拒绝 `..`/符号链接逃逸；Windows 路径归一化；
 - **资源上限**：文件大小/数量、遍历深度、输出条数、单行请求；
 - **panic 隔离**：解析器调用包 `catch_unwind`，单文件失败不拖垮进程（已实现）；
@@ -854,9 +1115,17 @@ max_file_bytes = 1048576
 ### 14.1 测试层（当前实现）
 
 - **单测**：图模型、查询排序、解析歧义、增量、并发、存储往返、审计；EntryFlow 验证顺序、环回、
-  复用、工具停展与预算，DomainModel 验证字段、作用域、角色、降噪和旧图降级，综合夹具比较七视图 JSON；
+  复用、工具停展与预算，DomainModel 验证字段、作用域、角色、降噪和旧图降级，Contracts 验证协议/健康态/
+  过滤/预算与占位节点语义，DataModel 验证四种所有权状态、双风险共存、ERD 切片与预算，综合夹具比较九视图 JSON；
 - **解析器夹具**：`codegraph-rust/src/tests.rs` 与 `codegraph-langs/src/tests.rs`，
   逐条断言节点 ID / 边 / 未解析引用；
+- **制品提取夹具（已实现）**：`codegraph-artifacts/src/tests.rs` 覆盖 Axum/Actix/显式 match 分支、
+  Express/Fastify、FastAPI/Flask、Gin、Spring、fetch/axios/reqwest、MCP 注册+分发器交集、
+  `.proto`、白名单 OpenAPI、SQL DDL/DML、Diesel/Prisma/SQLAlchemy 与嵌入式 SQL 的三段门禁；
+  `tests/data_e2e.rs` 用多语言 SQL/ORM 夹具跑「索引 → 表定义/外键/读写边 → verify」，
+  `tests/self_bootstrap.rs` 对**真实** `web/src/api/client.ts` 与 `codegraph-viz-server/src/api.rs`
+  断言 16 个 `/api/...` 端点的 `calls_endpoint`+`handled_by` 全联通，并对真实 `tools.rs`
+  断言 16 个 MCP 工具端点；
 - **端到端平台**：`codegraph-rust/tests/cross_file.rs`、`codegraph-langs/tests/cross_file.rs`
   在真实目录树上跑 index + link，含"增量结果 = 全量结果"；
 - **差分（已实现）**：`codegraph-rust/tests/differential.rs`
@@ -875,9 +1144,17 @@ max_file_bytes = 1048576
   源码核对的独立真值，能抓出解析器的行号/目标错配。
 - **身份可解释率**：`INFERRED` 边必须能用「名字全图唯一 / 调用点写了限定路径 /
   调用方 import 了目标文件」之一解释；解释不了说明链接阶段越权猜了。
-- 本仓业务视图完成后实测：2967 条受审边，位置精度 100%，身份可解释率 100%；其中
-  `calls` 1814/1814、`has_field` 320/320、`implements` 10/10、`inherits` 8/8、
-  `references` 815/815（证据：extracted 1890 / unique_name 991 / qualified 83 / imported 3）。
+  目标是规范节点（端点/表）的边按 ID 精确汇合，身份天然唯一；`handled_by` 与普通调用同一套
+  证据口径。
+- **5 种跨端关系**默认进入审计集合，位置核对按「端点静态路径前缀 / RPC 方法名 / MCP 工具名」
+  与「忽略大小写与引号的表短名」比对——归一化路径 `/api/users/{param}` 在源码里写成
+  `/api/users/${userId}` 不算误报。
+- Review 收口后（`EXTRACTOR_VERSION = 9`），本仓最终索引为 165 文件、2570 节点、8156 边；连续第二次构建重解析 0、
+  复用 165，图计数保持一致。`verify` 实测 **5282 条受审边，位置精度与身份可解释率均为 100%**：
+  `calls` 3258/3258、`calls_endpoint` 16/16、`handled_by` 32/32、`has_field` 490/490、
+  `implements` 15/15、`inherits` 10/10、`references` 1461/1461（证据：extracted 3185 /
+  unique_name 1798 / qualified 266 / imported 33）。本仓没有数据库表读写边；多语言 SQL/ORM
+  夹具的 27 条 `reads_table`/`writes_table`/`foreign_key` 边另经端到端审计，位置与身份均为 100%。
 
 > 这两项是**可解释性**指标，不是"与外部工具对比的绝对正确率"。P1 出口条件里的
 > "call 边 precision ≥ 90%"按此口径判定；真正的外部对比见 §14.3。
@@ -922,7 +1199,7 @@ max_file_bytes = 1048576
 |---|---|---|
 | P0（当前） | 图模型/查询/存储、node-link 导入、MCP stdio、CLI、文档 | `cargo test` 全绿；MCP 握手/查询可用 |
 | P1（已完成） | Rust tree-sitter 解析器、增量索引、并发解析与取消、call 边精度审计、差分测试 | ✅ 602 文件全量 0.5 s；定义覆盖 100%（差分测试断言）；位置精度 100%、身份可解释率 100% |
-| P2（进行中） | ✅ JS/TS/Python/C++/Java/Go 解析器、✅ 包级导入、✅ 新鲜度闭环（stale/auto-index/watch）、✅ 语言覆盖度；余下：多 root、Streamable HTTP、配置分层 | 六语言真机精度 100%；多 root 与 HTTP 未做 |
+| P2（进行中） | ✅ JS/TS/Python/C++/Java/Go 解析器、✅ 包级导入、✅ 新鲜度闭环（stale/auto-index/watch）、✅ 语言覆盖度、✅ 接口契约图（Phase 2A）、✅ 数据模型与表读写所有权（Phase 2B）；余下：多 root、Streamable HTTP、配置分层 | 六语言真机精度 100%；自举夹具断言 16 个 HTTP `/api/...` 端点 `calls_endpoint`+`handled_by` 全联通、16 个 MCP 工具端点全部发现且各有一条 `handled_by`；多 root 与 HTTP 未做 |
 | P3 | 可嵌入 crate、repo map 注入、watcher、更多语言 | 宿主集成测试通过 |
 
 ### 15.1 功能完备度（自检）
@@ -941,6 +1218,12 @@ max_file_bytes = 1048576
 | 图还能不能信（是否过期） | `status.stale` + 空结果 `note` | ✅ |
 | 哪些语言没被抽取 | `status.coverage` | ✅ |
 | 索引要不要重建、能不能自动更新 | `--auto-index` / `--watch` | ✅ |
+| 这个前端调用打到哪个后端处理器 | `query_contracts` / 接口契约视图 | ✅ |
+| 哪些接口没人调用、哪些调用没有对应路由 | `query_contracts`（`health` 过滤） | ✅ |
+| 改这个接口会波及哪些客户端/处理器 | `impact <endpoint:...>` / Blast Radius | ✅ |
+| 这张表被哪些模块读写、有没有多域共写 | `query_tables` / 数据模型视图 | ✅ |
+| 表结构怎么连（外键邻域） | `query_tables {table}` / 数据模型 ERD 模式 | ✅ |
+| 代码里读了没有 DDL 的表（隐式表） | `query_tables`（`implicit_count` + 徽章） | ✅ |
 
 仍未做（都是 P2 基础设施，不是查询能力）：多 root 路由、Streamable HTTP、配置分层、
 发布工程（CI/跨平台验证/版本标签）。
@@ -969,6 +1252,7 @@ max_file_bytes = 1048576
 | `wasm-bindgen` 0.2.120 | `VizEngine` WASM 绑定 | MIT/Apache-2.0；仅 `codegraph-viz-web` |
 | `tree-sitter` / `tree-sitter-rust` | Rust 语法树 | 仅 `codegraph-rust` |
 | `tree-sitter-javascript` / `-typescript` / `-python` / `-cpp` / `-java` / `-go` | 其它语言语法树 | 仅 `codegraph-langs` |
+| `sqlparser` 0.58.0 | `.sql` DDL/迁移与源码嵌入式 SQL 的 AST 解析 | **Apache-2.0**；`default-features=false` + `features=["std"]`（serde/bigdecimal/visitor/recursive-protection 全关）；**仅** `codegraph-artifacts` 依赖，`codegraph-core` 与 `codegraph-viz-web` 的依赖树里没有它 |
 | `clap` | CLI 参数 | 仅 CLI |
 | `tempfile` | 测试临时目录 | 仅 dev |
 | `react` / `react-dom` | Web 工作台组件 | MIT；仅 `web/` |
@@ -979,4 +1263,5 @@ max_file_bytes = 1048576
 | `binaryen` 132 | `wasm-opt -Oz` 尺寸优化 | Apache-2.0；仅 `web/` 构建期 dev |
 
 P1 待新增：`blake3`（增量 hash）。`tree-sitter` 已作为 `codegraph-rust` 的依赖接入，
-核心层不依赖任何语法实现。
+核心层不依赖任何语法实现；`sqlparser` 只作为 `codegraph-artifacts` 的依赖接入，
+核心层与 WASM 侧同样不依赖任何 SQL 解析库。

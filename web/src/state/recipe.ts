@@ -1,4 +1,12 @@
-import type { FlowLaneGranularity, Relation, ViewFilters, ViewKind } from "../api/types";
+import type {
+  ContractHealth,
+  ContractProtocol,
+  DataViewMode,
+  FlowLaneGranularity,
+  Relation,
+  ViewFilters,
+  ViewKind,
+} from "../api/types";
 
 /** 语义视图配方：不保存任何屏幕坐标。 */
 export interface ViewRecipe {
@@ -30,9 +38,36 @@ export interface ViewRecipe {
   hideIsolated: boolean;
   hideScaffolding: boolean;
   includeSignatureRefs: boolean;
+  /** 接口契约协议筛选；空数组表示全部。 */
+  contractProtocols: ContractProtocol[];
+  /** 契约健康态筛选；空数组表示全部。 */
+  contractHealth: ContractHealth[];
+  /** 作用域前缀（匹配调用方/处理方或端点定义文件）。 */
+  contractScope: string | null;
+  /** 端点路径/名称前缀。 */
+  contractPathPrefix: string | null;
+  /** 端点数预算（10..=200）。 */
+  contractLimit: number;
+  /** 契约视图独立隐藏测试开关；与 core `ContractOptions` 默认一致为 true。 */
+  contractHideTests: boolean;
+  /** 数据模型模式：表读写所有权 / 局部聚合 ERD。 */
+  dataMode: DataViewMode;
+  /** ERD 焦点表（`table:orders` 或裸表名）；为 null 时由 core 确定性自动选。 */
+  dataFocusTable: string | null;
+  /** 数据模型作用域前缀（匹配表定义位置或读/写方位置）。 */
+  dataScope: string | null;
+  /** 只保留被 2 个及以上顶层分组共写的表。 */
+  dataSharedWritesOnly: boolean;
+  /** ERD 外键展开跳数（1..=2）。 */
+  dataErdHops: number;
+  /** 表节点预算（10..=200）。 */
+  dataLimit: number;
+  /** 数据模型独立隐藏测试开关；与 core `DataModelOptions` 默认一致为 true。 */
+  dataHideTests: boolean;
 }
 
-export const ALL_RELATIONS: Relation[] = [
+/** 源码直连关系：导入/调用/引用等，来自 AST 抽取。 */
+export const SOURCE_RELATIONS: Relation[] = [
   "calls",
   "references",
   "has_field",
@@ -41,6 +76,50 @@ export const ALL_RELATIONS: Relation[] = [
   "inherits",
   "uses",
 ];
+
+/**
+ * 跨边界关系：客户端→端点（HTTP/RPC/MCP）、端点→Handler、读写表与外键。
+ *
+ * 默认参与投影：web → codegraph-viz-server 的 HTTP 耦合、以及业务目录经共享表产生的
+ * 耦合都是真实的架构依赖。默认关掉会让「分层架构」与「接口契约 / 数据模型」对同一个
+ * 仓库给出互相矛盾的结论（web 无跨组连边 vs 16 条已联通 HTTP 边）。
+ */
+export const BOUNDARY_RELATIONS: Relation[] = [
+  "calls_endpoint",
+  "handled_by",
+  "reads_table",
+  "writes_table",
+  "foreign_key",
+];
+
+/** 全部可选关系，顺序即左栏按钮顺序（源码关系在前，跨边界关系在后）。 */
+export const ALL_RELATIONS: Relation[] = [...SOURCE_RELATIONS, ...BOUNDARY_RELATIONS];
+
+/**
+ * v1 默认关系集：只有 7 条源码直连关系。
+ *
+ * 旧版本把「用户没动过筛选」和「用户显式只选这 7 条」存成了同一个列表，无法区分；
+ * 升级时按保守口径处理：仅当列表恰好等于这个集合时才补上 5 条跨边界关系，
+ * 任何自定义组合都原样保留。
+ */
+export const LEGACY_DEFAULT_RELATIONS: Relation[] = [...SOURCE_RELATIONS];
+
+/**
+ * 把 v1 缓存里的配方升级到当前默认口径。
+ *
+ * 背景：新增 BOUNDARY_RELATIONS 后，浏览器里存着的旧配方仍带 7 条源码关系，
+ * 刷新后会把 HTTP/表跨边界边静默屏蔽——用户看到的分层架构与契约视图又打架。
+ */
+export function migrateLegacyRecipe(recipe: ViewRecipe): ViewRecipe {
+  const relations = recipe.filters.relations;
+  const legacyDefault = relations.length === LEGACY_DEFAULT_RELATIONS.length
+    && LEGACY_DEFAULT_RELATIONS.every((relation) => relations.includes(relation));
+  if (!legacyDefault) return recipe;
+  return {
+    ...recipe,
+    filters: { ...recipe.filters, relations: [...ALL_RELATIONS] },
+  };
+}
 
 export function defaultRecipe(): ViewRecipe {
   return {
@@ -76,7 +155,24 @@ export function defaultRecipe(): ViewRecipe {
     hideIsolated: true,
     hideScaffolding: true,
     includeSignatureRefs: false,
+    contractProtocols: [],
+    contractHealth: [],
+    contractScope: null,
+    contractPathPrefix: null,
+    contractLimit: 100,
+    contractHideTests: true,
+    dataMode: "ownership",
+    dataFocusTable: null,
+    dataScope: null,
+    dataSharedWritesOnly: false,
+    dataErdHops: 1,
+    dataLimit: 80,
+    dataHideTests: true,
   };
+}
+
+function uniqueSorted<T extends string>(values: readonly T[]): T[] {
+  return [...new Set(values)].sort();
 }
 
 export function normalizeRecipe(recipe: ViewRecipe): ViewRecipe {
@@ -95,5 +191,14 @@ export function normalizeRecipe(recipe: ViewRecipe): ViewRecipe {
     flowNodes: Math.max(10, Math.min(200, Math.round(recipe.flowNodes))),
     collapseFanoutOver: Math.max(0, Math.min(10_000, Math.round(recipe.collapseFanoutOver))),
     domainLimit: Math.max(10, Math.min(200, Math.round(recipe.domainLimit))),
+    contractProtocols: uniqueSorted(recipe.contractProtocols),
+    contractHealth: uniqueSorted(recipe.contractHealth),
+    contractScope: recipe.contractScope?.trim() || null,
+    contractPathPrefix: recipe.contractPathPrefix?.trim() || null,
+    contractLimit: Math.max(10, Math.min(200, Math.round(recipe.contractLimit))),
+    dataFocusTable: recipe.dataFocusTable?.trim() || null,
+    dataScope: recipe.dataScope?.trim() || null,
+    dataErdHops: Math.max(1, Math.min(2, Math.round(recipe.dataErdHops))),
+    dataLimit: Math.max(10, Math.min(200, Math.round(recipe.dataLimit))),
   };
 }

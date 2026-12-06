@@ -47,6 +47,17 @@ pub enum NodeKind {
     Static,
     /// 宏。
     Macro,
+    /// 接口端点(语言无关的规范中间节点)。
+    ///
+    /// ID 由规范命名协议给出(见 [`crate::extract`]):`endpoint:http:<METHOD>:<path>`、
+    /// `endpoint:rpc:<Package.Service/Method>`、`endpoint:mcp:<tool>`。
+    /// 只有路由/`.proto`/OpenAPI/MCP 注册这类**定义方**产出本节点;调用方只发引用,
+    /// 由链接阶段按 ID 精确汇合。
+    ApiEndpoint,
+    /// 数据库表(语言无关的规范中间节点),ID 形如 `table:<normalized_name>`。
+    ///
+    /// 同样只由 DDL/ORM Schema 这类定义方产出,读写方发引用。
+    DbTable,
     /// 未识别种类(导入外部图时的兜底)。
     Unknown,
 }
@@ -67,6 +78,8 @@ impl NodeKind {
             Self::Const => "const",
             Self::Static => "static",
             Self::Macro => "macro",
+            Self::ApiEndpoint => "api_endpoint",
+            Self::DbTable => "db_table",
             Self::Unknown => "unknown",
         }
     }
@@ -86,6 +99,8 @@ impl NodeKind {
             "const" | "constant" => Self::Const,
             "static" => Self::Static,
             "macro" | "macro_rules" => Self::Macro,
+            "endpoint" | "api_endpoint" | "route" => Self::ApiEndpoint,
+            "table" | "db_table" => Self::DbTable,
             _ => Self::Unknown,
         }
     }
@@ -97,9 +112,36 @@ impl NodeKind {
             Self::Struct | Self::Enum | Self::Trait => 1,
             Self::Module | Self::Impl => 2,
             Self::TypeAlias | Self::Const | Self::Static | Self::Macro => 3,
-            Self::File => 4,
+            // 规范中间节点不是"同名定义",不参与符号候选竞争,排在文件一档。
+            Self::File | Self::ApiEndpoint | Self::DbTable => 4,
             Self::Unknown => 5,
         }
+    }
+
+    /// 是否可当"按名字解析"的符号:文件、规范中间节点与兜底种类都不算。
+    ///
+    /// 规范中间节点(`endpoint:`/`table:`)按**完整 ID 精确汇合**,不参与同名候选;
+    /// 视图与插件用本方法区分"源码里定义的符号"和"跨端中间实体"。
+    pub fn is_symbol(self) -> bool {
+        matches!(
+            self,
+            Self::Module
+                | Self::Function
+                | Self::Method
+                | Self::Struct
+                | Self::Enum
+                | Self::Trait
+                | Self::Impl
+                | Self::TypeAlias
+                | Self::Const
+                | Self::Static
+                | Self::Macro
+        )
+    }
+
+    /// 是否是语言无关的规范中间节点(端点/表)。
+    pub fn is_canonical(self) -> bool {
+        matches!(self, Self::ApiEndpoint | Self::DbTable)
     }
 }
 
@@ -125,6 +167,19 @@ pub enum Relation {
     Uses,
     /// 定义:符号→定义所在文件(与 Contains 方向相反,导入外部图时兼容)。
     Defines,
+    /// 跨端调用:客户端函数/文件 → [`NodeKind::ApiEndpoint`]。
+    CallsEndpoint,
+    /// 端点到处理方:[`NodeKind::ApiEndpoint`] → 服务端处理函数/文件。
+    ///
+    /// 与 `CallsEndpoint` 同向拼接(`Client -> Endpoint -> Handler`),`trace_paths`
+    /// 才能从前端一路走到后端,`impact` 也能反向穿透回调用处。
+    HandledBy,
+    /// 读表:函数/文件 → [`NodeKind::DbTable`]。
+    ReadsTable,
+    /// 写表:函数/文件 → [`NodeKind::DbTable`]。
+    WritesTable,
+    /// 外键:子表 → 父表(两端都是 [`NodeKind::DbTable`])。
+    ForeignKey,
 }
 
 impl Relation {
@@ -140,6 +195,11 @@ impl Relation {
             Self::Inherits => "inherits",
             Self::Uses => "uses",
             Self::Defines => "defines",
+            Self::CallsEndpoint => "calls_endpoint",
+            Self::HandledBy => "handled_by",
+            Self::ReadsTable => "reads_table",
+            Self::WritesTable => "writes_table",
+            Self::ForeignKey => "foreign_key",
         }
     }
 
@@ -155,6 +215,13 @@ impl Relation {
             "inherits" | "inherit" | "extends" => Self::Inherits,
             "uses" | "used_by" => Self::Uses,
             "defines" | "defined_in" => Self::Defines,
+            "calls_endpoint" | "call_endpoint" | "requests_endpoint" | "requests" => {
+                Self::CallsEndpoint
+            }
+            "handled_by" | "handler" | "handles" => Self::HandledBy,
+            "reads_table" | "read_table" | "reads" => Self::ReadsTable,
+            "writes_table" | "write_table" | "writes" => Self::WritesTable,
+            "foreign_key" | "foreignkey" | "fk" => Self::ForeignKey,
             _ => Self::References,
         }
     }
@@ -610,6 +677,84 @@ mod tests {
             "\"has_field\""
         );
         assert_eq!(Relation::from_token("nope"), Relation::References);
+    }
+
+    #[test]
+    fn canonical_kinds_and_cross_boundary_relations_roundtrip() {
+        // 节点种类:序列化名固定,别名兼容外部图。
+        for (kind, token) in [
+            (NodeKind::ApiEndpoint, "api_endpoint"),
+            (NodeKind::DbTable, "db_table"),
+        ] {
+            assert_eq!(kind.as_str(), token);
+            assert_eq!(NodeKind::from_token(token), kind);
+            assert_eq!(
+                serde_json::to_string(&kind).expect("节点种类序列化"),
+                format!("\"{token}\"")
+            );
+        }
+        for token in ["endpoint", "api_endpoint", "route", "  Route  "] {
+            assert_eq!(
+                NodeKind::from_token(token),
+                NodeKind::ApiEndpoint,
+                "{token}"
+            );
+        }
+        for token in ["table", "db_table"] {
+            assert_eq!(NodeKind::from_token(token), NodeKind::DbTable, "{token}");
+        }
+        assert_eq!(NodeKind::from_token("function"), NodeKind::Function);
+
+        // 规范中间节点不是符号,也不与符号争抢同名候选。
+        assert!(!NodeKind::ApiEndpoint.is_symbol());
+        assert!(!NodeKind::DbTable.is_symbol());
+        assert!(!NodeKind::File.is_symbol());
+        assert!(NodeKind::Function.is_symbol());
+        assert!(NodeKind::Macro.is_symbol());
+        assert!(NodeKind::ApiEndpoint.is_canonical());
+        assert!(NodeKind::DbTable.is_canonical());
+        assert!(!NodeKind::Function.is_canonical());
+        assert_eq!(NodeKind::ApiEndpoint.rank(), NodeKind::File.rank());
+        assert!(NodeKind::Function.rank() < NodeKind::ApiEndpoint.rank());
+
+        // 关系:token / 序列化 / 别名。
+        for (relation, token, aliases) in [
+            (
+                Relation::CallsEndpoint,
+                "calls_endpoint",
+                &["call_endpoint"][..],
+            ),
+            (
+                Relation::HandledBy,
+                "handled_by",
+                &["handler", "handles"][..],
+            ),
+            (
+                Relation::ReadsTable,
+                "reads_table",
+                &["read_table", "reads"][..],
+            ),
+            (
+                Relation::WritesTable,
+                "writes_table",
+                &["write_table", "writes"][..],
+            ),
+            (
+                Relation::ForeignKey,
+                "foreign_key",
+                &["foreignkey", "fk"][..],
+            ),
+        ] {
+            assert_eq!(relation.as_str(), token);
+            assert_eq!(Relation::from_token(token), relation);
+            assert_eq!(
+                serde_json::to_string(&relation).expect("关系序列化"),
+                format!("\"{token}\"")
+            );
+            for alias in aliases {
+                assert_eq!(Relation::from_token(alias), relation, "{alias}");
+            }
+        }
     }
 
     #[test]

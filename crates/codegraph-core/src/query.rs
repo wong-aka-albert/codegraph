@@ -17,7 +17,9 @@
 //! - 歧义不猜:解析不到唯一目标就返回候选,由调用方决定;
 //! - 任何结果都带 `file:line`,方便模型回到源码核实。
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
+
+use crate::ordered::{OrderedMap, OrderedSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -374,6 +376,9 @@ pub struct CycleGroup {
 }
 
 /// 反向影响分析的默认关系集合(不含 `Contains`，避免单个符号通过文件节点误波及同文件无关导入)。
+///
+/// 跨边界关系(`calls_endpoint`/`handled_by`/`reads_table`/`writes_table`/`foreign_key`)
+/// 也在集合里:改一个后端接口要能反向波及前端调用处,改一张表要能波及所有读写方。
 pub const DEFAULT_IMPACT_RELATIONS: &[Relation] = &[
     Relation::Calls,
     Relation::Imports,
@@ -382,6 +387,11 @@ pub const DEFAULT_IMPACT_RELATIONS: &[Relation] = &[
     Relation::Implements,
     Relation::Inherits,
     Relation::Uses,
+    Relation::CallsEndpoint,
+    Relation::HandledBy,
+    Relation::ReadsTable,
+    Relation::WritesTable,
+    Relation::ForeignKey,
 ];
 
 /// 符号检索:精确名 > 前缀 > 子串 > 多词命中 > 路径/签名命中。
@@ -611,7 +621,7 @@ pub fn impact_many(
     let mut sites: Vec<CallSite> = Vec::new();
     let mut seen: HashSet<(String, Option<String>, u32, Relation)> = HashSet::new();
     let mut impacted: HashSet<String> = HashSet::new();
-    let mut file_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut file_counts: OrderedMap<String, usize> = OrderedMap::new();
     let mut target_files: Vec<String> = Vec::new();
     for target in targets {
         if let Some(file) = graph
@@ -740,7 +750,7 @@ pub fn code_map(graph: &Graph, budget_tokens: usize) -> CodeMap {
         top: Vec<(usize, Node)>,
     }
 
-    let mut groups: BTreeMap<String, GroupAccumulator> = BTreeMap::new();
+    let mut groups: OrderedMap<String, GroupAccumulator> = OrderedMap::new();
     for node in graph.nodes() {
         if node.file.is_empty() {
             continue;
@@ -807,12 +817,12 @@ pub fn code_map(graph: &Graph, budget_tokens: usize) -> CodeMap {
 
 /// 文件级导入环(强连通分量;单节点自环也算)。
 pub fn import_cycles(graph: &Graph, max_cycles: usize) -> Vec<CycleGroup> {
-    let mut adjacency: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut adjacency: OrderedMap<String, Vec<String>> = OrderedMap::new();
     for node in graph.nodes().filter(|node| node.kind == NodeKind::File) {
         adjacency.entry(node.id.clone()).or_default();
     }
     // 包级导入(Java/Go):`dir:<path>` 节点代表一个包,展开成它包含的文件。
-    let mut package_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut package_files: OrderedMap<String, Vec<String>> = OrderedMap::new();
     for edge in graph.edges() {
         if edge.relation == Relation::Contains && edge.src.starts_with("dir:") {
             package_files
@@ -928,7 +938,7 @@ pub fn trace_paths(
     }
 
     let allowed: HashSet<Relation> = relations.iter().copied().collect();
-    let mut adjacency: BTreeMap<&str, Vec<&Edge>> = BTreeMap::new();
+    let mut adjacency: OrderedMap<&str, Vec<&Edge>> = OrderedMap::new();
     for edge in graph
         .edges()
         .iter()
@@ -984,13 +994,13 @@ pub fn trace_paths(
         .paths
         .sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
     result.reachable = !result.paths.is_empty();
-    let node_ids: BTreeSet<NodeId> = result.paths.iter().flatten().cloned().collect();
+    let node_ids: OrderedSet<NodeId> = result.paths.iter().flatten().cloned().collect();
     result.nodes = node_ids
         .iter()
         .filter_map(|id| graph.node(id).cloned())
         .collect();
 
-    let path_pairs: BTreeSet<(NodeId, NodeId)> = result
+    let path_pairs: OrderedSet<(NodeId, NodeId)> = result
         .paths
         .iter()
         .flat_map(|path| {
@@ -1359,7 +1369,7 @@ fn group_key(file: &str) -> String {
     }
 }
 
-pub(crate) fn strongly_connected(adjacency: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
+pub(crate) fn strongly_connected(adjacency: &OrderedMap<String, Vec<String>>) -> Vec<Vec<String>> {
     let mut visited: HashSet<String> = HashSet::new();
     let mut order: Vec<String> = Vec::new();
     for start in adjacency.keys() {
@@ -1380,7 +1390,7 @@ pub(crate) fn strongly_connected(adjacency: &BTreeMap<String, Vec<String>>) -> V
         }
     }
 
-    let mut reverse: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut reverse: OrderedMap<String, Vec<String>> = OrderedMap::new();
     for (source, targets) in adjacency {
         for target in targets {
             reverse
@@ -2051,6 +2061,118 @@ mod tests {
             result.sites.iter().any(|site| {
                 site.id == "src/lib.rs::Order" && site.relation == Relation::HasField
             })
+        );
+    }
+
+    #[test]
+    fn impact_crosses_from_handler_back_to_client_and_table_owners() {
+        // Client --calls_endpoint--> Endpoint --handled_by--> Handler
+        //   \-- 反向影响面必须沿这条链一路回到前端调用处。
+        let mut graph = Graph::new();
+        for file in [
+            "web/src/api/client.ts",
+            "crates/server/src/api.rs",
+            "src/repo.rs",
+        ] {
+            graph.add_node(Node::file(file));
+        }
+        graph.add_node(node(
+            "web/src/api/client.ts::arch",
+            "arch",
+            NodeKind::Function,
+            "web/src/api/client.ts",
+            12,
+        ));
+        graph.add_node(node(
+            "crates/server/src/api.rs::Bridge::arch",
+            "arch",
+            NodeKind::Method,
+            "crates/server/src/api.rs",
+            120,
+        ));
+        graph.add_node(Node {
+            id: "endpoint:http:GET:/api/view/arch".into(),
+            label: "GET /api/view/arch".into(),
+            kind: NodeKind::ApiEndpoint,
+            file: "crates/server/src/api.rs".into(),
+            line: 40,
+            end_line: 40,
+            signature: None,
+            language: None,
+        });
+        graph.add_node(Node {
+            id: "table:orders".into(),
+            label: "orders".into(),
+            kind: NodeKind::DbTable,
+            file: "db/schema.sql".into(),
+            line: 3,
+            end_line: 3,
+            signature: None,
+            language: None,
+        });
+        graph.add_node(node(
+            "src/repo.rs::load",
+            "load",
+            NodeKind::Function,
+            "src/repo.rs",
+            8,
+        ));
+        graph.add_edge(edge(
+            "web/src/api/client.ts::arch",
+            "endpoint:http:GET:/api/view/arch",
+            Relation::CallsEndpoint,
+            12,
+        ));
+        graph.add_edge(edge(
+            "endpoint:http:GET:/api/view/arch",
+            "crates/server/src/api.rs::Bridge::arch",
+            Relation::HandledBy,
+            41,
+        ));
+        graph.add_edge(edge(
+            "crates/server/src/api.rs::Bridge::arch",
+            "src/repo.rs::load",
+            Relation::Calls,
+            130,
+        ));
+        graph.add_edge(edge(
+            "src/repo.rs::load",
+            "table:orders",
+            Relation::ReadsTable,
+            9,
+        ));
+
+        let options = QueryOptions {
+            depth: 4,
+            limit: 100,
+            ..Default::default()
+        };
+        let handler = impact(
+            &graph,
+            &"crates/server/src/api.rs::Bridge::arch".to_string(),
+            DEFAULT_IMPACT_RELATIONS,
+            &options,
+        );
+        let files: Vec<&str> = handler
+            .files
+            .iter()
+            .map(|file| file.file.as_str())
+            .collect();
+        assert!(
+            files.contains(&"web/src/api/client.ts"),
+            "改后端接口必须能反向波及前端调用处: {files:?}"
+        );
+
+        let table = impact(
+            &graph,
+            &"table:orders".to_string(),
+            DEFAULT_IMPACT_RELATIONS,
+            &options,
+        );
+        let table_files: Vec<&str> = table.files.iter().map(|file| file.file.as_str()).collect();
+        assert!(
+            table_files.contains(&"src/repo.rs"),
+            "改表必须波及读写方: {table_files:?}"
         );
     }
 }

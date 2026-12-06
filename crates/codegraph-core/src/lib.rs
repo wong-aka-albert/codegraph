@@ -21,6 +21,7 @@ pub mod graph;
 pub mod index;
 pub mod link;
 pub mod manifest;
+mod ordered;
 pub mod query;
 pub mod store;
 pub mod view;
@@ -30,13 +31,19 @@ pub use audit::audit;
 pub use audit::{AuditCounts, AuditIssue, AuditOptions, AuditReport, EdgeEvidence};
 pub use error::{CodeGraphError, Result};
 pub use extract::{
-    Extractor, ExtractorRegistry, FileFragment, Language, SourceFile, UnresolvedRef,
+    ArtifactExtractor, ArtifactFileKind, ArtifactRegistry, ENDPOINT_ID_PREFIX, Extractor,
+    ExtractorRegistry, FileFragment, IMPLICIT_TABLE_SIGNATURE, Language, SourceFile,
+    TABLE_ID_PREFIX, UNRESOLVED_ENDPOINT_SIGNATURE, UnresolvedRef, canonical_http_path,
+    canonical_label, canonical_node, canonical_placeholder_signature, canonical_ref_kind,
+    canonical_table_name, endpoint_label_from_id, http_endpoint_id, mcp_endpoint_id,
+    merge_fragment, normalize_http_method, rpc_endpoint_id, table_id, table_label_from_id,
 };
 pub use graph::{Confidence, Edge, Graph, GraphStats, Node, NodeId, NodeKind, Relation};
 #[cfg(feature = "fs")]
 pub use index::{
     CancelToken, IndexCache, IndexOptions, IndexResult, ScanOutcome, build_index,
-    build_index_cached, detect_stale, scan_files,
+    build_index_cached, build_index_cached_with_artifacts, build_index_with_artifacts,
+    detect_stale, scan_files,
 };
 pub use link::{LinkStats, Linker, link_into};
 pub use manifest::{
@@ -52,12 +59,18 @@ pub use query::{
 pub use store::{GraphFile, SCHEMA_VERSION, display_path};
 pub use view::{
     ArchEdge, ArchNode, ArchNodeKind, ArchOptions, ArchitectureView, AuditOverlay, AuditSymbol,
-    ButterflyOptions, ButterflyView, DomainContainer, DomainEdge, DomainEdgeKind, DomainModelView,
-    DomainOptions, DomainRole, DomainTypeNode, DsmCell, DsmCycleBlock, DsmGranularity, DsmItem,
-    DsmOptions, DsmView, EntryCandidate, EntryFlowView, EntryKind, FilterOptions, FlowEdgeKind,
-    FlowLane, FlowLaneGranularity, FlowNode, FlowOptions, FlowStep, ImpactNode, ImpactOverlay,
-    TreemapNode, TreemapNodeKind, TreemapOptions, TreemapView, ViewKind, ViewRecipe,
-    architecture_view, audit_overlay, butterfly_view, contributing_links,
-    contributing_links_for_endpoints, discover_entry_points, domain_model_view, dsm_view,
-    entry_flow_view, group_of, impact_overlay, treemap_view,
+    ButterflyOptions, ButterflyView, ContractContainer, ContractEdge, ContractEndpointCard,
+    ContractHealth, ContractOptions, ContractPartyNode, ContractProtocol, ContractSide,
+    ContractSummary, ContractsView, DEFAULT_CONTRACT_LIMIT, DEFAULT_DATA_LIMIT, DEFAULT_ERD_HOPS,
+    DataContainer, DataModelEdge, DataModelOptions, DataModelSummary, DataModelView, DataPartyNode,
+    DataPartySide, DataTableNode, DataViewMode, DomainContainer, DomainEdge, DomainEdgeKind,
+    DomainModelView, DomainOptions, DomainRole, DomainTypeNode, DsmCell, DsmCycleBlock,
+    DsmGranularity, DsmItem, DsmOptions, DsmView, EntryCandidate, EntryFlowView, EntryKind,
+    FilterOptions, FlowEdgeKind, FlowLane, FlowLaneGranularity, FlowNode, FlowOptions, FlowStep,
+    ImpactNode, ImpactOverlay, MAX_CONTRACT_EDGES, MAX_CONTRACT_LIMIT, MAX_DATA_EDGES,
+    MAX_DATA_LIMIT, MAX_ERD_HOPS, MIN_CONTRACT_LIMIT, MIN_DATA_LIMIT, MIN_ERD_HOPS,
+    TableOwnershipStatus, TreemapNode, TreemapNodeKind, TreemapOptions, TreemapView, ViewKind,
+    ViewRecipe, architecture_view, audit_overlay, butterfly_view, contracts_view,
+    contributing_links, contributing_links_for_endpoints, data_model_view, discover_entry_points,
+    domain_model_view, dsm_view, entry_flow_view, group_of, impact_overlay, treemap_view,
 };

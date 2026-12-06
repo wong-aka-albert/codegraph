@@ -1,11 +1,31 @@
 import { useState } from "react";
 import type { ArchNode, ArchitectureView, Relation, ViewFilters } from "../api/types";
-import { ALL_RELATIONS, type ViewRecipe } from "../state/recipe";
+import { ALL_RELATIONS, BOUNDARY_RELATIONS, SOURCE_RELATIONS, type ViewRecipe } from "../state/recipe";
+import { NumberFilter, TextFilter } from "./FilterFields";
+import {
+  CONTRACT_PROTOCOLS,
+  HEALTH_PILLS,
+  contractProtocolLabel,
+  healthFilterOf,
+  healthOfFilter,
+  toggleProtocol,
+} from "../views/contractsShared";
+
+/** 跨边界关系的点名说明：按钮只放关系名，悬停给出人话。 */
+const RELATION_HINTS: Partial<Record<Relation, string>> = {
+  calls_endpoint: "客户端函数调用 HTTP/RPC/MCP 端点",
+  handled_by: "端点由哪个服务端 Handler 实现",
+  reads_table: "函数/方法读取数据表",
+  writes_table: "函数/方法写入数据表",
+  foreign_key: "外键：子表 → 父表",
+};
 
 interface Props {
   architecture: ArchitectureView | null;
   recipe: ViewRecipe;
   filters: ViewFilters;
+  /** 当前业务视图没有任何真实数据（无端点/无表）时，筛选控件收成一句说明。 */
+  businessEmpty: boolean;
   onRecipe(recipe: ViewRecipe): void;
   reduce: boolean;
   expandCross: boolean;
@@ -21,7 +41,10 @@ export function LeftSidebar(props: Props) {
   const [isolatedOpen, setIsolatedOpen] = useState(true);
   const nodes = props.architecture?.nodes ?? [];
   const isolated = props.architecture?.isolated_groups ?? [];
-  const isBusiness = props.recipe.view === "flow" || props.recipe.view === "domain";
+  const isBusiness = props.recipe.view === "flow"
+    || props.recipe.view === "domain"
+    || props.recipe.view === "contracts"
+    || props.recipe.view === "data_model";
   const groupPaths = nodes.filter((node) => node.kind === "group").map((node) => node.path);
   const roots = nodes.filter((node) => !node.parent);
   const childrenOf = (id: string) => nodes.filter((node) => node.parent === id);
@@ -79,7 +102,7 @@ export function LeftSidebar(props: Props) {
             <button
               type="button"
               className="isolated-toggle"
-              title="当前筛选下无跨组连边，已从主画布收纳"
+              title="当前关系筛选下没有任何跨组连边，已从主画布收纳；源码直连与 HTTP/表跨边界关系都算在内"
               onClick={() => setIsolatedOpen((open) => !open)}
             >
               <span>{isolatedOpen ? "▾" : "▸"} 无跨组连边</span>
@@ -140,6 +163,129 @@ export function LeftSidebar(props: Props) {
           <label className="toggle-row"><input type="checkbox" checked={props.recipe.includeSignatureRefs} onChange={(event) => props.onRecipe({ ...props.recipe, includeSignatureRefs: event.target.checked })} />展示签名引用</label>
         </div>
       )}
+      {props.recipe.view === "contracts" && (
+        <div className="filter-section business-controls">
+          <div className="section-title">接口契约筛选</div>
+          {props.businessEmpty ? (
+            <p className="sidebar-hint">
+              当前索引没有识别到任何接口契约（HTTP 路由 / MCP 工具 / proto / OpenAPI），
+              筛选在有端点后生效。
+            </p>
+          ) : (
+            <>
+              <div className="segmented-control" role="group" aria-label="契约健康态筛选">
+                {HEALTH_PILLS.map((pill) => (
+                  <button
+                    key={pill.filter}
+                    type="button"
+                    className={healthFilterOf(props.recipe.contractHealth) === pill.filter ? "active" : ""}
+                    onClick={() => props.onRecipe({
+                      ...props.recipe,
+                      contractHealth: healthOfFilter(pill.filter),
+                    })}
+                  >{pill.label}</button>
+                ))}
+              </div>
+              <div className="contract-protocols" role="group" aria-label="协议筛选">
+                <button
+                  type="button"
+                  className={props.recipe.contractProtocols.length === 0 ? "active" : ""}
+                  onClick={() => props.onRecipe({ ...props.recipe, contractProtocols: [] })}
+                >全部</button>
+                {CONTRACT_PROTOCOLS.map((protocol) => (
+                  <button
+                    key={protocol}
+                    type="button"
+                    className={props.recipe.contractProtocols.includes(protocol) ? "active" : ""}
+                    onClick={() => props.onRecipe({
+                      ...props.recipe,
+                      contractProtocols: toggleProtocol(props.recipe.contractProtocols, protocol),
+                    })}
+                  >{contractProtocolLabel(protocol)}</button>
+                ))}
+              </div>
+              <TextFilter
+                label="scope"
+                value={props.recipe.contractScope}
+                placeholder="如 web"
+                onCommit={(scope) => props.onRecipe({ ...props.recipe, contractScope: scope })}
+              />
+              <TextFilter
+                label="path 前缀"
+                value={props.recipe.contractPathPrefix}
+                placeholder="/api/"
+                onCommit={(prefix) => props.onRecipe({ ...props.recipe, contractPathPrefix: prefix })}
+              />
+              <NumberFilter
+                label="端点上限"
+                value={props.recipe.contractLimit}
+                min={10}
+                max={200}
+                onCommit={(limit) => props.onRecipe({ ...props.recipe, contractLimit: limit })}
+              />
+              <p className="sidebar-hint">画布顶部只保留汇总、「展开执行流 →」与全局重置。</p>
+            </>
+          )}
+        </div>
+      )}
+      {props.recipe.view === "data_model" && (
+        <div className="filter-section business-controls">
+          <div className="section-title">数据模型筛选</div>
+          {props.businessEmpty ? (
+            <p className="sidebar-hint">
+              当前工作区没有扫描到数据库 DDL、ORM Schema 或表读写操作；筛选在有表后生效。
+            </p>
+          ) : (
+            <>
+              <TextFilter
+                label="焦点表"
+                value={props.recipe.dataFocusTable}
+                placeholder="table:orders"
+                clearable
+                onCommit={(focus) => props.onRecipe({ ...props.recipe, dataFocusTable: focus })}
+              />
+              <TextFilter
+                label="scope"
+                value={props.recipe.dataScope}
+                placeholder="如 crates/orders"
+                onCommit={(scope) => props.onRecipe({ ...props.recipe, dataScope: scope })}
+              />
+              {props.recipe.dataMode === "erd" && (
+                <label className="business-control">外键跳数
+                  <select
+                    value={props.recipe.dataErdHops}
+                    onChange={(event) => props.onRecipe({
+                      ...props.recipe,
+                      dataErdHops: Number(event.target.value) === 2 ? 2 : 1,
+                    })}
+                  >
+                    <option value="1">1 跳</option>
+                    <option value="2">2 跳</option>
+                  </select>
+                </label>
+              )}
+              <label className="toggle-row">
+                <input
+                  type="checkbox"
+                  checked={props.recipe.dataSharedWritesOnly}
+                  onChange={(event) => props.onRecipe({
+                    ...props.recipe,
+                    dataSharedWritesOnly: event.target.checked,
+                  })}
+                />⚠ 只看多域共写
+              </label>
+              <NumberFilter
+                label="表上限"
+                value={props.recipe.dataLimit}
+                min={10}
+                max={200}
+                onCommit={(limit) => props.onRecipe({ ...props.recipe, dataLimit: limit })}
+              />
+              <p className="sidebar-hint">模式切换、汇总与 Blast Radius 在画布顶部工具栏。</p>
+            </>
+          )}
+        </div>
+      )}
       <div className="filter-section">
         <div className="section-title">降噪与投影</div>
         <label className="toggle-row">
@@ -149,12 +295,20 @@ export function LeftSidebar(props: Props) {
               ? props.recipe.flowHideTests
               : props.recipe.view === "domain"
                 ? props.recipe.domainHideTests
-                : props.filters.hide_tests}
+                : props.recipe.view === "contracts"
+                  ? props.recipe.contractHideTests
+                  : props.recipe.view === "data_model"
+                    ? props.recipe.dataHideTests
+                    : props.filters.hide_tests}
             onChange={(event) => {
               if (props.recipe.view === "flow") {
                 props.onRecipe({ ...props.recipe, flowHideTests: event.target.checked });
               } else if (props.recipe.view === "domain") {
                 props.onRecipe({ ...props.recipe, domainHideTests: event.target.checked });
+              } else if (props.recipe.view === "contracts") {
+                props.onRecipe({ ...props.recipe, contractHideTests: event.target.checked });
+              } else if (props.recipe.view === "data_model") {
+                props.onRecipe({ ...props.recipe, dataHideTests: event.target.checked });
               } else {
                 props.onFilters({ ...props.filters, hide_tests: event.target.checked });
               }
@@ -177,11 +331,22 @@ export function LeftSidebar(props: Props) {
               <input type="checkbox" checked={props.expandCross} onChange={props.onExpandCross} />展开跨容器文件细线
             </label>
             <div className="relation-filter">
-              {ALL_RELATIONS.map((relation) => (
+              {SOURCE_RELATIONS.map((relation) => (
                 <button
                   key={relation}
                   className={props.filters.relations.includes(relation) ? "selected" : ""}
                   onClick={() => toggleRelation(relation)}
+                >{relation}</button>
+              ))}
+            </div>
+            <div className="relation-filter boundary" title="跨边界关系：HTTP/RPC/MCP 调用、Handler 归属、表读写与外键">
+              <span className="relation-label">跨边界</span>
+              {BOUNDARY_RELATIONS.map((relation) => (
+                <button
+                  key={relation}
+                  className={props.filters.relations.includes(relation) ? "selected" : ""}
+                  onClick={() => toggleRelation(relation)}
+                  title={RELATION_HINTS[relation]}
                 >{relation}</button>
               ))}
             </div>

@@ -8,10 +8,11 @@
 use std::path::Path;
 
 use codegraph_core::{
-    DomainOptions, FlowOptions, Graph, GraphFile, IndexManifest, IndexStatus, NodeKind,
-    QueryOptions, Relation, SymbolQuery, architecture_view, audit_overlay, butterfly_view,
-    contributing_links_for_endpoints, domain_model_view, dsm_view, entry_flow_view, impact_overlay,
-    resolve_target, search, symbol_context, trace_paths, treemap_view,
+    ContractOptions, DataModelOptions, DomainOptions, FlowOptions, Graph, GraphFile, IndexManifest,
+    IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery, architecture_view, audit_overlay,
+    butterfly_view, contracts_view, contributing_links_for_endpoints, data_model_view,
+    domain_model_view, dsm_view, entry_flow_view, impact_overlay, resolve_target, search,
+    symbol_context, trace_paths, treemap_view,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
@@ -105,6 +106,18 @@ impl VizEngine {
     pub fn domain(&self, options_json: &str) -> Result<String, JsValue> {
         let options: DomainOptions = parse_or_default(options_json)?;
         to_json(domain_model_view(&self.graph, &options))
+    }
+
+    /// 接口契约与跨端通信图;纯内存投影,不读源码或制品。
+    pub fn contracts(&self, options_json: &str) -> Result<String, JsValue> {
+        let options: ContractOptions = parse_or_default(options_json)?;
+        to_json(contracts_view(&self.graph, &options))
+    }
+
+    /// 数据模型与表读写所有权图;纯内存投影,不读 `.sql`/ORM 文件,也不解析 SQL。
+    pub fn data_model(&self, options_json: &str) -> Result<String, JsValue> {
+        let options: DataModelOptions = parse_or_default(options_json)?;
+        to_json(data_model_view(&self.graph, &options))
     }
 
     /// 跨分组 Contributing Links。
@@ -301,5 +314,293 @@ mod tests {
         let domain: serde_json::Value = serde_json::from_str(&engine.domain("").unwrap()).unwrap();
         assert_eq!(domain["edges"][0]["kind"], "has_field");
         assert_eq!(domain["fallback_from_references"], false);
+    }
+
+    #[test]
+    fn engine_projects_contracts_purely_in_memory() {
+        use codegraph_core::{
+            Confidence, ContractHealth, ContractProtocol, Edge, Node, Relation,
+            UNRESOLVED_ENDPOINT_SIGNATURE, contracts_view, endpoint_label_from_id,
+        };
+
+        let mut graph = Graph::new();
+        let endpoints = [
+            (
+                "endpoint:http:GET:/api/view/arch",
+                "server/api.rs",
+                10,
+                None,
+            ),
+            (
+                "endpoint:http:POST:/api/missing",
+                "web/src/api/client.ts",
+                40,
+                Some(UNRESOLVED_ENDPOINT_SIGNATURE),
+            ),
+            ("endpoint:mcp:query_contracts", "server/tools.rs", 20, None),
+        ];
+        for (id, file, line, signature) in endpoints {
+            graph.add_node(Node {
+                id: id.into(),
+                label: endpoint_label_from_id(id).unwrap_or_default(),
+                kind: NodeKind::ApiEndpoint,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: signature.map(str::to_string),
+                language: None,
+            });
+        }
+        for (id, label, file, line) in [
+            (
+                "web/src/api/client.ts::arch",
+                "arch",
+                "web/src/api/client.ts",
+                38,
+            ),
+            ("server/api.rs::api", "api", "server/api.rs", 12),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind: NodeKind::Function,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: Some(format!("fn {label}()")),
+                language: Some("rust".into()),
+            });
+        }
+        for (src, dst, relation, file, line) in [
+            (
+                "web/src/api/client.ts::arch",
+                "endpoint:http:GET:/api/view/arch",
+                Relation::CallsEndpoint,
+                "web/src/api/client.ts",
+                39,
+            ),
+            (
+                "web/src/api/client.ts::arch",
+                "endpoint:http:POST:/api/missing",
+                Relation::CallsEndpoint,
+                "web/src/api/client.ts",
+                41,
+            ),
+            (
+                "endpoint:http:GET:/api/view/arch",
+                "server/api.rs::api",
+                Relation::HandledBy,
+                "server/api.rs",
+                11,
+            ),
+        ] {
+            graph.add_edge(Edge {
+                src: src.into(),
+                dst: dst.into(),
+                relation,
+                confidence: Confidence::Extracted,
+                file: Some(file.into()),
+                line,
+            });
+        }
+
+        let file = GraphFile::from_graph(&graph, "");
+        let engine = VizEngine::new(&serde_json::to_string(&file).unwrap(), None).unwrap();
+        let view: serde_json::Value = serde_json::from_str(&engine.contracts("").unwrap()).unwrap();
+        assert_eq!(view["summary"]["total_endpoints"], 3);
+        assert_eq!(view["summary"]["connected_count"], 1);
+        assert_eq!(
+            view["summary"]["dangling_client_count"], 1,
+            "占位端点=契约漂移"
+        );
+        assert_eq!(view["summary"]["orphan_server_count"], 1);
+        assert_eq!(view["truncated"], false);
+        assert_eq!(view["endpoints"][0]["protocol"], "http");
+        assert_eq!(view["parties"][0]["side"], "client");
+
+        // 纯内存口径:options_json 就是 ContractOptions,与宿主解析无关。
+        let filtered: serde_json::Value = serde_json::from_str(
+            &engine
+                .contracts("{\"protocols\":[\"mcp\"],\"scope\":\"server\"}")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(filtered["summary"]["total_endpoints"], 1);
+        assert_eq!(filtered["endpoints"][0]["protocol"], "mcp");
+
+        // 与直接调用核心投影逐字节一致:WASM 只做 JSON 适配,不加自己的口径。
+        let direct = contracts_view(
+            &engine.graph,
+            &ContractOptions {
+                protocols: vec![ContractProtocol::Mcp],
+                scope: Some("server".into()),
+                ..ContractOptions::default()
+            },
+        );
+        assert_eq!(direct.endpoints[0].health, ContractHealth::OrphanServer);
+        assert_eq!(
+            engine
+                .contracts("{\"protocols\":[\"mcp\"],\"scope\":\"server\"}")
+                .unwrap(),
+            serde_json::to_string(&direct).unwrap()
+        );
+    }
+
+    #[test]
+    fn engine_projects_data_model_purely_in_memory() {
+        use codegraph_core::{Confidence, DataViewMode, Edge, Node, data_model_view, table_id};
+
+        let mut graph = Graph::new();
+        let mut add_table = |name: &str, file: &str, line: u32, signature: Option<&str>| {
+            let id = table_id(name).expect("表 ID");
+            graph.add_node(Node {
+                id: id.clone(),
+                label: name.to_string(),
+                kind: NodeKind::DbTable,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: signature.map(str::to_string),
+                language: None,
+            });
+            id
+        };
+        let orders = add_table(
+            "orders",
+            "db/migrations/001_init.sql",
+            3,
+            Some("id: bigint PK"),
+        );
+        let users = add_table(
+            "users",
+            "db/migrations/001_init.sql",
+            9,
+            Some("id: bigint PK, email: text"),
+        );
+        let legacy = add_table(
+            "legacy_events",
+            "web/src/api/client.ts",
+            20,
+            Some("implicit_table"),
+        );
+        for (id, label, file, line) in [
+            (
+                "crates/orders/src/repo.rs::create",
+                "create",
+                "crates/orders/src/repo.rs",
+                12,
+            ),
+            (
+                "crates/billing/src/sync.rs::sync",
+                "sync",
+                "crates/billing/src/sync.rs",
+                30,
+            ),
+            (
+                "crates/reporting/src/report.rs::emit",
+                "emit",
+                "crates/reporting/src/report.rs",
+                40,
+            ),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind: NodeKind::Function,
+                file: file.into(),
+                line,
+                end_line: line + 2,
+                signature: Some(format!("fn {label}()")),
+                language: Some("rust".into()),
+            });
+        }
+        for (src, dst, relation, file, line) in [
+            (
+                "crates/orders/src/repo.rs::create",
+                orders.as_str(),
+                Relation::WritesTable,
+                "crates/orders/src/repo.rs",
+                13,
+            ),
+            (
+                "crates/billing/src/sync.rs::sync",
+                orders.as_str(),
+                Relation::WritesTable,
+                "crates/billing/src/sync.rs",
+                31,
+            ),
+            (
+                "crates/orders/src/repo.rs::create",
+                legacy.as_str(),
+                Relation::WritesTable,
+                "crates/orders/src/repo.rs",
+                14,
+            ),
+            (
+                "crates/reporting/src/report.rs::emit",
+                legacy.as_str(),
+                Relation::WritesTable,
+                "crates/reporting/src/report.rs",
+                41,
+            ),
+            (
+                orders.as_str(),
+                users.as_str(),
+                Relation::ForeignKey,
+                "db/migrations/001_init.sql",
+                5,
+            ),
+        ] {
+            graph.add_edge(Edge {
+                src: src.into(),
+                dst: dst.into(),
+                relation,
+                confidence: Confidence::Extracted,
+                file: Some(file.into()),
+                line,
+            });
+        }
+
+        let file = GraphFile::from_graph(&graph, "");
+        let engine = VizEngine::new(&serde_json::to_string(&file).unwrap(), None).unwrap();
+        let view: serde_json::Value =
+            serde_json::from_str(&engine.data_model("").unwrap()).unwrap();
+        assert_eq!(view["mode"], "ownership");
+        assert_eq!(view["summary"]["total_tables"], 3);
+        assert_eq!(view["summary"]["shared_write_count"], 2);
+        assert_eq!(view["summary"]["implicit_count"], 1);
+        assert_eq!(view["tables"][0]["id"], "table:orders");
+        assert_eq!(view["tables"][1]["id"], "table:legacy_events");
+        assert_eq!(view["tables"][1]["is_shared_write"], true);
+        assert_eq!(view["truncated"], false);
+
+        // 纯内存口径:options_json 就是 DataModelOptions,与宿主解析无关。
+        let filtered: serde_json::Value = serde_json::from_str(
+            &engine
+                .data_model("{\"mode\":\"erd\",\"focus_table\":\"users\",\"erd_hops\":1}")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(filtered["mode"], "erd");
+        assert_eq!(filtered["focus_table"], "table:users");
+        assert_eq!(filtered["parties"].as_array().map(Vec::len), Some(0));
+        assert_eq!(filtered["edges"].as_array().map(Vec::len), Some(1));
+
+        // 与直接调用核心投影逐字节一致:WASM 只做 JSON 适配,不加自己的口径。
+        let options = "{\"mode\":\"erd\",\"focus_table\":\"users\",\"erd_hops\":1}";
+        let direct = data_model_view(
+            &engine.graph,
+            &DataModelOptions {
+                mode: DataViewMode::Erd,
+                focus_table: Some("users".into()),
+                erd_hops: 1,
+                ..DataModelOptions::default()
+            },
+        );
+        assert_eq!(direct.tables[0].id, "table:users");
+        assert_eq!(
+            engine.data_model(options).unwrap(),
+            serde_json::to_string(&direct).unwrap()
+        );
     }
 }

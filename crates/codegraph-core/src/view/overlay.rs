@@ -1,6 +1,6 @@
 //! Audit Lens 与 Blast Radius 的只读诊断叠加层。
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 #[cfg(feature = "fs")]
 use std::path::Path;
 
@@ -13,6 +13,7 @@ use crate::audit::{AuditOptions, audit};
 use crate::extract::UnresolvedRef;
 use crate::graph::{Graph, NodeId, NodeKind, Relation};
 use crate::manifest::{IndexManifest, LanguageCoverage};
+use crate::ordered::{OrderedMap, OrderedSet};
 use crate::query::{DEFAULT_IMPACT_RELATIONS, ImpactFile, QueryOptions, impact_many};
 
 /// 可点击的孤立符号。
@@ -171,7 +172,7 @@ pub fn impact_overlay(
         .iter()
         .filter(|target| graph.node(target).is_some())
         .cloned()
-        .collect::<BTreeSet<_>>()
+        .collect::<OrderedSet<_>>()
         .into_iter()
         .collect();
     targets.sort();
@@ -185,7 +186,7 @@ pub fn impact_overlay(
             ..QueryOptions::default()
         },
     );
-    let mut nodes: BTreeMap<NodeId, ImpactNode> = BTreeMap::new();
+    let mut nodes: OrderedMap<NodeId, ImpactNode> = OrderedMap::new();
     for target in &targets {
         if let Some(node) = graph.node(target) {
             nodes.insert(

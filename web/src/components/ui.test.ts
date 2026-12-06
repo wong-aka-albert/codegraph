@@ -40,6 +40,35 @@ describe("关系端点展示", () => {
     });
   });
 
+  it("跨端规范节点展示为协议口径而不是内部前缀", () => {
+    expect(endpointPresentation("endpoint:http:GET:/api/view/arch")).toEqual({
+      name: "GET /api/view/arch",
+      file: null,
+    });
+    expect(endpointPresentation("endpoint:mcp:query_contracts")).toEqual({
+      name: "query_contracts",
+      file: null,
+    });
+    expect(endpointPresentation("endpoint:rpc:codegraph.Bridge/Arch")).toEqual({
+      name: "codegraph.Bridge/Arch",
+      file: null,
+    });
+    expect(endpointPresentation("table:orders")).toEqual({ name: "orders", file: null });
+    expect(relationPresentation("calls_endpoint")).toEqual({
+      action: "跨端调用",
+      sourceRole: "调用方",
+      targetRole: "接口端点",
+    });
+    expect(relationPresentation("handled_by")).toEqual({
+      action: "路由绑定",
+      sourceRole: "接口端点",
+      targetRole: "处理方",
+    });
+    expect(relationPresentation("reads_table").action).toBe("读取");
+    expect(relationPresentation("writes_table").action).toBe("写入");
+    expect(relationPresentation("foreign_key").action).toBe("外键引用");
+  });
+
   it("长路径执行中间截断并保留 crate 锚点", () => {
     expect(shortPath("src/lib.rs")).toBe("src/lib.rs");
     expect(shortPath("crates/codegraph-core/src/view/arch.rs")).toBe("codegraph-core/…/arch.rs");

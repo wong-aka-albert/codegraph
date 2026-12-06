@@ -13,7 +13,7 @@ import {
   type Viewport,
 } from "@xyflow/react";
 import type { ArchEdge, ArchNode, ArchitectureView, AuditOverlay, ImpactOverlay, PathEdge } from "../api/types";
-import { archLayoutOptions, architectureLayoutGraph } from "../layout/archGraph";
+import { archEdgeVisual, archLayoutOptions, architectureLayoutGraph } from "../layout/archGraph";
 import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
 import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
 import { auditCount, buildOverlaySpotlight, impactClass, impactDepth, impactLabel } from "./overlayStyle";
@@ -194,19 +194,20 @@ export function ArchView({ data, loading, error, audit, impact, onNode, onToggle
       const id = `e${index}`;
       const route = layout.edges[id];
       const strokeWidth = Math.min(4.5, 1.2 + Math.log1p(edge.ref_count) * 0.9);
-      const color = edge.is_feedback_cycle ? "var(--sem-risk)" : "var(--edge-default)";
+      // 跨边界边（HTTP/表）单独样式：虚线 + 前缀标注，避免被当成 import 实线。
+      const visual = archEdgeVisual(edge);
       return {
         id,
         type: "elk",
         source: edge.src,
         target: edge.dst,
-        data: { ...edge, ...(route ? { route } : {}) },
-        label: `${edge.is_feedback_cycle ? "↺ " : ""}×${edge.ref_count}`,
-        className: edge.is_feedback_cycle ? "feedback-edge" : "",
+        data: { ...edge, ...(route ? { route } : {}), labelClass: visual.labelClass },
+        label: visual.label,
+        className: visual.className,
         style: {
           strokeWidth,
-          stroke: color,
-          strokeDasharray: edge.is_feedback_cycle ? "7 5" : undefined,
+          stroke: visual.stroke,
+          strokeDasharray: visual.strokeDasharray,
         },
       };
     });
@@ -251,6 +252,9 @@ export function ArchView({ data, loading, error, audit, impact, onNode, onToggle
         >{direction === "DOWN" ? "方向: TB ↓" : "方向: LR →"}</button>
         <span className="direction-legend">A → B = A 依赖 B</span>
         <span className="direction-colors">出=橙 · 入=青 · 环=红</span>
+        <span className="boundary-legend" title="虚线边来自运行时契约或数据表：HTTP/RPC/MCP 调用、表读写与外键">
+          虚边=跨边界(HTTP/表)
+        </span>
         <button className="layout-reset" disabled={!interaction.canReset} onClick={interaction.resetLayout}>重置布局</button>
       </div>
       <ReactFlow

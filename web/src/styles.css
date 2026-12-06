@@ -37,6 +37,9 @@
   --dsm-cycle: #FEE4E2;
   --dsm-cycle-hi: #FCA5A5;
   --dsm-crosshair: rgba(24, 23, 21, 0.045);
+  --data-read: #0E7490;
+  --data-write: #C83226;
+  --data-fk: #0F766E;
   --tok-kw: #9D3673;
   --tok-str: #0F766E;
   --tok-cmt: #8B877E;
@@ -82,6 +85,9 @@
   --dsm-cycle: #57180D;
   --dsm-cycle-hi: #8B2919;
   --dsm-crosshair: rgba(232, 233, 236, 0.08);
+  --data-read: #22D3EE;
+  --data-write: #F9725A;
+  --data-fk: #47BD91;
   --tok-kw: #E383BB;
   --tok-str: #47BD91;
   --tok-cmt: #7E8590;
@@ -108,7 +114,7 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
   overflow-x: auto; scrollbar-width: none;
 }
 .topbar::-webkit-scrollbar { display: none; }
-.chrome-toggle, .panel-toggles, .brand, .history-buttons, .view-tabs, .overlay-toggles, .recipe-actions, .command-button, .theme-toggle { flex: none; }
+.chrome-toggle, .panel-toggles, .brand, .history-buttons, .category-tabs, .overlay-toggles, .recipe-actions, .command-button, .theme-toggle { flex: none; }
 .panel-toggles { display: flex; align-items: center; gap: 4px; }
 .chrome-toggle {
   width: 28px; height: 28px; display: grid; place-items: center;
@@ -132,10 +138,57 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 .history-buttons button { width: 26px; height: 26px; border: 0; border-radius: 5px; background: transparent; color: var(--text-secondary); cursor: pointer; font-size: 15px; }
 .history-buttons button:not(:disabled):hover { background: var(--bg-hover); color: var(--text-primary); }
 
-.view-tabs { display: flex; padding: 2px; border: 1px solid var(--border-subtle); border-radius: 7px; background: var(--bg-hover); gap: 2px; }
-.view-tabs button { border: 0; border-radius: 5px; background: transparent; padding: 4px 10px; font-size: 12.5px; color: var(--text-secondary); cursor: pointer; white-space: nowrap; }
-.view-tabs button:hover { color: var(--text-primary); background: var(--bg-card); opacity: 0.85; }
-.view-tabs button.active { color: var(--text-primary); background: var(--bg-card); border: 1px solid var(--border-subtle); box-shadow: var(--card-shadow); opacity: 1; }
+/* 44px 单行顶栏：3 个 split 大类按钮，子视图只出现在锚定浮层里，不占文档流高度 */
+.category-tabs { display: flex; align-items: center; padding: 2px; border: 1px solid var(--border-subtle); border-radius: 7px; background: var(--bg-hover); gap: 2px; }
+.nav-split { display: inline-flex; align-items: stretch; min-height: 26px; border: 1px solid transparent; border-radius: 5px; background: transparent; }
+.nav-split:hover { background: var(--bg-card); }
+.nav-split.active { background: var(--bg-card); border-color: var(--border-subtle); box-shadow: var(--card-shadow); }
+.nav-main {
+  display: inline-flex; align-items: center; gap: 4px; min-width: 0;
+  border: 0; border-radius: 4px 0 0 4px; background: transparent;
+  padding: 0 6px 0 9px; font-size: 12.5px; color: var(--text-secondary);
+  cursor: pointer; white-space: nowrap;
+}
+.nav-main:hover, .nav-main:focus-visible { color: var(--text-primary); }
+.nav-split.active .nav-main { color: var(--text-primary); font-weight: 600; }
+.nav-main-label { overflow: hidden; text-overflow: ellipsis; }
+.nav-main-view { max-width: 112px; overflow: hidden; text-overflow: ellipsis; color: var(--accent); font-size: 11.5px; font-weight: 600; }
+.nav-chevron {
+  width: 18px; flex: none; display: grid; place-items: center;
+  border: 0; border-left: 1px solid transparent; border-radius: 0 4px 4px 0;
+  background: transparent; color: var(--text-muted); padding: 0; cursor: pointer;
+}
+.nav-split.active .nav-chevron, .nav-split:hover .nav-chevron { border-left-color: var(--border-subtle); }
+.nav-chevron:hover { color: var(--text-primary); }
+.nav-chevron[aria-expanded="true"] { color: var(--accent); background: var(--bg-hover); }
+.nav-chevron svg { display: block; }
+.nav-split.open { background: var(--bg-card); border-color: var(--border-hi); }
+/* 浮层：fixed 覆盖画布（不占高度），同时最多一个；点遮罩即关闭 */
+.nav-menu-backdrop { position: fixed; top: 45px; right: 0; bottom: 0; left: 0; z-index: 45; background: transparent; }
+.nav-menu {
+  position: fixed; z-index: 46; display: flex; flex-direction: column; gap: 1px;
+  padding: 5px; border: 1px solid var(--border-hi); border-radius: 9px;
+  background: var(--bg-card); box-shadow: 0 16px 38px rgba(0, 0, 0, 0.24);
+}
+.nav-menu-item {
+  position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
+  width: 100%; border: 0; border-radius: 6px; background: transparent;
+  padding: 6px 24px 6px 9px; text-align: left; color: var(--text-secondary); cursor: pointer;
+}
+.nav-menu-item:hover { background: var(--bg-hover); color: var(--text-primary); }
+.nav-menu-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.nav-menu-item.active { background: var(--accent-bg); }
+.nav-menu-label { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+.nav-menu-item.active .nav-menu-label { color: var(--accent); }
+.nav-menu-desc { color: var(--text-muted); font-size: 11px; line-height: 1.35; }
+.nav-menu-check { position: absolute; top: 6px; right: 8px; color: var(--accent); font-size: 11px; }
+/* 视图工具栏内的跨视图上下文动作（Flow → Path、Contract Handler → Flow） */
+.view-action {
+  flex: none; border: 1px solid var(--accent); border-radius: 5px; background: var(--accent-bg);
+  color: var(--accent); padding: 3px 9px; font-size: 11.5px; font-weight: 600;
+  cursor: pointer; white-space: nowrap;
+}
+.view-action:hover { background: var(--bg-hover); }
 
 .breadcrumbs { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; white-space: nowrap; overflow: hidden; }
 .breadcrumbs strong { color: var(--text-primary); font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
@@ -154,7 +207,7 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 
 .workbench-grid { min-height: 0; flex: 1; display: grid; }
 .panel { min-height: 0; min-width: 0; background: var(--bg-shell); }
-.left-sidebar { display: flex; flex-direction: column; border-right: 1px solid var(--border-subtle); }
+.left-sidebar { display: flex; flex-direction: column; overflow: hidden; border-right: 1px solid var(--border-subtle); }
 .right-inspector { display: flex; flex-direction: column; border-left: 1px solid var(--border-subtle); overflow: hidden; }
 .pane-resizer { width: 4px; background: transparent; cursor: col-resize; transition: background .12s ease; }
 .pane-resizer:hover { background: var(--accent); }
@@ -189,11 +242,16 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 .isolated-toggle:hover { background: var(--bg-hover); color: var(--text-primary); }
 .isolated-toggle small { font-size: 11px; font-weight: 500; }
 
-.filter-section { flex: none; padding: 10px 12px; border-top: 1px solid var(--border-subtle); background: var(--bg-shell); }
+/* 左栏固定区块可收缩并自带滚动：顶栏回到单行后 900px 屏高也不会裁掉底部控件 */
+.filter-section { flex: 0 1 auto; min-height: 0; overflow-y: auto; padding: 10px 12px; border-top: 1px solid var(--border-subtle); background: var(--bg-shell); }
+.sidebar-hint { margin: 4px 0 8px; color: var(--text-muted); font-size: 11.5px; line-height: 1.6; }
 .section-title { color: var(--text-muted); font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; margin: 2px 0 8px; }
 .toggle-row { display: flex; align-items: center; gap: 8px; min-height: 26px; font-size: 12.5px; color: var(--text-secondary); cursor: pointer; }
 .toggle-row input { accent-color: var(--accent); }
 .toggle-row kbd { margin-left: auto; }
+.relation-filter.boundary { margin-top: 4px; padding-top: 4px; border-top: 1px dashed var(--border-subtle); }
+.relation-filter .relation-label { color: var(--text-muted); font-size: 10px; letter-spacing: .04em; }
+.boundary-legend { color: var(--accent); font-size: 10.5px; }
 .relation-filter { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
 .relation-filter button { border: 1px solid var(--border-subtle); background: var(--bg-card); color: var(--text-muted); border-radius: 4px; padding: 3px 7px; font-size: 11px; cursor: pointer; }
 .relation-filter button.selected { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
@@ -216,6 +274,12 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
   font-family: var(--mono); font-size: 11px; font-weight: 500;
   white-space: nowrap; cursor: pointer; font-variant-numeric: tabular-nums;
 }
+/* 标签由 EdgeLabelRenderer 渲染在独立层，语义色只能挂在标签自己身上。 */
+.elk-edge-label.edge-writes_table { color: var(--data-write); }
+.elk-edge-label.edge-reads_table { color: var(--data-read); }
+.elk-edge-label.edge-foreign_key, .elk-edge-label.edge-table { color: var(--data-fk); }
+.elk-edge-label.edge-http { color: var(--accent); }
+[data-theme="dark"] .elk-edge-label { background: var(--bg-hover); border-color: var(--border-hi); }
 .elk-edge-label.selected { border-color: var(--accent); background: var(--accent-bg); color: var(--accent); }
 .react-flow__edge.feedback-edge .react-flow__edge-path { stroke: var(--sem-risk); }
 .react-flow__edge.selected { z-index: 1000 !important; }
@@ -563,6 +627,7 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 
 /* DSM 依赖结构矩阵 */
 .dsm-view { height: 100%; display: flex; flex-direction: column; }
+.dsm-truncated { color: var(--sem-risk); font-family: var(--mono); font-size: 10.5px; }
 .dsm-toolbar { min-height: 40px; display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-shell); font-size: 12px; }
 .dsm-toolbar > span { color: var(--text-secondary); font-size: 11.5px; }
 .dsm-toolbar label { display: flex; align-items: center; gap: 5px; color: var(--text-secondary); }
@@ -616,9 +681,17 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 @media (max-width: 1220px) {
   .breadcrumbs { display: none; }
 }
+@media (max-width: 1120px) {
+  .nav-main { padding: 0 5px 0 7px; font-size: 12px; }
+  .nav-main-view { max-width: 84px; }
+}
 @media (max-width: 980px) {
   .topbar { gap: 6px; padding: 0 8px; }
   .recipe-actions { display: none; }
+  .nav-main { padding: 0 4px 0 6px; font-size: 11.5px; }
+  .nav-main-view { max-width: 72px; font-size: 11px; }
+  .nav-chevron { width: 16px; }
+  .category-tabs { gap: 1px; }
 }
 
 /* 业务视图：执行流与领域模型 */
@@ -730,4 +803,263 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 @media (max-width: 1180px) {
   .business-toolbar .direction-colors { display: none; }
   .business-focus small { display: none; }
+}
+
+/* 视图 8：接口契约三段图 */
+.contracts-view { height: 100%; display: flex; flex-direction: column; }
+.contracts-toolbar {
+  /* 右侧检视器把画布压窄时换行，而不是把「重置筛选/展开执行流」推出视口且不给滚动条。 */
+  flex-wrap: wrap; gap: 6px; row-gap: 4px; white-space: nowrap;
+}
+.contracts-toolbar > * { flex: none; }
+.contracts-toolbar .business-focus { flex: 1 1 auto; min-width: 120px; overflow: hidden; }
+.contract-summary { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11px; }
+.contract-summary .connected { color: var(--sem-trait); }
+.contract-summary .dangling_client { color: var(--sem-risk); }
+.contract-summary .orphan_server { color: var(--text-muted); }
+.contract-summary .muted { color: var(--text-secondary); }
+.contract-protocols { display: flex; gap: 3px; }
+.contract-protocols button {
+  border: 1px solid var(--border-subtle); border-radius: 4px; background: var(--bg-card);
+  color: var(--text-muted); padding: 3px 7px; font-size: 10.5px; font-weight: 600;
+  letter-spacing: .03em; cursor: pointer; white-space: nowrap;
+}
+.contract-protocols button.active { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
+.contract-field { display: flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: 11px; white-space: nowrap; }
+.contract-field input {
+  width: 118px; min-width: 0; border: 1px solid var(--border-subtle); border-radius: 5px;
+  background: var(--bg-card); color: var(--text-primary); padding: 3px 6px; font-size: 11px;
+}
+.contract-field input[type="number"] { width: 64px; }
+.field-input { display: inline-flex; align-items: center; gap: 3px; }
+.field-clear {
+  border: 1px solid var(--border-subtle); border-radius: 4px; background: var(--bg-card);
+  color: var(--text-muted); width: 18px; height: 18px; line-height: 1; padding: 0;
+  font-size: 11px; cursor: pointer;
+}
+.field-clear:hover { border-color: var(--sem-risk); color: var(--sem-risk); }
+.contracts-legend {
+  flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 14px;
+  padding: 4px 12px; border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas); color: var(--text-muted); font-size: 10.5px;
+}
+.contracts-legend .calls { color: var(--sem-fn); }
+.contracts-legend .handled { color: var(--sem-trait); }
+.contracts-canvas { flex: 1; min-height: 0; position: relative; }
+
+.contract-container.side-client { border-left: 3px solid var(--sem-fn); border-radius: 14px 6px 6px 14px; }
+.contract-container.side-server { border-left: 3px solid var(--sem-trait); border-radius: 14px 6px 6px 14px; }
+.contract-bus-card { border-left: 3px solid var(--accent); border-radius: 14px; background: var(--bg-container); }
+.contract-bus-card strong { color: var(--accent); }
+.contract-bus-card span { color: var(--text-secondary); font-family: var(--mono); }
+
+.contract-party-card {
+  position: relative; width: 100%; height: 100%; padding: 8px 11px;
+  border: 1px solid var(--border-subtle); border-left-width: 3px; border-radius: 6px;
+  background: var(--bg-card); box-shadow: var(--card-shadow); color: var(--text-primary);
+}
+.contract-party-card.side-client { border-left-color: var(--sem-fn); }
+.contract-party-card.side-server { border-left-color: var(--sem-trait); }
+.contract-party-card.selected { border-color: var(--accent); }
+.contract-party-role { color: var(--text-muted); font-size: 9.5px; font-weight: 700; letter-spacing: .05em; }
+
+.contract-endpoint-card {
+  position: relative; width: 100%; height: 100%; display: flex; flex-direction: column; gap: 3px;
+  padding: 8px 11px; border: 1px solid var(--border-subtle); border-left-width: 4px;
+  border-radius: 8px; background: var(--bg-card); box-shadow: var(--card-shadow);
+  color: var(--text-primary); overflow: hidden;
+}
+.contract-endpoint-card.health-connected { border-left-color: var(--sem-trait); }
+.contract-endpoint-card.health-dangling_client { border-left-color: var(--sem-risk); }
+.contract-endpoint-card.health-orphan_server { border-left-color: var(--text-muted); }
+.contract-endpoint-card.selected { border-color: var(--accent); }
+.contract-endpoint-head { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.contract-protocol {
+  padding: 1px 5px; border: 1px solid currentColor; border-radius: 3px;
+  font-size: 9px; font-weight: 700; letter-spacing: .05em;
+}
+.contract-protocol.protocol-http { color: var(--accent); }
+.contract-protocol.protocol-rpc { color: #7c3aed; }
+.contract-protocol.protocol-mcp { color: var(--sem-fn); }
+.contract-method { color: var(--text-secondary); font-family: var(--mono); font-size: 10px; }
+.contract-health { margin-left: auto; flex: none; font-size: 10px; font-weight: 600; }
+.contract-health.connected { color: var(--sem-trait); }
+.contract-health.dangling_client { color: var(--sem-risk); }
+.contract-health.orphan_server { color: var(--text-muted); }
+.contract-endpoint-path {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-primary); font-family: var(--mono); font-size: 12px;
+}
+.contract-endpoint-meta { display: flex; gap: 10px; overflow: hidden; color: var(--text-muted); font-family: var(--mono); font-size: 10px; white-space: nowrap; }
+.contract-endpoint-meta > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.contract-blast {
+  align-self: flex-start; margin-top: 1px; border: 1px solid var(--sem-risk); border-radius: 4px;
+  background: var(--bg-shell); color: var(--sem-risk); padding: 1px 6px;
+  font-size: 9.5px; font-weight: 600; cursor: pointer;
+}
+.contract-blast:hover { background: var(--bg-hover); }
+.contract-endpoint-card .react-flow__handle,
+.contract-party-card .react-flow__handle { opacity: 0; }
+
+/* 视图 9：数据模型（表读写所有权 / 局部聚合 ERD） */
+.data-model-view { height: 100%; display: flex; flex-direction: column; }
+.data-model-toolbar {
+  flex-wrap: wrap; gap: 6px; row-gap: 4px; white-space: nowrap;
+}
+.data-model-toolbar > * { flex: none; }
+.data-model-toolbar .business-focus { flex: 1 1 auto; min-width: 128px; overflow: hidden; }
+.data-hops { display: flex; align-items: center; gap: 3px; color: var(--text-muted); font-size: 11px; }
+.data-hops button, .data-filters button {
+  border: 1px solid var(--border-subtle); border-radius: 4px; background: var(--bg-card);
+  color: var(--text-muted); padding: 3px 7px; font-size: 10.5px; font-weight: 600;
+  letter-spacing: .03em; cursor: pointer; white-space: nowrap;
+}
+.data-hops button.active, .data-filters button.active {
+  border-color: var(--accent); color: var(--accent); background: var(--accent-bg);
+}
+.data-hops button:disabled { opacity: .45; cursor: default; }
+.data-filters { display: flex; gap: 3px; }
+.data-summary { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11px; }
+.data-summary .muted { color: var(--text-secondary); }
+.data-summary .shared { color: var(--sem-risk); }
+.data-summary .implicit { color: var(--sem-fn); }
+.data-summary .single { color: var(--sem-trait); }
+.data-summary .readonly { color: var(--text-muted); }
+.data-summary .fk { color: var(--data-fk); }
+.data-hints {
+  flex: none; display: flex; flex-direction: column; gap: 2px;
+  padding: 5px 12px; border-bottom: 1px solid var(--sem-fn);
+  background: var(--bg-shell); color: var(--sem-fn); font-size: 11px; line-height: 1.5;
+}
+.data-model-legend {
+  flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 14px;
+  padding: 4px 12px; border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas); color: var(--text-muted); font-size: 10.5px;
+}
+.data-model-legend .writes { color: var(--data-write); font-weight: 600; }
+.data-model-legend .reads { color: var(--data-read); font-weight: 600; }
+.data-model-legend .fk { color: var(--data-fk); }
+.data-model-canvas { flex: 1; min-height: 0; position: relative; }
+
+.data-container-card { border-left: 3px solid var(--sem-mod); border-radius: 14px 6px 6px 14px; }
+.data-container-card .data-container-risk { color: var(--sem-risk); }
+.data-table-column-card { border-left: 3px solid var(--accent); border-radius: 14px; background: var(--bg-container); }
+.data-table-column-card strong { color: var(--accent); }
+.data-table-column-card span { color: var(--text-secondary); font-family: var(--mono); }
+
+.data-party-card {
+  position: relative; width: 100%; height: 100%; padding: 8px 11px; overflow: hidden;
+  border: 1px solid var(--border-subtle); border-left-width: 3px; border-radius: 6px;
+  background: var(--bg-card); box-shadow: var(--card-shadow); color: var(--text-primary);
+}
+.data-party-card.side-reader { border-left-color: var(--data-read); }
+.data-party-card.side-writer { border-left-color: var(--data-write); }
+.data-party-card.selected { border-color: var(--accent); }
+.data-party-role { font-size: 9.5px; font-weight: 700; letter-spacing: .05em; }
+.data-party-role.side-reader { color: var(--data-read); }
+.data-party-role.side-writer { color: var(--data-write); }
+.data-party-card .react-flow__handle { opacity: 0; }
+
+.data-table-card {
+  position: relative; width: 100%; height: 100%; display: flex; flex-direction: column; gap: 3px;
+  padding: 8px 11px; overflow: hidden; border: 1px solid var(--border-subtle);
+  border-left-width: 4px; border-radius: 8px; background: var(--bg-card);
+  box-shadow: var(--card-shadow); color: var(--text-primary);
+}
+.data-table-card.status-single_owner { border-left-color: var(--sem-trait); }
+.data-table-card.status-read_only { border-left-color: var(--text-muted); }
+.data-table-card.status-shared_write { border-left-color: var(--sem-risk); }
+.data-table-card.status-implicit_only { border-left-color: var(--sem-fn); }
+/* 多域共写红框；隐式表用虚线边框。两条风险同时成立时红框优先，徽章各自都在。 */
+.data-table-card.is-shared-write { border-color: var(--sem-risk); box-shadow: 0 0 0 1px var(--sem-risk); }
+.data-table-card.is-implicit { border-style: dashed; }
+.data-table-card.is-shared-write.is-implicit { border-color: var(--sem-risk); }
+.data-table-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.data-table-name {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); font-size: 12.5px; font-weight: 600;
+}
+.data-ownership {
+  flex: none; padding: 1px 5px; border: 1px solid currentColor; border-radius: 3px;
+  font-size: 9px; font-weight: 700; letter-spacing: .04em;
+}
+.data-ownership.status-single_owner { color: var(--sem-trait); }
+.data-ownership.status-read_only { color: var(--text-muted); }
+.data-ownership.status-shared_write { color: var(--sem-risk); }
+.data-ownership.status-implicit_only { color: var(--sem-fn); }
+.data-hop-badge {
+  align-self: flex-start; padding: 0 5px; border-radius: 3px;
+  background: var(--accent-bg); color: var(--accent); font-size: 9px; font-weight: 700;
+}
+.data-risks { display: flex; flex-wrap: wrap; gap: 4px; }
+.data-badge {
+  padding: 1px 5px; border-radius: 3px; font-size: 9.5px; font-weight: 600; white-space: nowrap;
+}
+.data-badge.risk-shared_write { border: 1px solid var(--sem-risk); color: var(--sem-risk); }
+.data-badge.risk-implicit { border: 1px dashed var(--sem-fn); color: var(--sem-fn); }
+.data-badge.risk-definition_only { border: 1px solid var(--border-subtle); color: var(--text-muted); }
+.data-columns {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); font-size: 10px; color: var(--text-secondary);
+}
+.data-columns.muted { color: var(--text-muted); }
+.data-table-meta {
+  display: flex; gap: 9px; overflow: hidden; white-space: nowrap;
+  color: var(--text-muted); font-family: var(--mono); font-size: 10px;
+}
+.data-table-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: auto;
+}
+.data-table-src {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-muted); font-family: var(--mono); font-size: 9.5px;
+}
+.data-table-actions { display: flex; flex: none; gap: 4px; }
+.data-expand {
+  border: 1px solid var(--border-subtle); border-radius: 4px; background: var(--bg-shell);
+  color: var(--accent); padding: 1px 5px; font-size: 9px; font-weight: 600;
+  white-space: nowrap; cursor: pointer;
+}
+.data-expand:hover { border-color: var(--accent); background: var(--bg-hover); }
+.data-edge .elk-edge-label { font-size: 9.5px; }
+/* 语义色在 .elk-edge-label.edge-<relation> 上（标签经 EdgeLabelRenderer 渲染在独立层） */
+/* 暗色下容器头与推断边标签提高对比度：容器用 bg-hover 托底，标签用更实的背景与更亮的字。 */
+[data-theme="dark"] .data-container-card { background: var(--bg-hover); }
+[data-theme="dark"] .data-container-card small { color: var(--text-secondary); }
+[data-theme="dark"] .data-table-column-card { background: var(--bg-hover); }
+/* 只改底色与描边：读写/外键标签的语义色由 .data-edge-<relation> 决定，不能被覆盖。 */
+[data-theme="dark"] .data-edge .elk-edge-label {
+  background: var(--bg-hover); border-color: var(--border-hi);
+}
+.focus-chip { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.focus-chip small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-clear { flex: none; }
+
+.data-empty { height: 100%; overflow: auto; padding: 36px 34px; }
+.data-empty-head { max-width: 760px; }
+.data-empty-head h3 { margin: 8px 0; color: var(--text-primary); font-size: 18px; font-weight: 600; line-height: 1.4; }
+.data-empty-head p { margin: 0; color: var(--text-secondary); font-size: 12.5px; line-height: 1.7; }
+.data-empty-section {
+  max-width: 760px; margin-top: 16px; padding: 12px 14px;
+  border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-card);
+}
+.data-empty-section h4 { margin: 0 0 8px; color: var(--text-primary); font-size: 12px; font-weight: 600; }
+.data-empty-section ul { margin: 0; padding-left: 18px; color: var(--text-secondary); font-size: 12px; line-height: 1.8; }
+.data-empty-section ul.data-hint-list { color: var(--sem-fn); }
+.data-empty-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+
+@media (max-width: 1180px) {
+  .data-model-legend > span:nth-child(4) { display: none; }
+}
+@media (max-width: 980px) {
+  .data-model-toolbar .business-focus strong { display: none; }
+  .data-model-toolbar .data-summary { display: none; }
+}
+
+@media (max-width: 1180px) {
+  .contracts-legend > span:not(.calls):not(.handled) { display: none; }
+}
+@media (max-width: 980px) {
+  .contracts-toolbar .business-focus strong { display: none; }
+  .contract-field input { width: 96px; }
 }

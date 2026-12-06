@@ -24,8 +24,8 @@ use clap::{Parser, Subcommand};
 use codegraph_core::{
     AuditOptions, CallSite, DEFAULT_IMPACT_RELATIONS, ExtractorRegistry, Graph, GraphFile, Impact,
     IndexCache, IndexManifest, IndexOptions, IndexResult, QueryOptions, SymbolQuery, audit,
-    build_index_cached, callees, callers, detect_stale, display_path, impact_many, import_cycles,
-    resolve_target, search,
+    callees, callers, detect_stale, display_path, impact_many, import_cycles, resolve_target,
+    search,
 };
 use codegraph_mcp::{GraphService, McpServer};
 use codegraph_rust::RustExtractor;
@@ -799,7 +799,8 @@ fn run_index(
     } else {
         IndexCache::load(out, &manifest_path)
     };
-    let result = build_index_cached(root, options, &registry, &cache)?;
+    // 统一入口:契约/制品提取器由 codegraph-artifacts 注册(CLI 与 MCP 共用)。
+    let result = codegraph_artifacts::build_index_cached(root, options, &registry, &cache)?;
     let display = display_path(&std::fs::canonicalize(root)?);
     GraphFile::from_parts(&result.graph, &display, result.unresolved.clone()).save_atomic(out)?;
     result.manifest.save_atomic(&manifest_path)?;
@@ -877,5 +878,47 @@ fn print_impact(result: &Impact, limit: usize) {
     print_sites(&result.sites, limit);
     if result.truncated {
         println!("(结果已截断;缩小范围或降低 depth)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_index_registers_contract_and_data_artifacts() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        std::fs::create_dir_all(dir.path().join("proto")).expect("创建目录");
+        std::fs::write(
+            dir.path().join("proto/routes.proto"),
+            "package demo;\nservice Api {\n  rpc Ping (Req) returns (Resp);\n}\n",
+        )
+        .expect("写入 proto");
+        std::fs::create_dir_all(dir.path().join("db")).expect("创建目录");
+        std::fs::write(
+            dir.path().join("db/init.sql"),
+            "CREATE TABLE users (id BIGINT PRIMARY KEY, org_id BIGINT);\n",
+        )
+        .expect("写入 sql");
+        let out = dir.path().join(".codegraph/graph.json");
+        std::fs::create_dir_all(out.parent().expect("父目录")).expect("创建输出目录");
+        let result = run_index(dir.path(), &out, &IndexOptions::default(), false).expect("索引");
+        assert!(
+            result.manifest.extractor.contains("artifact:contracts")
+                && result.manifest.extractor.contains("artifact:data"),
+            "增量口径必须登记契约与数据提取器: {}",
+            result.manifest.extractor
+        );
+        assert!(
+            result.graph.node("table:users").is_some(),
+            "CLI 索引应产出 SQL 表定义"
+        );
+        assert!(
+            result.graph.node("endpoint:rpc:demo.Api/Ping").is_some(),
+            "CLI 索引应产出 proto 端点"
+        );
+        // 落盘后重新加载也必须能看到契约节点(宿主查询走的是同一条路)。
+        let graph = load_graph(&out).expect("加载图");
+        assert!(graph.node("endpoint:rpc:demo.Api/Ping").is_some());
     }
 }

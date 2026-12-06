@@ -1,6 +1,8 @@
 //! 依赖结构矩阵(DSM):SCC 分块、三角化排序与稀疏单元格。
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
+
+use crate::ordered::{OrderedMap, OrderedSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +111,9 @@ pub struct DsmView {
     pub cycle_blocks: Vec<DsmCycleBlock>,
     /// 是否达到行列数上限。
     pub truncated: bool,
+    /// 截断前的分组/文件总数（用于诚实地写出「已显示 N / 总数」）。
+    #[serde(default)]
+    pub total_items: usize,
 }
 
 #[derive(Default)]
@@ -129,16 +134,19 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
         .cloned()
         .collect();
     let limit = options.limit.clamp(1, 2_000);
-    let (mut items, selected_files, truncated) = match options.granularity {
-        DsmGranularity::Group => group_items(&files, &symbol_counts, limit),
-        DsmGranularity::File => file_items(files, &symbol_counts, limit),
+    // 截断时优先保留耦合最重的行/列：按路径字典序切前 N 会让大仓库的矩阵
+    // 只剩"文件名靠前"的那一段，看起来像项目真的没有别的依赖。
+    let degree = link_degree(&links);
+    let (mut items, selected_files, truncated, total_items) = match options.granularity {
+        DsmGranularity::Group => group_items(&files, &symbol_counts, &degree, limit),
+        DsmGranularity::File => file_items(files, &symbol_counts, &degree, limit),
     };
-    let selected_items: BTreeSet<String> = items.iter().map(|item| item.id.clone()).collect();
-    let mut adjacency: BTreeMap<String, BTreeSet<String>> = items
+    let selected_items: OrderedSet<String> = items.iter().map(|item| item.id.clone()).collect();
+    let mut adjacency: OrderedMap<String, OrderedSet<String>> = items
         .iter()
-        .map(|item| (item.id.clone(), BTreeSet::new()))
+        .map(|item| (item.id.clone(), OrderedSet::new()))
         .collect();
-    let mut cells: BTreeMap<(String, String), CellAccumulator> = BTreeMap::new();
+    let mut cells: OrderedMap<(String, String), CellAccumulator> = OrderedMap::new();
     for link in links {
         let Some((src, dst)) = projected_pair(&link, options.granularity, &selected_files) else {
             continue;
@@ -175,14 +183,14 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
             });
         }
     }
-    let present: BTreeSet<String> = ordered_ids.iter().cloned().collect();
+    let present: OrderedSet<String> = ordered_ids.iter().cloned().collect();
     ordered_ids.extend(
         items
             .iter()
             .map(|item| item.id.clone())
             .filter(|id| !present.contains(id)),
     );
-    let positions: BTreeMap<String, usize> = ordered_ids
+    let positions: OrderedMap<String, usize> = ordered_ids
         .iter()
         .enumerate()
         .map(|(index, id)| (id.clone(), index))
@@ -222,25 +230,53 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
         cells: sparse_cells,
         cycle_blocks,
         truncated,
+        total_items,
     }
+}
+
+/// 文件参与的去重引用条数（出边 + 入边）；仅用于稳定排序，不进入序列化结果。
+fn link_degree(links: &[DependencyLink]) -> OrderedMap<String, usize> {
+    let mut degree: OrderedMap<String, usize> = OrderedMap::new();
+    for link in links {
+        *degree.entry(link.src_file.clone()).or_default() += 1;
+        *degree.entry(link.dst_file.clone()).or_default() += 1;
+    }
+    degree
 }
 
 fn group_items(
     files: &[Node],
-    symbol_counts: &BTreeMap<String, usize>,
+    symbol_counts: &OrderedMap<String, usize>,
+    degree: &OrderedMap<String, usize>,
     limit: usize,
-) -> (Vec<DsmItem>, BTreeSet<String>, bool) {
-    let mut grouped: BTreeMap<String, Vec<&Node>> = BTreeMap::new();
+) -> (Vec<DsmItem>, OrderedSet<String>, bool, usize) {
+    let mut grouped: OrderedMap<String, Vec<&Node>> = OrderedMap::new();
     for file in files {
         grouped.entry(group_of(&file.file)).or_default().push(file);
     }
-    let truncated = grouped.len() > limit;
-    let selected_files: BTreeSet<String> = grouped
+    let total_items = grouped.len();
+    let truncated = total_items > limit;
+    // 分组强度 = 组内文件的出入引用总数；同分再按分组路径，保证确定性。
+    let mut ranked: Vec<(String, Vec<&Node>)> = grouped.into_iter().collect();
+    ranked.sort_by(|(left_group, left_files), (right_group, right_files)| {
+        let left_degree: usize = left_files
+            .iter()
+            .map(|file| degree.get(&file.file).copied().unwrap_or(0))
+            .sum();
+        let right_degree: usize = right_files
+            .iter()
+            .map(|file| degree.get(&file.file).copied().unwrap_or(0))
+            .sum();
+        right_degree
+            .cmp(&left_degree)
+            .then_with(|| left_group.cmp(right_group))
+    });
+    let selected_files: OrderedSet<String> = ranked
         .iter()
         .take(limit)
         .flat_map(|(_, files)| files.iter().map(|file| file.file.clone()))
         .collect();
-    let items = grouped
+    let items = ranked
         .into_iter()
         .take(limit)
         .map(|(group, files)| DsmItem {
@@ -259,16 +295,25 @@ fn group_items(
             is_cycle: false,
         })
         .collect();
-    (items, selected_files, truncated)
+    (items, selected_files, truncated, total_items)
 }
 
 fn file_items(
     mut files: Vec<Node>,
-    symbol_counts: &BTreeMap<String, usize>,
+    symbol_counts: &OrderedMap<String, usize>,
+    degree: &OrderedMap<String, usize>,
     limit: usize,
-) -> (Vec<DsmItem>, BTreeSet<String>, bool) {
-    files.sort_by(|left, right| left.file.cmp(&right.file));
-    let truncated = files.len() > limit;
+) -> (Vec<DsmItem>, OrderedSet<String>, bool, usize) {
+    let total_items = files.len();
+    // 耦合最重的文件先占坑；同分按路径，切片结果对同一份图完全确定。
+    files.sort_by(|left, right| {
+        let left_degree = degree.get(&left.file).copied().unwrap_or(0);
+        let right_degree = degree.get(&right.file).copied().unwrap_or(0);
+        right_degree
+            .cmp(&left_degree)
+            .then_with(|| left.file.cmp(&right.file))
+    });
+    let truncated = total_items > limit;
     files.truncate(limit);
     let selected_files = files.iter().map(|file| file.file.clone()).collect();
     let items = files
@@ -286,13 +331,13 @@ fn file_items(
             is_cycle: false,
         })
         .collect();
-    (items, selected_files, truncated)
+    (items, selected_files, truncated, total_items)
 }
 
 fn projected_pair(
     link: &DependencyLink,
     granularity: DsmGranularity,
-    selected_files: &BTreeSet<String>,
+    selected_files: &OrderedSet<String>,
 ) -> Option<(String, String)> {
     if !selected_files.contains(&link.src_file) || !selected_files.contains(&link.dst_file) {
         return None;

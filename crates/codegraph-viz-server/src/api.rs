@@ -6,11 +6,13 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use codegraph_core::{
-    ArchOptions, ButterflyOptions, DomainOptions, DsmGranularity, DsmOptions, FilterOptions,
-    FlowLaneGranularity, FlowOptions, IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery,
-    TreemapOptions, architecture_view, audit_overlay, butterfly_view,
-    contributing_links_for_endpoints, detect_stale, display_path, domain_model_view, dsm_view,
-    entry_flow_view, impact_overlay, resolve_target, search, trace_paths, treemap_view,
+    ArchOptions, ButterflyOptions, ContractHealth, ContractOptions, ContractProtocol,
+    DEFAULT_CONTRACT_LIMIT, DEFAULT_DATA_LIMIT, DEFAULT_ERD_HOPS, DataModelOptions, DataViewMode,
+    DomainOptions, DsmGranularity, DsmOptions, FilterOptions, FlowLaneGranularity, FlowOptions,
+    IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery, TreemapOptions, architecture_view,
+    audit_overlay, butterfly_view, contracts_view, contributing_links_for_endpoints,
+    data_model_view, detect_stale, display_path, domain_model_view, dsm_view, entry_flow_view,
+    impact_overlay, resolve_target, search, trace_paths, treemap_view,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -276,6 +278,63 @@ impl Bridge {
                 );
                 Ok(ApiResponse::json(200, view))
             }
+            ("GET", "/api/view/contracts") => {
+                let defaults = ContractOptions::default();
+                let view = contracts_view(
+                    &self.graph,
+                    &ContractOptions {
+                        filters: filters(&query, defaults.filters),
+                        protocols: protocols(&query)?,
+                        health: health(&query)?,
+                        scope: query
+                            .get("scope")
+                            .map(str::trim)
+                            .filter(|scope| !scope.is_empty())
+                            .map(str::to_string),
+                        path_prefix: query
+                            .get("path_prefix")
+                            .map(str::trim)
+                            .filter(|prefix| !prefix.is_empty())
+                            .map(str::to_string),
+                        limit: query.usize("limit", DEFAULT_CONTRACT_LIMIT)?,
+                    },
+                );
+                Ok(ApiResponse::json(200, view))
+            }
+            ("GET", "/api/view/data") => {
+                let defaults = DataModelOptions::default();
+                let mode = match query
+                    .get("mode")
+                    .map(str::trim)
+                    .filter(|mode| !mode.is_empty())
+                    .unwrap_or("ownership")
+                {
+                    "ownership" => DataViewMode::Ownership,
+                    "erd" => DataViewMode::Erd,
+                    _ => return Err(ApiError::new(400, "mode 仅支持 ownership/erd")),
+                };
+                let view = data_model_view(
+                    &self.graph,
+                    &DataModelOptions {
+                        filters: filters(&query, defaults.filters),
+                        mode,
+                        focus_table: query
+                            .get("focus_table")
+                            .map(str::trim)
+                            .filter(|focus| !focus.is_empty())
+                            .map(str::to_string),
+                        scope: query
+                            .get("scope")
+                            .map(str::trim)
+                            .filter(|scope| !scope.is_empty())
+                            .map(str::to_string),
+                        shared_writes_only: query.flag("shared_writes_only"),
+                        erd_hops: query.usize("erd_hops", DEFAULT_ERD_HOPS)?,
+                        limit: query.usize("limit", DEFAULT_DATA_LIMIT)?,
+                    },
+                );
+                Ok(ApiResponse::json(200, view))
+            }
             ("GET", "/api/view/contributing") => {
                 let src = query.required("src")?;
                 let dst = query.required("dst")?;
@@ -524,6 +583,59 @@ fn filters(query: &Query, mut defaults: FilterOptions) -> FilterOptions {
     defaults
 }
 
+/// `protocols=http,mcp` → 协议过滤;缺省为空(全部),未知协议直接 400。
+fn protocols(query: &Query) -> Result<Vec<ContractProtocol>, ApiError> {
+    let Some(raw) = query.get("protocols") else {
+        return Ok(Vec::new());
+    };
+    let mut protocols = Vec::new();
+    for token in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        let protocol = match token.to_ascii_lowercase().as_str() {
+            "http" => ContractProtocol::Http,
+            "rpc" => ContractProtocol::Rpc,
+            "mcp" => ContractProtocol::Mcp,
+            _ => return Err(ApiError::new(400, "protocols 仅支持 http/rpc/mcp")),
+        };
+        protocols.push(protocol);
+    }
+    protocols.sort();
+    protocols.dedup();
+    Ok(protocols)
+}
+
+/// `health=connected,dangling_client` → 健康态过滤;缺省为空(全部),未知值直接 400。
+fn health(query: &Query) -> Result<Vec<ContractHealth>, ApiError> {
+    let Some(raw) = query.get("health") else {
+        return Ok(Vec::new());
+    };
+    let mut health = Vec::new();
+    for token in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        let value = match token.to_ascii_lowercase().as_str() {
+            "connected" => ContractHealth::Connected,
+            "dangling_client" => ContractHealth::DanglingClient,
+            "orphan_server" => ContractHealth::OrphanServer,
+            _ => {
+                return Err(ApiError::new(
+                    400,
+                    "health 仅支持 connected/dangling_client/orphan_server",
+                ));
+            }
+        };
+        health.push(value);
+    }
+    health.sort();
+    health.dedup();
+    Ok(health)
+}
+
 fn safe_relative(file: &str) -> Result<PathBuf, ApiError> {
     if file.is_empty()
         || file.starts_with('/')
@@ -757,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn all_fourteen_endpoints_serve_real_graph_data() {
+    fn all_sixteen_endpoints_serve_real_graph_data() {
         let (_dir, bridge) = fixture();
         let server = bridge.spawn(0).unwrap();
         let address = server.local_addr();
@@ -796,6 +908,8 @@ mod tests {
             ),
             ("GET", "/api/view/flow?granularity=group", ""),
             ("GET", "/api/view/domain?scope=crates/b&hide_isolated=1", ""),
+            ("GET", "/api/view/contracts?limit=10", ""),
+            ("GET", "/api/view/data?mode=ownership&limit=10", ""),
         ];
         let mut responses = Vec::new();
         for (method, path, body) in requests {
@@ -838,6 +952,16 @@ mod tests {
         assert_eq!(responses[12]["entry"], Value::Null);
         assert_eq!(responses[13]["fallback_from_references"], false);
         assert_eq!(responses[13]["edges"][0]["kind"], "has_field");
+        assert_eq!(responses[14]["summary"]["total_endpoints"], 0);
+        assert_eq!(responses[15]["summary"]["total_tables"], 0);
+        assert_eq!(responses[15]["mode"], "ownership");
+        assert_eq!(responses[15]["tables"].as_array().map(Vec::len), Some(0));
+        assert!(
+            responses[15]["hints"][0]
+                .as_str()
+                .is_some_and(|hint| hint.contains("没有扫描到数据库表")),
+            "无表的仓库要给诚实空态说明"
+        );
 
         let (flow_status, flow) = request(
             address,
@@ -860,6 +984,678 @@ mod tests {
         assert_eq!(tail["lines"].as_array().unwrap().len(), 53);
         assert_eq!(tail["truncated"], false);
         assert_eq!(tail["total_lines"], 2053);
+    }
+
+    #[test]
+    fn contracts_api_reports_health_and_honours_filters() {
+        let (_dir, bridge) = contracts_fixture();
+        let server = bridge.spawn(0).unwrap();
+        let address = server.local_addr();
+
+        let (status, all) = request(address, "GET", "/api/view/contracts", "");
+        assert_eq!(status, 200, "{all}");
+        assert_eq!(all["summary"]["total_endpoints"], 4);
+        assert_eq!(all["summary"]["connected_count"], 1);
+        assert_eq!(all["summary"]["dangling_client_count"], 1);
+        assert_eq!(all["summary"]["orphan_server_count"], 2);
+        assert_eq!(all["total_count"], 4);
+        assert_eq!(all["truncated"], false);
+        // 协议(HTTP→RPC→MCP)+ 路径序,稳定可复现。
+        let order: Vec<&str> = all["endpoints"]
+            .as_array()
+            .map(|cards| {
+                cards
+                    .iter()
+                    .filter_map(|card| card["id"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            order,
+            vec![
+                "endpoint:http:POST:/api/missing",
+                "endpoint:http:GET:/api/view/arch",
+                "endpoint:rpc:demo.Api/Ping",
+                "endpoint:mcp:query_contracts",
+            ]
+        );
+        assert_eq!(all["endpoints"][0]["health"], "dangling_client");
+        assert_eq!(all["endpoints"][0]["signature"], "unresolved_endpoint");
+        assert_eq!(all["endpoints"][1]["health"], "connected");
+        assert_eq!(all["endpoints"][1]["caller_count"], 1);
+        assert_eq!(all["endpoints"][1]["handler_count"], 1);
+        assert_eq!(all["parties"][0]["side"], "client");
+        assert_eq!(all["parties"][0]["container_id"], "container:web");
+        let call_edge = all["edges"]
+            .as_array()
+            .and_then(|edges| {
+                edges.iter().find(|edge| {
+                    edge["relation"] == "calls_endpoint"
+                        && edge["dst"] == "endpoint:http:GET:/api/view/arch"
+                })
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(call_edge["line"], 31);
+        assert_eq!(call_edge["file"], "web/src/client.ts");
+        assert_eq!(call_edge["confidence"], "EXTRACTED");
+        let client_groups: Vec<&str> = all["client_groups"]
+            .as_array()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(|group| group["path"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(client_groups, vec!["web"]);
+        let server_groups: Vec<&str> = all["server_groups"]
+            .as_array()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(|group| group["path"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(server_groups, vec!["crates/api", "crates/mcp"]);
+
+        // 协议 + 健康态 + 路径前缀同时生效。
+        let (status, filtered) = request(
+            address,
+            "GET",
+            "/api/view/contracts?protocols=http&health=connected&path_prefix=/api/view/&limit=10",
+            "",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(filtered["summary"]["total_endpoints"], 1);
+        assert_eq!(
+            filtered["endpoints"][0]["id"],
+            "endpoint:http:GET:/api/view/arch"
+        );
+
+        // 作用域可落在处理方或真实定义文件上。
+        let (status, scoped) = request(address, "GET", "/api/view/contracts?scope=crates/mcp", "");
+        assert_eq!(status, 200);
+        assert_eq!(scoped["summary"]["total_endpoints"], 1);
+        assert_eq!(scoped["endpoints"][0]["id"], "endpoint:mcp:query_contracts");
+        assert_eq!(scoped["endpoints"][0]["handler_count"], 1);
+
+        // hide_tests / extracted_only 沿用其它视图的覆盖语义。
+        let (_, anonymous) = request(address, "GET", "/api/view/contracts?hide_tests=false", "");
+        assert_eq!(anonymous["endpoints"][1]["caller_count"], 2);
+        let (_, extracted) = request(address, "GET", "/api/view/contracts?extracted_only=1", "");
+        assert_eq!(extracted["summary"]["total_endpoints"], 4);
+        let mcp = extracted["endpoints"]
+            .as_array()
+            .and_then(|cards| {
+                cards
+                    .iter()
+                    .find(|card| card["id"] == "endpoint:mcp:query_contracts")
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(
+            mcp["handler_count"], 0,
+            "INFERRED 处理边被 extracted_only 丢掉"
+        );
+        let extracted_servers: Vec<&str> = extracted["server_groups"]
+            .as_array()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(|group| group["path"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(extracted_servers, vec!["crates/api"]);
+
+        // limit 收敛到 10..=200;非法输入明确报错,不静默忽略。
+        let (status, clamped) = request(address, "GET", "/api/view/contracts?limit=1", "");
+        assert_eq!(status, 200);
+        assert_eq!(clamped["total_count"], 4);
+        for path in [
+            "/api/view/contracts?protocols=ws",
+            "/api/view/contracts?health=broken",
+            "/api/view/contracts?limit=abc",
+        ] {
+            let (status, value) = request(address, "GET", path, "");
+            assert_eq!(status, 400, "{path} 应报 400: {value}");
+        }
+        // 只读:契约视图不接受写方法。
+        let (status, _) = request(
+            address,
+            "POST",
+            "/api/view/contracts",
+            "{\"protocols\":[\"http\"]}",
+        );
+        assert_eq!(status, 404);
+    }
+
+    /// 契约图夹具:覆盖已联通、契约漂移、孤立定义与 RPC 四类端点。
+    fn contracts_fixture() -> (TempDir, Bridge) {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "web/src/client.ts",
+            "crates/api/src/api.rs",
+            "crates/mcp/src/tools.rs",
+            "proto/routes.proto",
+            "crates/api/tests/it.rs",
+        ] {
+            let path = dir.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "// fixture\n").unwrap();
+        }
+        let mut graph = Graph::new();
+        for (id, file, line, signature) in [
+            (
+                "endpoint:http:GET:/api/view/arch",
+                "crates/api/src/api.rs",
+                10,
+                None,
+            ),
+            (
+                "endpoint:http:POST:/api/missing",
+                "web/src/client.ts",
+                40,
+                Some("unresolved_endpoint"),
+            ),
+            ("endpoint:rpc:demo.Api/Ping", "proto/routes.proto", 3, None),
+            (
+                "endpoint:mcp:query_contracts",
+                "crates/mcp/src/tools.rs",
+                50,
+                None,
+            ),
+        ] {
+            let label = id
+                .strip_prefix("endpoint:")
+                .unwrap_or(id)
+                .split_once(':')
+                .map_or(id, |(_, rest)| rest)
+                .to_string();
+            graph.add_node(Node {
+                id: id.into(),
+                label,
+                kind: NodeKind::ApiEndpoint,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: signature.map(str::to_string),
+                language: None,
+            });
+        }
+        for (id, label, kind, file, line) in [
+            (
+                "web/src/client.ts::HttpClient::arch",
+                "arch",
+                NodeKind::Method,
+                "web/src/client.ts",
+                30,
+            ),
+            (
+                "web/src/client.ts::HttpClient::callers",
+                "callers",
+                NodeKind::Method,
+                "web/src/client.ts",
+                60,
+            ),
+            (
+                "crates/api/src/api.rs::Bridge::api",
+                "api",
+                NodeKind::Method,
+                "crates/api/src/api.rs",
+                12,
+            ),
+            (
+                "crates/mcp/src/tools.rs::query_contracts_tool",
+                "query_contracts_tool",
+                NodeKind::Function,
+                "crates/mcp/src/tools.rs",
+                52,
+            ),
+            (
+                "crates/api/tests/it.rs::probe",
+                "probe",
+                NodeKind::Function,
+                "crates/api/tests/it.rs",
+                5,
+            ),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: Some(format!("fn {label}()")),
+                language: Some("rust".into()),
+            });
+        }
+        for (src, dst, relation, confidence, file, line) in [
+            (
+                "web/src/client.ts::HttpClient::arch",
+                "endpoint:http:GET:/api/view/arch",
+                Relation::CallsEndpoint,
+                Confidence::Extracted,
+                "web/src/client.ts",
+                31,
+            ),
+            (
+                "web/src/client.ts::HttpClient::callers",
+                "endpoint:http:POST:/api/missing",
+                Relation::CallsEndpoint,
+                Confidence::Extracted,
+                "web/src/client.ts",
+                61,
+            ),
+            (
+                "crates/api/tests/it.rs::probe",
+                "endpoint:http:GET:/api/view/arch",
+                Relation::CallsEndpoint,
+                Confidence::Extracted,
+                "crates/api/tests/it.rs",
+                6,
+            ),
+            (
+                "endpoint:http:GET:/api/view/arch",
+                "crates/api/src/api.rs::Bridge::api",
+                Relation::HandledBy,
+                Confidence::Extracted,
+                "crates/api/src/api.rs",
+                11,
+            ),
+            (
+                "endpoint:mcp:query_contracts",
+                "crates/mcp/src/tools.rs::query_contracts_tool",
+                Relation::HandledBy,
+                Confidence::Inferred,
+                "crates/mcp/src/tools.rs",
+                51,
+            ),
+        ] {
+            graph.add_edge(Edge {
+                src: src.into(),
+                dst: dst.into(),
+                relation,
+                confidence,
+                file: Some(file.into()),
+                line,
+            });
+        }
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let graph_file = GraphFile::from_parts(&graph, &display_path(&root), Vec::new());
+        let manifest = IndexManifest::new(&root, "rust");
+        let bridge = Bridge::from_parts(graph_file, manifest, None).unwrap();
+        (dir, bridge)
+    }
+
+    /// 数据模型夹具:多域共写、单域持有、只读、隐式表与外键链。
+    fn data_fixture() -> (TempDir, Bridge) {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "db/migrations/001_init.sql",
+            "crates/orders/src/repo.rs",
+            "crates/billing/src/sync.rs",
+            "crates/reporting/src/report.rs",
+            "crates/auth/src/session.rs",
+            "web/src/api/client.ts",
+        ] {
+            let path = dir.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "-- fixture\n").unwrap();
+        }
+        let mut graph = Graph::new();
+        for (id, label, file, line, signature) in [
+            (
+                "table:orders",
+                "orders",
+                "db/migrations/001_init.sql",
+                3,
+                Some("id: bigint PK, user_id: bigint FK"),
+            ),
+            (
+                "table:order_items",
+                "order_items",
+                "db/migrations/001_init.sql",
+                20,
+                Some("id: bigint PK, order_id: bigint FK"),
+            ),
+            (
+                "table:users",
+                "users",
+                "db/migrations/001_init.sql",
+                10,
+                Some("id: bigint PK, email: text"),
+            ),
+            (
+                "table:audit_log",
+                "audit_log",
+                "db/migrations/002_audit.sql",
+                4,
+                Some("id: bigint PK"),
+            ),
+            (
+                "table:legacy_events",
+                "legacy_events",
+                "web/src/api/client.ts",
+                20,
+                Some("implicit_table"),
+            ),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind: NodeKind::DbTable,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: signature.map(str::to_string),
+                language: None,
+            });
+        }
+        for (id, label, file, line) in [
+            (
+                "crates/orders/src/repo.rs::create",
+                "create",
+                "crates/orders/src/repo.rs",
+                12,
+            ),
+            (
+                "crates/orders/src/repo.rs::add_item",
+                "add_item",
+                "crates/orders/src/repo.rs",
+                25,
+            ),
+            (
+                "crates/billing/src/sync.rs::sync",
+                "sync",
+                "crates/billing/src/sync.rs",
+                30,
+            ),
+            (
+                "crates/reporting/src/report.rs::totals",
+                "totals",
+                "crates/reporting/src/report.rs",
+                40,
+            ),
+            (
+                "crates/auth/src/session.rs::load",
+                "load",
+                "crates/auth/src/session.rs",
+                5,
+            ),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind: NodeKind::Function,
+                file: file.into(),
+                line,
+                end_line: line + 2,
+                signature: Some(format!("fn {label}()")),
+                language: Some("rust".into()),
+            });
+        }
+        for (src, dst, relation, file, line) in [
+            (
+                "crates/orders/src/repo.rs::create",
+                "table:orders",
+                Relation::WritesTable,
+                "crates/orders/src/repo.rs",
+                13,
+            ),
+            (
+                "crates/billing/src/sync.rs::sync",
+                "table:orders",
+                Relation::WritesTable,
+                "crates/billing/src/sync.rs",
+                31,
+            ),
+            (
+                "crates/reporting/src/report.rs::totals",
+                "table:orders",
+                Relation::ReadsTable,
+                "crates/reporting/src/report.rs",
+                41,
+            ),
+            (
+                "crates/orders/src/repo.rs::add_item",
+                "table:order_items",
+                Relation::WritesTable,
+                "crates/orders/src/repo.rs",
+                26,
+            ),
+            (
+                "crates/auth/src/session.rs::load",
+                "table:users",
+                Relation::ReadsTable,
+                "crates/auth/src/session.rs",
+                6,
+            ),
+            (
+                "crates/reporting/src/report.rs::totals",
+                "table:audit_log",
+                Relation::ReadsTable,
+                "crates/reporting/src/report.rs",
+                42,
+            ),
+            (
+                "crates/orders/src/repo.rs::create",
+                "table:legacy_events",
+                Relation::WritesTable,
+                "crates/orders/src/repo.rs",
+                14,
+            ),
+            (
+                "crates/reporting/src/report.rs::totals",
+                "table:legacy_events",
+                Relation::WritesTable,
+                "crates/reporting/src/report.rs",
+                43,
+            ),
+            (
+                "table:order_items",
+                "table:orders",
+                Relation::ForeignKey,
+                "db/migrations/001_init.sql",
+                24,
+            ),
+            (
+                "table:orders",
+                "table:users",
+                Relation::ForeignKey,
+                "db/migrations/001_init.sql",
+                7,
+            ),
+        ] {
+            graph.add_edge(Edge {
+                src: src.into(),
+                dst: dst.into(),
+                relation,
+                confidence: Confidence::Extracted,
+                file: Some(file.into()),
+                line,
+            });
+        }
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let graph_file = GraphFile::from_parts(&graph, &display_path(&root), Vec::new());
+        let manifest = IndexManifest::new(&root, "rust");
+        let bridge = Bridge::from_parts(graph_file, manifest, None).unwrap();
+        (dir, bridge)
+    }
+
+    #[test]
+    fn data_api_serves_ownership_and_erd_projections() {
+        let (_dir, bridge) = data_fixture();
+        let server = bridge.spawn(0).unwrap();
+        let address = server.local_addr();
+
+        let (status, all) = request(address, "GET", "/api/view/data", "");
+        assert_eq!(status, 200, "{all}");
+        assert_eq!(all["mode"], "ownership");
+        assert_eq!(all["erd_hops"], 1);
+        assert_eq!(all["summary"]["total_tables"], 5);
+        assert_eq!(all["summary"]["shared_write_count"], 2);
+        assert_eq!(all["summary"]["implicit_count"], 1);
+        assert_eq!(all["summary"]["single_owner_count"], 1);
+        assert_eq!(all["summary"]["read_only_count"], 2);
+        assert_eq!(all["summary"]["foreign_key_count"], 2);
+        assert_eq!(all["total_count"], 5);
+        assert_eq!(all["truncated"], false);
+        let ids: Vec<&str> = all["tables"]
+            .as_array()
+            .map(|tables| {
+                tables
+                    .iter()
+                    .filter_map(|table| table["id"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            ids,
+            vec![
+                "table:orders",
+                "table:legacy_events",
+                "table:order_items",
+                "table:users",
+                "table:audit_log",
+            ],
+            "风险优先 + 中心度 + ID,稳定可复现"
+        );
+        assert_eq!(all["tables"][0]["ownership_status"], "shared_write");
+        assert_eq!(all["tables"][1]["ownership_status"], "implicit_only");
+        assert_eq!(all["tables"][1]["is_shared_write"], true);
+        assert_eq!(all["tables"][1]["signature"], "implicit_table");
+        assert!(all["tables"][1].get("columns_summary").is_none());
+        assert_eq!(
+            all["tables"][0]["columns_summary"],
+            "id: bigint PK, user_id: bigint FK"
+        );
+        assert_eq!(all["tables"][0]["file"], "db/migrations/001_init.sql");
+        assert_eq!(all["tables"][0]["line"], 3);
+        assert_eq!(
+            all["tables"][0]["writer_groups"],
+            serde_json::json!(["crates/billing", "crates/orders"])
+        );
+        // 读/写参与方与容器来自真实边。
+        assert_eq!(all["parties"][0]["side"], "reader");
+        assert_eq!(all["parties"][0]["site_line"], 6);
+        let containers: Vec<&str> = all["containers"]
+            .as_array()
+            .map(|containers| {
+                containers
+                    .iter()
+                    .filter_map(|container| container["path"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            containers,
+            vec![
+                "crates/auth",
+                "crates/billing",
+                "crates/orders",
+                "crates/reporting"
+            ]
+        );
+        let write = all["edges"]
+            .as_array()
+            .and_then(|edges| {
+                edges.iter().find(|edge| {
+                    edge["relation"] == "writes_table"
+                        && edge["src"] == "crates/billing/src/sync.rs::sync"
+                })
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(write["dst"], "table:orders");
+        assert_eq!(write["line"], 31);
+        assert_eq!(write["file"], "crates/billing/src/sync.rs");
+
+        // 局部 ERD:焦点 users 的 2 跳切片,只出外键边。
+        let (status, erd) = request(
+            address,
+            "GET",
+            "/api/view/data?mode=erd&focus_table=users&erd_hops=2",
+            "",
+        );
+        assert_eq!(status, 200, "{erd}");
+        assert_eq!(erd["mode"], "erd");
+        assert_eq!(erd["focus_table"], "table:users");
+        assert_eq!(erd["erd_hops"], 2);
+        let ids: Vec<&str> = erd["tables"]
+            .as_array()
+            .map(|tables| {
+                tables
+                    .iter()
+                    .filter_map(|table| table["id"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            ids,
+            vec!["table:users", "table:orders", "table:order_items"]
+        );
+        assert_eq!(erd["tables"][0]["hop"], 0);
+        assert_eq!(erd["tables"][2]["hop"], 2);
+        assert_eq!(erd["parties"].as_array().map(Vec::len), Some(0));
+        assert_eq!(erd["edges"].as_array().map(Vec::len), Some(2));
+        assert!(
+            erd["edges"]
+                .as_array()
+                .is_some_and(|edges| edges.iter().all(|edge| edge["relation"] == "foreign_key"))
+        );
+        // 未指定焦点时自动选共写且中心度最高的表。
+        let (status, auto) = request(address, "GET", "/api/view/data?mode=erd", "");
+        assert_eq!(status, 200);
+        assert_eq!(auto["focus_table"], "table:orders");
+
+        // 过滤参数:scope / shared_writes_only / hide_tests 走统一口径。
+        let (status, scoped) = request(address, "GET", "/api/view/data?scope=crates/auth", "");
+        assert_eq!(status, 200);
+        assert_eq!(scoped["summary"]["total_tables"], 1);
+        assert_eq!(scoped["tables"][0]["id"], "table:users");
+        let (status, shared) = request(address, "GET", "/api/view/data?shared_writes_only=1", "");
+        assert_eq!(status, 200);
+        assert_eq!(shared["summary"]["total_tables"], 2);
+        assert_eq!(shared["tables"][1]["id"], "table:legacy_events");
+
+        // 焦点不存在:200 + hints(不是任意跳转,也不是 400)。
+        let (status, missing) = request(
+            address,
+            "GET",
+            "/api/view/data?mode=erd&focus_table=table:ghosts",
+            "",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(missing["tables"].as_array().map(Vec::len), Some(0));
+        assert!(
+            missing["hints"][0]
+                .as_str()
+                .is_some_and(|hint| hint.contains("不在索引里")),
+            "{missing}"
+        );
+
+        // limit 收敛到 10..=200:5 张表不会被 limit=1 截断,但 total_count 仍是完整口径。
+        let (status, clamped) = request(address, "GET", "/api/view/data?limit=1", "");
+        assert_eq!(status, 200);
+        assert_eq!(clamped["total_count"], 5);
+        assert_eq!(clamped["truncated"], false);
+        assert_eq!(clamped["tables"].as_array().map(Vec::len), Some(5));
+
+        // 参数错误明确报 400,只读路由不接受写方法。
+        for path in [
+            "/api/view/data?mode=graph",
+            "/api/view/data?limit=abc",
+            "/api/view/data?erd_hops=abc",
+        ] {
+            let (status, value) = request(address, "GET", path, "");
+            assert_eq!(status, 400, "{path} 应报 400: {value}");
+        }
+        let (status, _) = request(address, "POST", "/api/view/data", "{\"mode\":\"erd\"}");
+        assert_eq!(status, 404);
     }
 
     #[test]

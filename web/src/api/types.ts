@@ -7,10 +7,43 @@ export type Relation =
   | "implements"
   | "inherits"
   | "uses"
-  | "defines";
+  | "defines"
+  | "calls_endpoint"
+  | "handled_by"
+  | "reads_table"
+  | "writes_table"
+  | "foreign_key";
+
+/** 节点种类；契约视图的参与方节点使用与 Rust `NodeKind` 相同的序列化值。 */
+export type NodeKind =
+  | "file"
+  | "module"
+  | "function"
+  | "method"
+  | "struct"
+  | "enum"
+  | "trait"
+  | "impl"
+  | "type_alias"
+  | "const"
+  | "static"
+  | "macro"
+  | "api_endpoint"
+  | "db_table"
+  | "unknown";
 
 export type Confidence = "EXTRACTED" | "INFERRED";
-export type ViewKind = "architecture" | "flow" | "domain" | "butterfly" | "path" | "dsm" | "treemap";
+/** URL 中的扁平 `v=` 值；大类导航只做 UI 分组，不改这里的语义。 */
+export type ViewKind =
+  | "architecture"
+  | "dsm"
+  | "treemap"
+  | "flow"
+  | "butterfly"
+  | "path"
+  | "domain"
+  | "contracts"
+  | "data_model";
 export type ContextSide = "inbound" | "focus" | "outbound";
 
 export interface GraphNode {
@@ -309,6 +342,8 @@ export interface DsmView {
   cells: DsmCell[];
   cycle_blocks: { scc_id: number; start: number; end: number; items: string[] }[];
   truncated: boolean;
+  /** 截断前的分组/文件总数；truncated 时工具栏据此写出「已显示 N / 总数」。 */
+  total_items: number;
 }
 
 export interface TreemapNode {
@@ -330,6 +365,225 @@ export interface TreemapView {
   total_files: number;
   total_loc: number;
   truncated: boolean;
+}
+
+/** 契约协议；与 Rust `ContractProtocol` 的 `snake_case` 序列化一致。 */
+export type ContractProtocol = "http" | "rpc" | "mcp";
+
+/** 契约健康态；与 Rust `ContractHealth` 的 `snake_case` 序列化一致。 */
+export type ContractHealth = "connected" | "dangling_client" | "orphan_server";
+
+/** 连线的两侧：发起调用还是处理请求。 */
+export type ContractSide = "client" | "server";
+
+/**
+ * 契约视图查询参数。
+ *
+ * 扁平字段对应 Bridge 的 `GET /api/view/contracts` 查询串；WASM 侧会把它们组装成
+ * core `ContractOptions` 的 `{ filters, protocols, health, scope, path_prefix, limit }`。
+ */
+export interface ContractParams extends ViewFilters {
+  protocols: ContractProtocol[];
+  health: ContractHealth[];
+  scope: string | null;
+  path_prefix: string | null;
+  limit: number;
+}
+
+/** 契约健康度汇总（过滤后、限量前口径）。 */
+export interface ContractSummary {
+  total_endpoints: number;
+  connected_count: number;
+  dangling_client_count: number;
+  orphan_server_count: number;
+}
+
+/** 调用方/处理方模块复合容器。 */
+export interface ContractContainer {
+  id: string;
+  label: string;
+  path: string;
+  endpoint_count: number;
+  party_count: number;
+}
+
+/** 一张契约端点卡片。 */
+export interface ContractEndpointCard {
+  id: string;
+  protocol: ContractProtocol;
+  method?: string;
+  path: string;
+  label: string;
+  health: ContractHealth;
+  file: string;
+  line: number;
+  signature?: string;
+  caller_count: number;
+  handler_count: number;
+}
+
+/** 参与连线的调用方/处理方符号节点（跨端点去重）。 */
+export interface ContractPartyNode {
+  side: ContractSide;
+  container_id: string;
+  id: string;
+  label: string;
+  kind: NodeKind;
+  file: string;
+  line: number;
+}
+
+/** 一条契约边；`file:line` 是调用处或路由绑定处的真实证据。 */
+export interface ContractEdge {
+  src: string;
+  dst: string;
+  relation: Relation;
+  confidence: Confidence;
+  file?: string;
+  line: number;
+}
+
+/** Rust `ContractsView` 的完整投影。 */
+export interface ContractsView {
+  summary: ContractSummary;
+  client_groups: ContractContainer[];
+  server_groups: ContractContainer[];
+  endpoints: ContractEndpointCard[];
+  parties: ContractPartyNode[];
+  edges: ContractEdge[];
+  truncated: boolean;
+  total_count: number;
+}
+
+/** 数据模型视图模式；与 Rust `DataViewMode` 的 `snake_case` 序列化一致。 */
+export type DataViewMode = "ownership" | "erd";
+
+/**
+ * 一张表的所有权结论；与 Rust `TableOwnershipStatus` 一致。
+ *
+ * 优先级：`implicit_only` > `shared_write` > `single_owner` > `read_only`。
+ * 隐式表同时被多域共写时状态是 `implicit_only`，但 `DataTableNode.is_shared_write`
+ * 仍为真、`writer_groups` 仍完整 —— 两个风险必须同屏，不能因枚举优先级丢一个。
+ */
+export type TableOwnershipStatus =
+  | "single_owner"
+  | "read_only"
+  | "shared_write"
+  | "implicit_only";
+
+/** 读/写方所在的一侧。 */
+export type DataPartySide = "reader" | "writer";
+
+/**
+ * 数据模型查询参数。
+ *
+ * 扁平字段对应 Bridge 的 `GET /api/view/data` 查询串；WASM 侧把它们组装成
+ * core `DataModelOptions` 的 `{ filters, mode, focus_table, scope, shared_writes_only,
+ * erd_hops, limit }`。
+ */
+export interface DataModelParams extends ViewFilters {
+  mode: DataViewMode;
+  /** 焦点表（`table:orders` 或 `orders`）；Erd 未指定时由 core 确定性自动选。 */
+  focus_table: string | null;
+  /** 作用域前缀（匹配表定义位置或读/写方位置）。 */
+  scope: string | null;
+  /** 只保留被 2 个及以上顶层分组共写的表。 */
+  shared_writes_only: boolean;
+  /** Erd 外键展开跳数（core 收敛到 1..=2，默认 1）。 */
+  erd_hops: number;
+  /** 表节点预算（core 收敛到 10..=200，默认 80）。 */
+  limit: number;
+}
+
+/** 数据模型汇总（过滤后、限量前口径）。 */
+export interface DataModelSummary {
+  total_tables: number;
+  shared_write_count: number;
+  implicit_count: number;
+  single_owner_count: number;
+  read_only_count: number;
+  foreign_key_count: number;
+}
+
+/** 业务模块复合容器（由真实读/写参与方按顶层分组聚合）。 */
+export interface DataContainer {
+  id: string;
+  label: string;
+  path: string;
+  table_count: number;
+  read_table_count: number;
+  write_table_count: number;
+  shared_write_count: number;
+  party_count: number;
+}
+
+/** 一张数据表卡片。 */
+export interface DataTableNode {
+  id: string;
+  /** 规范化后的物理表名。 */
+  label: string;
+  ownership_status: TableOwnershipStatus;
+  /** 表定义（隐式表为占位物化处）所在文件。 */
+  file: string;
+  line: number;
+  /** 节点签名；隐式表保留 `implicit_table`。 */
+  signature?: string;
+  /** 列摘要；隐式表没有真实 DDL，因此缺省。 */
+  columns_summary?: string;
+  /** 代码里有读写但仓库无 DDL/ORM 定义。 */
+  is_implicit: boolean;
+  /** 是否被多个顶层分组共写（隐式表也保留这条风险）。 */
+  is_shared_write: boolean;
+  read_count: number;
+  write_count: number;
+  writer_groups: string[];
+  reader_groups: string[];
+  foreign_key_out_count: number;
+  foreign_key_in_count: number;
+  degree: number;
+  /** 与 ERD 焦点的外键跳数；非 ERD 或焦点自身为 0。 */
+  hop: number;
+  container_id: string;
+  group: string;
+}
+
+/** 参与连线的读/写方节点（跨表去重）。 */
+export interface DataPartyNode {
+  side: DataPartySide;
+  container_id: string;
+  id: string;
+  label: string;
+  kind: NodeKind;
+  file: string;
+  line: number;
+  /** 读/写发生处的行号（边位置），与合作方定义行可能不同。 */
+  site_line: number;
+}
+
+/** 一条表关系边；`file:line` 是读/写处或外键定义处的真实证据。 */
+export interface DataModelEdge {
+  src: string;
+  dst: string;
+  relation: Relation;
+  confidence: Confidence;
+  file?: string;
+  line: number;
+}
+
+/** Rust `DataModelView` 的完整投影。 */
+export interface DataModelView {
+  mode: DataViewMode;
+  scope?: string;
+  focus_table?: string;
+  erd_hops: number;
+  summary: DataModelSummary;
+  containers: DataContainer[];
+  tables: DataTableNode[];
+  parties: DataPartyNode[];
+  edges: DataModelEdge[];
+  truncated: boolean;
+  total_count: number;
+  hints: string[];
 }
 
 export interface Coverage {
@@ -435,6 +689,10 @@ export interface DataClient {
   path(params: PathParams): Promise<PathSubgraph>;
   dsm(params: DsmParams): Promise<DsmView>;
   treemap(params: ViewFilters): Promise<TreemapView>;
+  /** 接口契约与跨端通信图；HTTP 与 WASM 都走同一份 `ContractOptions` 口径。 */
+  contracts(params: ContractParams): Promise<ContractsView>;
+  /** 数据表读写所有权与局部聚合 ERD；两种传输走同一份 `DataModelOptions` 口径。 */
+  dataModel(params: DataModelParams): Promise<DataModelView>;
   audit(): Promise<AuditOverlay>;
   impact(targets: string[], depth: number, limit: number): Promise<ImpactOverlay>;
   gitDiff(): Promise<GitDiff>;

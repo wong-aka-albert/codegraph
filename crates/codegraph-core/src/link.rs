@@ -1,7 +1,7 @@
 //! 链接阶段:把解析器留下的未解析引用落成 `INFERRED` 边。
 //!
 //! 本文件包含:
-//! - [`LinkStats`] —解析结果计数(落边 / 多义丢弃 / 无候选);
+//! - [`LinkStats`] —解析结果计数(落边 / 多义丢弃 / 无候选 / 占位物化);
 //! - [`Linker`] —按名字索引候选节点,单条引用的解析;
 //! - [`link_into`] —批量解析入口,把 [`UnresolvedRef`] 变成带 `INFERRED` 的边。
 //!
@@ -11,12 +11,18 @@
 //! 3. 用调用方文件 `imports` 边指向的文件收窄候选;
 //! 4. 仍然多义 → **丢弃并计数**,绝不按"第一个匹配"或"度数最高"猜。
 //!
+//! 跨端规范引用(`endpoint:` / `table:`)走另一条通道:按**完整 ID 精确汇合**,
+//! 不受语言隔离限制;图里还没有定义时由本模块确定性物化占位节点,保证
+//! `Graph::validate()` 零悬空边、契约漂移与隐式表都能被看见。
+//!
 //! 本模块不知道任何语言语法:它只认"名字 + 限定路径 + 文件级导入"这三样东西,
 //! 语言相关性留在各语言解析器里。
 
 use std::collections::HashMap;
 
-use crate::extract::UnresolvedRef;
+use crate::extract::{
+    UnresolvedRef, canonical_node, canonical_placeholder_signature, canonical_ref_kind,
+};
 use crate::graph::{Graph, NodeId, NodeKind, Relation, same_scope};
 
 /// 链接结果计数。
@@ -28,6 +34,8 @@ pub struct LinkStats {
     pub ambiguous: usize,
     /// 没有任何候选被丢弃的引用数。
     pub missing: usize,
+    /// 为缺失的规范目标物化占位节点的次数(契约漂移 + 隐式表)。
+    pub materialized: usize,
 }
 
 impl LinkStats {
@@ -67,7 +75,9 @@ impl Linker {
         let mut by_label: HashMap<String, Vec<Candidate>> = HashMap::new();
         let mut file_languages: HashMap<String, Option<String>> = HashMap::new();
         for node in graph.nodes() {
-            if node.kind == NodeKind::File {
+            // 文件不是候选;规范中间节点按完整 ID 精确汇合,不进名字表,
+            // 否则一个 `endpoint:http:GET:/x` 的展示名会污染同名候选。
+            if node.kind == NodeKind::File || node.kind.is_canonical() {
                 continue;
             }
             if node.language.is_some() {
@@ -198,6 +208,10 @@ impl Linker {
 /// 批量解析:把引用落成边并加入图。
 ///
 /// 端点不存在的引用(例如引用了没被索引的文件)计为 `missing`,不入图。
+///
+/// 跨端规范引用(`calls_endpoint`/`reads_table`/`writes_table`/`foreign_key` 且目标
+/// 是 `endpoint:`/`table:` 完整 ID)按 ID 精确汇合、跳过语言隔离;图里还没有该节点时
+/// 现场物化占位节点(`unresolved_endpoint`/`implicit_table`)再落边。
 pub fn link_into(graph: &mut Graph, references: &[UnresolvedRef]) -> LinkStats {
     let linker = Linker::new(graph);
     let mut stats = LinkStats::default();
@@ -206,13 +220,69 @@ pub fn link_into(graph: &mut Graph, references: &[UnresolvedRef]) -> LinkStats {
             stats.missing += 1;
             continue;
         }
-        if let Some(dst) = linker.resolve(graph, reference, &mut stats)
+        let resolved = match canonical_reference_kind(reference) {
+            Some(kind) => resolve_canonical(graph, kind, reference, &mut stats),
+            None => linker.resolve(graph, reference, &mut stats),
+        };
+        if let Some(dst) = resolved
             && dst != reference.src
         {
             graph.add_edge(reference.into_edge(dst));
         }
     }
     stats
+}
+
+/// 这条引用是否指向规范中间节点(端点/表);是则返回目标节点种类。
+///
+/// 只有 5 种跨端关系走这条通道:`handled_by` 的目标是处理函数,按普通符号解析。
+fn canonical_reference_kind(reference: &UnresolvedRef) -> Option<NodeKind> {
+    match reference.relation {
+        Relation::CallsEndpoint
+        | Relation::ReadsTable
+        | Relation::WritesTable
+        | Relation::ForeignKey => canonical_ref_kind(&reference.name),
+        _ => None,
+    }
+}
+
+/// 规范引用解析:已有定义直接落边,缺定义则确定性物化占位节点。
+///
+/// 占位节点的 `file:line` 取**引用发生处**,`signature` 标记缺失原因,`language` 为空
+/// (语言无关)。后写入的同 ID 节点(真正的定义方)会覆盖占位,因此增量重建后占位会
+/// 自然消失。
+fn resolve_canonical(
+    graph: &mut Graph,
+    kind: NodeKind,
+    reference: &UnresolvedRef,
+    stats: &mut LinkStats,
+) -> Option<NodeId> {
+    let id = reference.name.as_str();
+    if let Some(existing) = graph.node(id) {
+        if existing.kind != kind {
+            // 同一 ID 被别种节点占用(外部导入图的脏数据):宁可不连。
+            stats.ambiguous += 1;
+            return None;
+        }
+        stats.resolved += 1;
+        return Some(id.to_string());
+    }
+    // 占位节点的 `file:line` 取引用发生处,签名标记缺失原因;ID 派生不出展示名说明
+    // 引用本身是坏数据,按"无候选"丢弃,不造无从核实的节点。
+    let Some(node) = canonical_node(
+        kind,
+        id,
+        &reference.file,
+        reference.line,
+        canonical_placeholder_signature(kind),
+    ) else {
+        stats.missing += 1;
+        return None;
+    };
+    graph.add_node(node);
+    stats.resolved += 1;
+    stats.materialized += 1;
+    Some(id.to_string())
 }
 
 /// 两个符号是否可能有关系:语言不同就不可能(跨语言 FFI 不建模)。
@@ -252,6 +322,16 @@ fn accepts(relation: Relation, kind: NodeKind, qualified: bool) -> bool {
             NodeKind::Struct | NodeKind::Enum | NodeKind::Trait | NodeKind::TypeAlias
         ),
         Relation::Implements | Relation::Inherits => kind == NodeKind::Trait,
+        // 跨端中间节点只能按完整 ID 汇合(见 `canonical_reference_kind`),
+        // 按名字解析到这里说明解析器给错了目标,丢弃而不是连到同名符号。
+        Relation::CallsEndpoint
+        | Relation::ReadsTable
+        | Relation::WritesTable
+        | Relation::ForeignKey => kind.is_canonical(),
+        // 端点 → 处理方:处理函数可能是自由函数,也常是方法(`Bridge::api`),
+        // 解析器只知道绑定名,所以两种都接受;多义仍由候选唯一性挡住。
+        // 处理方是**文件**时请直接产出 `handled_by` 边(文件节点不在名字候选表里)。
+        Relation::HandledBy => matches!(kind, NodeKind::Function | NodeKind::Method),
         _ => true,
     }
 }
@@ -932,5 +1012,467 @@ mod tests {
             1,
             "多义重试不能新增猜测边"
         );
+    }
+
+    // ---- 跨端规范引用 -----------------------------------------------------
+
+    /// 一条跨端规范引用(客户端 → 端点 / 函数 → 表)。
+    fn canonical_ref(
+        src: &str,
+        relation: Relation,
+        name: &str,
+        file: &str,
+        line: u32,
+    ) -> UnresolvedRef {
+        UnresolvedRef {
+            src: src.to_string(),
+            relation,
+            name: name.to_string(),
+            qualifier: String::new(),
+            file: file.to_string(),
+            line,
+        }
+    }
+
+    fn endpoint_node(id: &str, file: &str, line: u32, language: &str) -> Node {
+        Node {
+            id: id.to_string(),
+            label: crate::extract::endpoint_label_from_id(id).unwrap_or_else(|| id.to_string()),
+            kind: NodeKind::ApiEndpoint,
+            file: file.to_string(),
+            line,
+            end_line: line,
+            signature: Some("GET handler".into()),
+            language: Some(language.to_string()),
+        }
+    }
+
+    #[test]
+    fn calls_endpoint_crosses_language_isolation() {
+        // 前端 TS 调 Rust 后端:语言隔离必须让路给完整 ID 汇合。
+        let mut graph = Graph::new();
+        graph.add_node(Node::file("web/src/api/client.ts"));
+        graph.add_node(Node::file("crates/server/src/api.rs"));
+        graph.add_node(symbol_in(
+            "web/src/api/client.ts::HttpClient::arch",
+            NodeKind::Method,
+            "web/src/api/client.ts",
+            12,
+            "typescript",
+        ));
+        graph.add_node(endpoint_node(
+            "endpoint:http:GET:/api/view/arch",
+            "crates/server/src/api.rs",
+            40,
+            "rust",
+        ));
+        let reference = canonical_ref(
+            "web/src/api/client.ts::HttpClient::arch",
+            Relation::CallsEndpoint,
+            "endpoint:http:GET:/api/view/arch",
+            "web/src/api/client.ts",
+            12,
+        );
+        let stats = link_into(&mut graph, &[reference]);
+
+        assert_eq!(
+            stats,
+            LinkStats {
+                resolved: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(stats.materialized, 0, "已有定义就用定义,不物化占位");
+        let edge = graph
+            .out_edges("web/src/api/client.ts::HttpClient::arch")
+            .find(|edge| edge.relation == Relation::CallsEndpoint)
+            .expect("跨端调用边");
+        assert_eq!(edge.dst, "endpoint:http:GET:/api/view/arch");
+        assert_eq!(edge.confidence, Confidence::Inferred);
+        assert_eq!(edge.file.as_deref(), Some("web/src/api/client.ts"));
+        assert_eq!(edge.line, 12);
+        assert!(graph.validate().is_empty(), "占位/定义必须闭合");
+    }
+
+    #[test]
+    fn missing_endpoint_is_materialized_as_contract_drift() {
+        let mut graph = Graph::new();
+        graph.add_node(Node::file("web/src/api/client.ts"));
+        graph.add_node(symbol_in(
+            "web/src/api/client.ts::HttpClient::arch",
+            NodeKind::Method,
+            "web/src/api/client.ts",
+            12,
+            "typescript",
+        ));
+        let reference = canonical_ref(
+            "web/src/api/client.ts::HttpClient::arch",
+            Relation::CallsEndpoint,
+            "endpoint:http:GET:/api/view/arch",
+            "web/src/api/client.ts",
+            12,
+        );
+        let stats = link_into(&mut graph, &[reference]);
+
+        assert_eq!(stats.resolved, 1);
+        assert_eq!(stats.materialized, 1);
+        let placeholder = graph
+            .node("endpoint:http:GET:/api/view/arch")
+            .expect("缺定义要物化占位");
+        assert_eq!(placeholder.kind, NodeKind::ApiEndpoint);
+        assert_eq!(
+            placeholder.signature.as_deref(),
+            Some("unresolved_endpoint")
+        );
+        assert_eq!(placeholder.label, "GET /api/view/arch");
+        assert_eq!(placeholder.file, "web/src/api/client.ts");
+        assert_eq!(placeholder.line, 12);
+        assert_eq!(placeholder.language, None, "规范节点语言无关");
+        assert!(graph.validate().is_empty(), "占位节点必须闭合悬空边");
+    }
+
+    #[test]
+    fn missing_table_is_materialized_as_implicit_table() {
+        let mut graph = Graph::new();
+        graph.add_node(Node::file("src/repo.rs"));
+        graph.add_node(symbol(
+            "src/repo.rs::load_orders",
+            NodeKind::Function,
+            "src/repo.rs",
+            8,
+        ));
+        let references = [
+            canonical_ref(
+                "src/repo.rs::load_orders",
+                Relation::ReadsTable,
+                "table:orders",
+                "src/repo.rs",
+                9,
+            ),
+            canonical_ref(
+                "src/repo.rs::load_orders",
+                Relation::WritesTable,
+                "table:orders",
+                "src/repo.rs",
+                10,
+            ),
+        ];
+        let stats = link_into(&mut graph, &references);
+
+        assert_eq!(stats.resolved, 2);
+        assert_eq!(stats.materialized, 1, "同一张表只物化一次");
+        let table = graph.node("table:orders").expect("隐式表占位");
+        assert_eq!(table.kind, NodeKind::DbTable);
+        assert_eq!(table.signature.as_deref(), Some("implicit_table"));
+        assert_eq!(table.label, "orders");
+        let relations: Vec<Relation> = graph
+            .out_edges("src/repo.rs::load_orders")
+            .map(|edge| edge.relation)
+            .collect();
+        assert_eq!(relations, [Relation::ReadsTable, Relation::WritesTable]);
+        assert!(graph.validate().is_empty());
+    }
+
+    #[test]
+    fn real_definition_replaces_placeholder_on_rebuild() {
+        // 第一次索引:只有调用方 → 占位。
+        let mut first = Graph::new();
+        first.add_node(symbol_in(
+            "web/src/api/client.ts::HttpClient::arch",
+            NodeKind::Method,
+            "web/src/api/client.ts",
+            12,
+            "typescript",
+        ));
+        let reference = canonical_ref(
+            "web/src/api/client.ts::HttpClient::arch",
+            Relation::CallsEndpoint,
+            "endpoint:http:GET:/api/view/arch",
+            "web/src/api/client.ts",
+            12,
+        );
+        link_into(&mut first, std::slice::from_ref(&reference));
+        assert_eq!(
+            first
+                .node("endpoint:http:GET:/api/view/arch")
+                .and_then(|node| node.signature.clone())
+                .as_deref(),
+            Some("unresolved_endpoint")
+        );
+
+        // 第二次索引:后端路由文件进来了,同 ID 定义覆盖占位。
+        let mut second = first.clone();
+        second.add_node(endpoint_node(
+            "endpoint:http:GET:/api/view/arch",
+            "crates/server/src/api.rs",
+            40,
+            "rust",
+        ));
+        let stats = link_into(&mut second, std::slice::from_ref(&reference));
+        assert_eq!(stats.resolved, 1);
+        assert_eq!(stats.materialized, 0);
+        let node = second
+            .node("endpoint:http:GET:/api/view/arch")
+            .expect("定义节点");
+        assert_eq!(node.file, "crates/server/src/api.rs");
+        assert_eq!(node.line, 40);
+        assert_ne!(node.signature.as_deref(), Some("unresolved_endpoint"));
+    }
+
+    #[test]
+    fn removal_of_definition_falls_back_to_placeholder() {
+        // 定义方（后端路由）被删掉后，重建阶段必须重新物化占位，不能留着悬空边。
+        let mut graph = Graph::new();
+        graph.add_node(Node::file("web/src/api/client.ts"));
+        graph.add_node(symbol_in(
+            "web/src/api/client.ts::HttpClient::arch",
+            NodeKind::Method,
+            "web/src/api/client.ts",
+            12,
+            "typescript",
+        ));
+        let reference = canonical_ref(
+            "web/src/api/client.ts::HttpClient::arch",
+            Relation::CallsEndpoint,
+            "endpoint:http:GET:/api/view/arch",
+            "web/src/api/client.ts",
+            12,
+        );
+        let stats = link_into(&mut graph, &[reference]);
+        assert_eq!(stats.materialized, 1);
+        assert_eq!(
+            graph
+                .node("endpoint:http:GET:/api/view/arch")
+                .map(|node| node.kind),
+            Some(NodeKind::ApiEndpoint)
+        );
+        assert!(graph.validate().is_empty());
+    }
+
+    #[test]
+    fn duplicate_canonical_references_share_one_placeholder() {
+        let mut graph = Graph::new();
+        graph.add_node(symbol_in(
+            "web/src/a.ts::a",
+            NodeKind::Function,
+            "web/src/a.ts",
+            3,
+            "typescript",
+        ));
+        graph.add_node(symbol_in(
+            "web/src/b.ts::b",
+            NodeKind::Function,
+            "web/src/b.ts",
+            4,
+            "typescript",
+        ));
+        let id = "endpoint:http:POST:/api/items";
+        let references = [
+            canonical_ref(
+                "web/src/a.ts::a",
+                Relation::CallsEndpoint,
+                id,
+                "web/src/a.ts",
+                5,
+            ),
+            canonical_ref(
+                "web/src/b.ts::b",
+                Relation::CallsEndpoint,
+                id,
+                "web/src/b.ts",
+                6,
+            ),
+            // 完全重复的一条:边靠 Graph 去重,节点不会再物化。
+            canonical_ref(
+                "web/src/a.ts::a",
+                Relation::CallsEndpoint,
+                id,
+                "web/src/a.ts",
+                5,
+            ),
+        ];
+        let stats = link_into(&mut graph, &references);
+
+        assert_eq!(stats.resolved, 3);
+        assert_eq!(stats.materialized, 1);
+        assert_eq!(
+            graph
+                .out_edges("web/src/a.ts::a")
+                .filter(|edge| edge.relation == Relation::CallsEndpoint)
+                .count(),
+            1
+        );
+        assert_eq!(
+            graph
+                .in_edges(id)
+                .filter(|edge| edge.relation == Relation::CallsEndpoint)
+                .count(),
+            2
+        );
+        let placeholder = graph.node(id).expect("占位节点");
+        assert_eq!(placeholder.file, "web/src/a.ts", "先到先得,确定性");
+    }
+
+    #[test]
+    fn canonical_relation_without_id_prefix_is_dropped() {
+        // 关系是跨端的,目标却是裸名字:宁可不连,也不猜。
+        let mut graph = Graph::new();
+        graph.add_node(symbol(
+            "src/a.rs::caller",
+            NodeKind::Function,
+            "src/a.rs",
+            1,
+        ));
+        graph.add_node(symbol(
+            "src/b.rs::helper",
+            NodeKind::Function,
+            "src/b.rs",
+            1,
+        ));
+        let stats = link_into(
+            &mut graph,
+            &[canonical_ref(
+                "src/a.rs::caller",
+                Relation::CallsEndpoint,
+                "helper",
+                "src/a.rs",
+                2,
+            )],
+        );
+        assert_eq!(stats.resolved, 0);
+        assert_eq!(stats.missing, 1);
+        assert_eq!(graph.edge_count(), 0);
+    }
+
+    #[test]
+    fn foreign_key_links_child_to_parent_tables() {
+        let mut graph = Graph::new();
+        graph.add_node(Node {
+            id: "table:orders".into(),
+            label: "orders".into(),
+            kind: NodeKind::DbTable,
+            file: "db/schema.sql".into(),
+            line: 3,
+            end_line: 3,
+            signature: Some("id: bigint PK".into()),
+            language: None,
+        });
+        let reference = canonical_ref(
+            "table:orders",
+            Relation::ForeignKey,
+            "table:users",
+            "db/schema.sql",
+            4,
+        );
+        let stats = link_into(&mut graph, &[reference]);
+
+        assert_eq!(stats.resolved, 1);
+        assert_eq!(stats.materialized, 1, "父表没定义也要物化,便于标记缺失");
+        let edge = graph
+            .out_edges("table:orders")
+            .find(|edge| edge.relation == Relation::ForeignKey)
+            .expect("外键边");
+        assert_eq!(edge.dst, "table:users");
+        // 方向必须单向:父表不反向指向子表,否则 impact 会绕圈。
+        assert_eq!(graph.out_edges("table:users").count(), 0);
+        assert!(graph.validate().is_empty());
+    }
+
+    #[test]
+    fn handled_by_links_endpoint_to_handler() {
+        let mut graph = Graph::new();
+        graph.add_node(Node::file("crates/server/src/api.rs"));
+        graph.add_node(endpoint_node(
+            "endpoint:http:GET:/api/view/arch",
+            "crates/server/src/api.rs",
+            40,
+            "rust",
+        ));
+        graph.add_node(symbol(
+            "crates/server/src/api.rs::Bridge::arch",
+            NodeKind::Method,
+            "crates/server/src/api.rs",
+            120,
+        ));
+        let reference = canonical_ref(
+            "endpoint:http:GET:/api/view/arch",
+            Relation::HandledBy,
+            "arch",
+            "crates/server/src/api.rs",
+            41,
+        );
+        let stats = link_into(&mut graph, &[reference]);
+
+        assert_eq!(stats.resolved, 1);
+        let edge = graph
+            .out_edges("endpoint:http:GET:/api/view/arch")
+            .find(|edge| edge.relation == Relation::HandledBy)
+            .expect("端点 → 处理方");
+        assert_eq!(edge.dst, "crates/server/src/api.rs::Bridge::arch");
+        // 方向反了会让 trace_paths 在前端走不到后端。
+        assert_eq!(
+            graph
+                .out_edges("crates/server/src/api.rs::Bridge::arch")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn canonical_node_kind_conflict_is_not_linked() {
+        let mut graph = Graph::new();
+        graph.add_node(symbol(
+            "src/a.rs::caller",
+            NodeKind::Function,
+            "src/a.rs",
+            1,
+        ));
+        // 同一个 ID 被错误地当成函数节点(外部导入图脏数据):不连。
+        graph.add_node(symbol(
+            "endpoint:http:GET:/api/x",
+            NodeKind::Function,
+            "src/a.rs",
+            9,
+        ));
+        let stats = link_into(
+            &mut graph,
+            &[canonical_ref(
+                "src/a.rs::caller",
+                Relation::CallsEndpoint,
+                "endpoint:http:GET:/api/x",
+                "src/a.rs",
+                2,
+            )],
+        );
+        assert_eq!(stats.resolved, 0);
+        assert_eq!(stats.ambiguous, 1);
+        assert_eq!(graph.edge_count(), 0);
+    }
+
+    #[test]
+    fn malformed_canonical_id_is_dropped_without_materializing() {
+        // `endpoint:http:GET` 派生不出展示名:不连、也不造无从核实的节点。
+        let mut graph = Graph::new();
+        graph.add_node(symbol(
+            "src/a.rs::caller",
+            NodeKind::Function,
+            "src/a.rs",
+            1,
+        ));
+        let stats = link_into(
+            &mut graph,
+            &[canonical_ref(
+                "src/a.rs::caller",
+                Relation::CallsEndpoint,
+                "endpoint:http:GET",
+                "src/a.rs",
+                2,
+            )],
+        );
+        assert_eq!(stats.resolved, 0);
+        assert_eq!(stats.missing, 1);
+        assert_eq!(stats.materialized, 0);
+        assert_eq!(graph.node_count(), 1);
+        assert_eq!(graph.edge_count(), 0);
     }
 }

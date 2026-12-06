@@ -55,6 +55,11 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 
 ## 4. 工具
 
+共 **16 个**工具：`find_symbol`、`callers`、`callees`、`trace_path`、`impact`、`symbol_context`、
+`architecture`、`entry_flow`、`domain_model`、`query_contracts`、`query_tables`、`code_map`、
+`graph_stats`、`import_cycles`、`status`、`refresh`。除 `code_map` 返回文本外，其余都是
+`content[0].text` 里的 JSON。
+
 ### 4.1 `find_symbol`
 
 按符号名/ID/路径查找定义。知道符号名时优先于 `grep`；找任意文本/注释用 `grep`。
@@ -583,6 +588,227 @@ src — 5 files, 30 symbols
 - 角色 `entity/port/adapter/state_enum/alias` 只是视图启发式，不写回图；
 - 旧图完全没有 `has_field` 时自动用类型间 `references` 降级，`fallback=true` 并在 `hints` 提示重索引；
 - 聚合边的 `sample_file/sample_line` 指向一条真实证据；所有节点带定义 `file:line`。
+
+### 4.15 `query_contracts`
+
+查询接口契约与跨端通信：HTTP/RPC/MCP 端点、健康态、调用方与处理方。事实来自图的
+`calls_endpoint`（客户端 → 端点）与 `handled_by`（端点 → 处理方）两条边；端点/处理方
+都带可核实的 `file:line`。
+
+请求：
+
+```json
+{
+  "name": "query_contracts",
+  "arguments": {
+    "path_prefix": "/api/",
+    "limit": 40,
+    "hide_tests": true
+  }
+}
+```
+
+响应（`content[0].text` 是**单行紧凑 JSON**）：
+
+```json
+{
+  "summary": {
+    "total_endpoints": 4,
+    "connected_count": 1,
+    "dangling_client_count": 1,
+    "orphan_server_count": 2
+  },
+  "endpoints": [
+    {
+      "id": "endpoint:http:GET:/api/view/arch",
+      "protocol": "http",
+      "label": "GET /api/view/arch",
+      "health": "connected",
+      "file": "crates/codegraph-viz-server/src/api.rs",
+      "line": 10,
+      "caller_count": 1,
+      "handler_count": 1,
+      "callers": [
+        {
+          "id": "web/src/api/client.ts::HttpBridgeClient::arch",
+          "label": "arch",
+          "kind": "method",
+          "file": "web/src/api/client.ts",
+          "line": 30
+        }
+      ],
+      "handlers": [
+        {
+          "id": "crates/codegraph-viz-server/src/api.rs::Bridge::api",
+          "label": "api",
+          "kind": "method",
+          "file": "crates/codegraph-viz-server/src/api.rs",
+          "line": 12
+        }
+      ]
+    }
+  ],
+  "truncated": false,
+  "hints": []
+}
+```
+
+参数：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `protocol` | 全部 | `http`/`rpc`/`mcp`；字符串或字符串数组（也接受 `"http,mcp"` 这种逗号串）；其它值 → `INVALID_ARGUMENT` |
+| `health` | 全部 | `connected`/`dangling_client`/`orphan_server`；同样支持单值或数组 |
+| `path_prefix` | — | 端点路径或展示名前缀（如 `/api/`） |
+| `scope` | — | 调用方/处理方**或端点定义**所在文件与顶层分组前缀（如 `web`、`crates/codegraph-mcp`） |
+| `limit` | 40 | 端点数；收紧到 10–200 |
+| `hide_tests` | `true` | 过滤测试代码 |
+
+字段与口径：
+
+- `summary`/端点是**过滤后、限量前**的健康汇总口径，所以 `summary.total_endpoints` 可能
+  大于 `endpoints` 长度（此时 `truncated=true`）；
+- 端点按协议（`http`→`rpc`→`mcp`）→ 路径 → ID 稳定排序，截断时先丢什么完全可复现；
+- `health`：有调用方且有处理方 = `connected`；只有调用方 = `dangling_client`（含链接阶段
+  物化的 `unresolved_endpoint` 占位节点，表示路由改名/删除后的残留调用）；没有任何站内调用方
+  = `orphan_server`（端点定义与处理方仍然保留，可能是外部消费端）；
+- `endpoints[].file/line` 是**端点定义**位置；MCP 输出不再单独给 `path`/`method`/`signature`
+  （`label` 已含 `GET /api/...`，完整字段见核心 `ContractsView` 卡片）；RPC/MCP 端点本来
+  也没有 HTTP 方法；
+- `callers[].file/line` 与 `handlers[].file/line` 分别是**调用发生处**与**处理方定义处**，
+  `kind` 是节点种类（`function`/`method`/`file`…）；
+- `caller_count`/`handler_count` 是去重后的完整数量；`callers`/`handlers` 每侧最多列 12 条
+  （超出时 `truncated=true` 并在 `hints` 说明）；
+- 不匹配任何端点时返回 `summary` 全 0 + 明确 `hints`（提示确认索引含路由/HTTP 客户端/
+  `.proto`/MCP 注册，或放宽过滤），不是错误；
+- 本工具**不**返回 `structuredContent` 与 `_meta.ui`：契约图是 Web 视图，MCP Apps 微视图
+  仍只覆盖 `code_map`/`callers`/`callees`/`impact`/`trace_path`（§3.1）。
+
+### 4.16 `query_tables`
+
+查询数据表读写所有权与局部外键邻域。事实来自 `reads_table`/`writes_table`/`foreign_key`
+三条边；表定义来自 `.sql` DDL/迁移、Diesel `table!`、Prisma `model`、SQLAlchemy
+`__tablename__`，代码里有读写但仓库没有定义的会以**隐式表**（占位节点）出现。
+
+请求（全仓所有权清单）：
+
+```json
+{
+  "name": "query_tables",
+  "arguments": { "shared_writes_only": true, "limit": 40 }
+}
+```
+
+请求（单表完整所有权 + 1 跳外键邻域）：
+
+```json
+{
+  "name": "query_tables",
+  "arguments": { "table": "orders" }
+}
+```
+
+响应（`content[0].text` 是**单行紧凑 JSON**；示例为 `table: "orders"` 的单表查询，
+不传 `table` 时形状相同、`tables` 里是所有命中的表）：
+
+```json
+{
+  "summary": { "total_tables": 1, "shared_write_count": 1, "implicit_count": 0 },
+  "tables": [
+    {
+      "id": "table:orders",
+      "label": "orders",
+      "ownership_status": "shared_write",
+      "writer_groups": ["crates/billing", "crates/orders"],
+      "readers": [
+        {
+          "id": "crates/report/src/lib.rs::load_orders",
+          "label": "load_orders",
+          "kind": "function",
+          "file": "crates/report/src/lib.rs",
+          "line": 42
+        }
+      ],
+      "writers": [
+        {
+          "id": "crates/orders/src/store.rs::OrderStore::save",
+          "label": "save",
+          "kind": "method",
+          "file": "crates/orders/src/store.rs",
+          "line": 88
+        },
+        {
+          "id": "crates/billing/src/invoice.rs::persist",
+          "label": "persist",
+          "kind": "function",
+          "file": "crates/billing/src/invoice.rs",
+          "line": 31
+        }
+      ],
+      "foreign_keys": [
+        {
+          "id": "table:users",
+          "label": "users",
+          "direction": "parent",
+          "file": "db/migrations/001_init.sql",
+          "line": 10,
+          "via_file": "db/migrations/001_init.sql",
+          "via_line": 7
+        },
+        {
+          "id": "table:order_items",
+          "label": "order_items",
+          "direction": "child",
+          "file": "db/migrations/001_init.sql",
+          "line": 20,
+          "via_file": "db/migrations/001_init.sql",
+          "via_line": 24
+        }
+      ],
+      "file": "db/migrations/001_init.sql",
+      "line": 15
+    }
+  ],
+  "truncated": false,
+  "hints": []
+}
+```
+
+参数：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `table` | — | 单表查询：`table:orders` 或裸表名 `orders`（大小写/引号等价，内部归一后比较）；附带 1 跳外键邻域 |
+| `scope` | — | 表定义**或读/写方**所在文件与顶层分组前缀 |
+| `shared_writes_only` | `false` | 只看被 2 个及以上顶层业务分组共写的表（隐式表同时共写也算） |
+| `limit` | 40 | 表数；收紧到 10–200 |
+| `hide_tests` | `true` | 过滤测试代码 |
+
+字段与口径：
+
+- `ownership_status` 优先级从严到宽：`implicit_only`（代码有读写、仓库无 DDL/ORM）>
+  `shared_write`（≥2 个顶层分组写入）> `single_owner`（恰好 1 个）> `read_only`（没有写入方；
+  `读 0` 表示连读都没有，即「只有 DDL、业务还没用上」）；
+- 隐式表同时被多域共写时，`ownership_status` 取 `implicit_only`，但 `writer_groups` 仍列全
+  写入分组、`shared_write_count` 也照常计数——两条结论都不丢；
+- `readers`/`writers` 的 `file:line` 是**读/写发生处**（同一定义多处读写时取最靠前的一条）；
+  `kind` 是节点种类；
+- `tables[].file/line` 是表的**定义处**（隐式表取占位物化的引用位置）；`id` 是规范 ID
+  `table:<name>`；
+- `foreign_keys[].direction` 永远相对**本表**：`parent` 表示本表（子表）引用它，
+  `child` 表示它（子表）引用本表；`file/line` 是**对端表**的定义位置，`via_file/via_line`
+  是外键定义（`REFERENCES` 或 `@relation` 所在行）的位置。传了 `table` 时邻域按 1 跳双向展开，
+  所以父表与子表都会出现；
+- `via_line` 对 Prisma 取的是父表物理定义行（`@@map`/`model` 行），不是 `@relation` 字段行
+  ——这是刻意的保守口径（保证目标名一定出现在该行上）；
+- `readers`/`writers` 每侧最多 12 条、`foreign_keys` 最多 12 条（超出时 `truncated=true`
+  并在 `hints` 说明）；
+- `summary` 固定只给 `total_tables`/`shared_write_count`/`implicit_count`（`single_owner`、
+  `read_only`、`foreign_key_count` 只在核心投影里，不重复塞进紧凑输出）；
+- 传了 `table` 但表不在索引里：返回空 `tables` + `hints`（说明不在索引里并列出可选表），
+  **绝不**换成另一张表；
+- 索引里完全没有表时返回全 0 + 说明支持的数据源（`.sql`/Diesel/Prisma/SQLAlchemy/嵌入式 SQL），
+  不是错误；本工具同样不返回 `structuredContent`。
 
 ## 5. 错误示例
 

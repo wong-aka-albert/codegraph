@@ -5,6 +5,7 @@ import {
   decorateGraph,
   draggedWithDescendants,
   layoutSignature,
+  pruneGraphFocus,
   resolveGraphFocus,
 } from "./useInteractiveGraph";
 
@@ -122,5 +123,23 @@ describe("统一图聚焦", () => {
     expect(result.edges[1]?.style?.opacity).toBeGreaterThanOrEqual(0.7);
     expect(result.edges[2]?.style?.stroke).toBe("#d97706");
     expect(result.edges[2]?.className).toContain("outgoing-edge");
+  });
+
+  it("过滤后失效的选中与悬停 id 被清掉，未失效时保持同一对象", () => {
+    const focus = {
+      selectedNodeId: "gone",
+      selectedEdgeId: "gone-edge",
+      hoveredNodeId: "b",
+      hoveredEdgeId: null,
+    };
+    const pruned = pruneGraphFocus(focus, new Set(["a", "b"]), new Set(["ab"]));
+    expect(pruned).toEqual({
+      selectedNodeId: null,
+      selectedEdgeId: null,
+      hoveredNodeId: "b",
+      hoveredEdgeId: null,
+    });
+    // 没有失效项时必须是同一个对象：否则每次数据刷新都会多一轮 focus 更新。
+    expect(pruneGraphFocus(pruned, new Set(["a", "b"]), new Set(["ab"]))).toBe(pruned);
   });
 });

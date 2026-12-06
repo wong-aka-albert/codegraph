@@ -35,6 +35,34 @@ function classes(...values: Array<string | false | undefined>): string {
   return values.filter(Boolean).join(" ");
 }
 
+/**
+ * 丢掉已经不在当前图里的选中/悬停 id。
+ *
+ * 过滤、重投影或预算截断之后，上一轮的选中节点会被移出结果集；如果不清理，
+ * `decorateGraph` 会继续按一个不存在的焦点淡化整张新图——表现为"切换筛选后
+ * 所有节点都变灰"。这里只做减法，未失效时返回原对象，避免多一轮渲染。
+ */
+export function pruneGraphFocus(
+  focus: FocusRequest,
+  nodeIds: ReadonlySet<string>,
+  edgeIds: ReadonlySet<string>,
+): FocusRequest {
+  const keep = (id: string | null, ids: ReadonlySet<string>) => (
+    id !== null && ids.has(id) ? id : null
+  );
+  const next: FocusRequest = {
+    selectedNodeId: keep(focus.selectedNodeId, nodeIds),
+    selectedEdgeId: keep(focus.selectedEdgeId, edgeIds),
+    hoveredNodeId: keep(focus.hoveredNodeId, nodeIds),
+    hoveredEdgeId: keep(focus.hoveredEdgeId, edgeIds),
+  };
+  const unchanged = next.selectedNodeId === focus.selectedNodeId
+    && next.selectedEdgeId === focus.selectedEdgeId
+    && next.hoveredNodeId === focus.hoveredNodeId
+    && next.hoveredEdgeId === focus.hoveredEdgeId;
+  return unchanged ? focus : next;
+}
+
 export function layoutSignature(nodes: ReadonlyArray<Node>): string {
   return nodes
     .map((node) => `${node.id}@${Math.round(node.position.x)},${Math.round(node.position.y)},${node.width ?? 0}x${node.height ?? 0}`)
@@ -285,6 +313,13 @@ export function useInteractiveGraph<N extends Node, E extends Edge<RoutedEdgeDat
   useEffect(() => () => {
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
   }, []);
+
+  // 图数据换了一批之后，把指向已消失节点的焦点清掉（见 pruneGraphFocus）。
+  const nodeIds = useMemo(() => new Set(baseNodes.map((node) => node.id)), [baseNodes]);
+  const edgeIds = useMemo(() => new Set(baseEdges.map((edge) => edge.id)), [baseEdges]);
+  useEffect(() => {
+    setFocus((previous) => pruneGraphFocus(previous, nodeIds, edgeIds));
+  }, [nodeIds, edgeIds]);
 
   const onNodesChange: OnNodesChange<N> = useCallback((changes) => {
     const dragging = changes.filter((change) => change.type === "position" && change.dragging);

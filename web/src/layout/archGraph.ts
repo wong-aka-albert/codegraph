@@ -80,3 +80,76 @@ export function architectureLayoutGraph(
   });
   return root;
 }
+
+/** 跨边界关系：边只要由这些关系构成，就代表运行时契约/数据耦合而非源码直连。 */
+export const BOUNDARY_RELATION_KEYS = [
+  "calls_endpoint",
+  "handled_by",
+  "reads_table",
+  "writes_table",
+  "foreign_key",
+] as const;
+
+export interface ArchEdgeVisual {
+  /** 边标签（循环回边带 ↺，跨边界关系带协议/表前缀）。 */
+  label: string;
+  stroke: string;
+  strokeDasharray?: string;
+  className: string;
+  /** 标签自身的语义 class：标签渲染在独立层，祖先选择器匹配不到它。 */
+  labelClass: string;
+  /** 是否只有跨边界关系（true 时没有源码直连证据）。 */
+  pureBoundary: boolean;
+}
+
+/**
+ * 架构边的视觉口径：循环回边 > 跨边界（HTTP / 数据表）> 普通源码依赖。
+ *
+ * HTTP 契约与表读写不是 AST 直连，画成同一种实线会让人误以为是 import；
+ * 因此统一用虚线 + 前缀标注，颜色沿用契约/数据的语义色。
+ */
+export function archEdgeVisual(edge: {
+  is_feedback_cycle: boolean;
+  ref_count: number;
+  relation_counts: Record<string, number>;
+}): ArchEdgeVisual {
+  const boundary = BOUNDARY_RELATION_KEYS.filter((key) => (edge.relation_counts[key] ?? 0) > 0);
+  const sourceRelations = Object.entries(edge.relation_counts)
+    .filter(([key, count]) => count > 0 && !(BOUNDARY_RELATION_KEYS as readonly string[]).includes(key));
+  const pureBoundary = boundary.length > 0 && sourceRelations.length === 0;
+  const tableOnly = boundary.length > 0
+    && boundary.every((key) => key === "reads_table" || key === "writes_table" || key === "foreign_key");
+  const prefix = boundary.length === 0
+    ? ""
+    : tableOnly
+      ? "表 "
+      : "HTTP ";
+  const label = `${edge.is_feedback_cycle ? "↺ " : ""}${prefix}×${edge.ref_count}`;
+  if (edge.is_feedback_cycle) {
+    return {
+      label,
+      stroke: "var(--sem-risk)",
+      strokeDasharray: "7 5",
+      className: "feedback-edge boundary-edge",
+      labelClass: boundary.length > 0 ? (tableOnly ? "edge-table" : "edge-http") : "",
+      pureBoundary,
+    };
+  }
+  if (boundary.length > 0) {
+    return {
+      label,
+      stroke: tableOnly ? "var(--data-fk)" : "var(--accent)",
+      strokeDasharray: "6 4",
+      className: "boundary-edge",
+      labelClass: tableOnly ? "edge-table" : "edge-http",
+      pureBoundary,
+    };
+  }
+  return {
+    label,
+    stroke: "var(--edge-default)",
+    className: "",
+    labelClass: "",
+    pureBoundary,
+  };
+}

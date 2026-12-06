@@ -10,6 +10,8 @@ use crate::graph::{Confidence, Edge, Graph, Node, Relation};
 
 mod arch;
 mod butterfly;
+mod contracts;
+mod data_model;
 mod domain;
 mod dsm;
 mod flow;
@@ -22,6 +24,17 @@ pub use arch::{
     contributing_links, contributing_links_for_endpoints,
 };
 pub use butterfly::{ButterflyOptions, ButterflyView, butterfly_view};
+pub use contracts::{
+    ContractContainer, ContractEdge, ContractEndpointCard, ContractOptions, ContractPartyNode,
+    ContractSide, ContractSummary, ContractsView, DEFAULT_CONTRACT_LIMIT, MAX_CONTRACT_EDGES,
+    MAX_CONTRACT_LIMIT, MIN_CONTRACT_LIMIT, contracts_view,
+};
+pub use data_model::{
+    DEFAULT_DATA_LIMIT, DEFAULT_ERD_HOPS, DataContainer, DataModelEdge, DataModelOptions,
+    DataModelSummary, DataModelView, DataPartyNode, DataPartySide, DataTableNode, MAX_DATA_EDGES,
+    MAX_DATA_LIMIT, MAX_ERD_HOPS, MIN_DATA_LIMIT, MIN_ERD_HOPS, TableOwnershipStatus,
+    data_model_view,
+};
 pub use domain::{
     DomainContainer, DomainEdge, DomainEdgeKind, DomainModelView, DomainOptions, DomainRole,
     DomainTypeNode, domain_model_view,
@@ -61,6 +74,13 @@ impl Default for FilterOptions {
                 Relation::Implements,
                 Relation::Inherits,
                 Relation::Uses,
+                // 跨边界关系默认参与视图:契约图与表读写图都靠这几条边聚合，
+                // 少了它们架构视图无法经由端点/表把文件连通。
+                Relation::CallsEndpoint,
+                Relation::HandledBy,
+                Relation::ReadsTable,
+                Relation::WritesTable,
+                Relation::ForeignKey,
             ],
         }
     }
@@ -97,6 +117,56 @@ pub enum ViewKind {
     Dsm,
     /// 文件指标 Treemap。
     Treemap,
+    /// 接口契约与跨端通信。
+    Contracts,
+    /// 数据模型与表读写所有权。
+    DataModel,
+}
+
+/// 契约协议(视图 8 的过滤口径)。
+///
+/// 定义放在共享视图层,供 `view/contracts.rs`、宿主与 [`ViewRecipe`] 共用;视图算法
+/// 仍留在各自的 `view/*.rs` 里。
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractProtocol {
+    /// HTTP 路由/调用。
+    #[default]
+    Http,
+    /// gRPC/Protobuf RPC。
+    Rpc,
+    /// MCP 工具。
+    Mcp,
+}
+
+/// 契约健康态(视图 8 的过滤口径)。
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractHealth {
+    /// 调用方与处理方都在(已联通)。
+    #[default]
+    Connected,
+    /// 只有调用方:契约漂移。
+    DanglingClient,
+    /// 只有服务端定义,仓库内没有调用方。
+    OrphanServer,
+}
+
+/// 数据模型视图模式(视图 9 的过滤口径)。
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DataViewMode {
+    /// 表读写所有权视图。
+    #[default]
+    Ownership,
+    /// 局部聚合 ERD(Viewpoint)。
+    Erd,
 }
 
 /// 可复制到 URL 或 MCP Apps 的语义视图配方。
@@ -131,6 +201,24 @@ pub struct ViewRecipe {
     pub hide_scaffolding: bool,
     /// 是否只显示类型/trait 模型。
     pub type_model_only: bool,
+    /// 契约视图协议过滤(空 = 全部)。
+    pub contract_protocols: Vec<ContractProtocol>,
+    /// 契约视图健康态过滤(空 = 全部)。
+    pub contract_health: Vec<ContractHealth>,
+    /// 契约视图作用域过滤(文件路径/分组前缀)。
+    pub contract_scope: Option<String>,
+    /// 契约视图路径或端点名前缀过滤(如 `/api/`)。
+    pub contract_path_prefix: Option<String>,
+    /// 数据模型视图模式:表读写所有权 / 局部 ERD。
+    pub data_mode: DataViewMode,
+    /// 数据模型局部 ERD 的焦点表(`table:orders` 或 `orders`)。
+    pub data_focus_table: Option<String>,
+    /// 数据模型作用域过滤(模块/分组前缀)。
+    pub data_scope: Option<String>,
+    /// 数据模型视图:只显示被多个分组共写的表。
+    pub shared_writes_only: bool,
+    /// 数据模型 ERD 的外键展开跳数(1..=2)。
+    pub erd_hops: usize,
     /// Audit Lens 开关。
     pub audit: bool,
     /// Blast Radius 开关。
@@ -154,6 +242,15 @@ impl Default for ViewRecipe {
             domain_scope: None,
             hide_scaffolding: true,
             type_model_only: false,
+            contract_protocols: Vec::new(),
+            contract_health: Vec::new(),
+            contract_scope: None,
+            contract_path_prefix: None,
+            data_mode: DataViewMode::Ownership,
+            data_focus_table: None,
+            data_scope: None,
+            shared_writes_only: false,
+            erd_hops: 1,
             audit: false,
             impact: false,
         }
@@ -169,6 +266,10 @@ impl ViewRecipe {
             .relations
             .sort_by_key(|relation| relation.as_str());
         self.filters.relations.dedup();
+        self.contract_protocols.sort();
+        self.contract_protocols.dedup();
+        self.contract_health.sort();
+        self.contract_health.dedup();
     }
 }
 

@@ -4,13 +4,19 @@
 //! - [`IndexOptions`] —文件上限、大小上限、语言过滤、忽略规则;
 //! - [`FileStamp`]/[`IndexManifest`] —逐文件戳(size + mtime + 内容戳)与索引清单;
 //! - [`IndexCache`]/[`IndexStats`]/[`IndexResult`] —增量重建的输入、统计与输出;
-//! - [`ScanOutcome`]/[`scan_files`] —遵守 `.gitignore` 的代码文件发现;
-//! - [`build_index`]/[`build_index_cached`] —发现 → 分片(可复用)→ 合并 → 链接成图;
+//! - [`ScanOutcome`]/[`scan_files`] —遵守 `.gitignore` 的代码文件发现(含制品白名单);
+//! - [`build_index`]/[`build_index_cached`](以及 `*_with_artifacts`)— 发现 →
+//!   分片(可复用)→ 合并 → 链接成图;
 //! - [`IndexState`]/[`IndexStatus`] —给 MCP `status` 工具用的索引状态。
 //!
 //! 构建分两段:先把所有文件节点的分片收齐(解析器只有单文件视野),再合并成图并
 //! 交给 [`crate::link`] 把跨文件引用落成 `INFERRED` 边。任何悬空边在入图前丢弃并
 //! 计数,不把带病图交给查询层。
+//!
+//! 非 AST 制品(`.sql`/`.proto`/`.prisma`/OpenAPI JSON)走 [`crate::extract::ArtifactExtractor`]:
+//! 独立制品文件直接产出分片;普通源码文件先跑主语言 AST,再串行跑 `enrich_source`
+//! 把契约/读写分片追加合并。两条路都落在同一个 `FileFragment` 上,因此 `FileStamp`
+//! 增量复用逻辑无需特殊分支。
 //!
 //! 增量:未变文件的节点/边/未解析引用从上一次的图文件里原样复用,变了才重新解析;
 //! 链接阶段始终全量重跑,避免"新增同名符号让旧边变成多义"这类陈旧结果。
@@ -26,7 +32,10 @@ use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::error::{CodeGraphError, Result};
-use crate::extract::{ExtractorRegistry, FileFragment, Language, SourceFile, UnresolvedRef};
+use crate::extract::{
+    ArtifactExtractor, ArtifactFileKind, ArtifactRegistry, ExtractorRegistry, FileFragment,
+    Language, SourceFile, UnresolvedRef, merge_fragment,
+};
 use crate::graph::{Confidence, Edge, Graph, Node, NodeKind, Relation};
 use crate::link::link_into;
 use crate::store::{GraphFile, display_path};
@@ -336,20 +345,10 @@ pub fn scan_files(root: &Path, options: &IndexOptions) -> Result<ScanOutcome> {
             outcome.excluded_files += 1;
             continue;
         }
-        match Language::from_path(&relative) {
-            Some(language) => {
-                if !options.languages.contains(&language) {
-                    continue;
-                }
-            }
-            None => {
-                // 认得是代码但没有解析器:仍然进图(只有文件节点),这样覆盖度能如实报告。
-                if !options.languages.contains(&Language::Other)
-                    || Language::code_tag(&relative).is_none()
-                {
-                    continue;
-                }
-            }
+        // 制品文件(.sql/.proto/.prisma/OpenAPI JSON)是独立发现类,由
+        // `ArtifactExtractor` 处理;普通代码仍按语言过滤。
+        if !is_indexable(&relative, &options.languages) {
+            continue;
         }
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
@@ -418,19 +417,8 @@ pub fn scan_files(root: &Path, options: &IndexOptions) -> Result<ScanOutcome> {
             if pruned_below(relative, &outcome.pruned_dirs) {
                 continue;
             }
-            match Language::from_path(relative) {
-                Some(language) => {
-                    if !options.languages.contains(&language) {
-                        continue;
-                    }
-                }
-                None => {
-                    if !options.languages.contains(&Language::Other)
-                        || Language::code_tag(relative).is_none()
-                    {
-                        continue;
-                    }
-                }
+            if !is_indexable(relative, &options.languages) {
+                continue;
             }
             let Ok(metadata) = fs::metadata(&path) else {
                 continue;
@@ -455,6 +443,22 @@ pub fn scan_files(root: &Path, options: &IndexOptions) -> Result<ScanOutcome> {
     Ok(outcome)
 }
 
+/// 文件是否参与索引:代码语言(受 [`IndexOptions::languages`] 过滤)或白名单制品文件。
+///
+/// 制品文件(`.sql`/`.proto`/`.prisma`/OpenAPI JSON)是独立发现类,不受 `languages`
+/// 过滤:它们的识别完全靠扩展名与文件名白名单(见
+/// [`crate::extract::ArtifactFileKind::from_path`]),**绝不**盲扫通用 `.json`。
+fn is_indexable(relative: &str, languages: &[Language]) -> bool {
+    if ArtifactFileKind::from_path(relative).is_some() {
+        return true;
+    }
+    match Language::from_path(relative) {
+        Some(language) => languages.contains(&language),
+        // 认得是代码但没有解析器:仍然进图(只有文件节点),这样覆盖度能如实报告。
+        None => languages.contains(&Language::Other) && Language::code_tag(relative).is_some(),
+    }
+}
+
 /// 构建索引(全量):文件节点 + 每个有解析器的语言分片。
 ///
 /// 返回图与清单;非致命问题写进 `manifest.warnings`,不会中断整个索引。
@@ -463,11 +467,22 @@ pub fn build_index(
     options: &IndexOptions,
     registry: &ExtractorRegistry,
 ) -> Result<(Graph, IndexManifest)> {
-    let result = build_index_cached(root, options, registry, &IndexCache::default())?;
-    Ok((result.graph, result.manifest))
+    build_index_cached(root, options, registry, &IndexCache::default())
+        .map(|result| (result.graph, result.manifest))
 }
 
-/// 构建索引,允许复用上一次的分片。
+/// 构建索引(全量),并接入非 AST 制品解析器。
+pub fn build_index_with_artifacts(
+    root: &Path,
+    options: &IndexOptions,
+    registry: &ExtractorRegistry,
+    artifacts: &ArtifactRegistry,
+) -> Result<(Graph, IndexManifest)> {
+    build_index_cached_with_artifacts(root, options, registry, artifacts, &IndexCache::default())
+        .map(|result| (result.graph, result.manifest))
+}
+
+/// 构建索引,允许复用上一次的分片(不接入制品解析器)。
 ///
 /// 复用条件(任一不满足就全量重建,不做半信半疑的增量):
 /// - 清单的 `extractor`(语言集)、`extractor_version`、`root` 与本次一致;
@@ -485,20 +500,43 @@ pub fn build_index_cached(
     registry: &ExtractorRegistry,
     cache: &IndexCache,
 ) -> Result<IndexResult> {
+    let artifacts = ArtifactRegistry::new();
+    build_index_cached_with_artifacts(root, options, registry, &artifacts, cache)
+}
+
+/// 构建索引,允许复用上一次的分片,并接入非 AST 制品解析器。
+///
+/// 制品解析器集合参与增量口径:注册的名字进清单 `extractor` 字段,换了解析器就
+/// 强制全量重建(否则旧分片会带着上一版契约边赖在图里)。
+pub fn build_index_cached_with_artifacts(
+    root: &Path,
+    options: &IndexOptions,
+    registry: &ExtractorRegistry,
+    artifacts: &ArtifactRegistry,
+    cache: &IndexCache,
+) -> Result<IndexResult> {
     let root = fs::canonicalize(root).map_err(|error| CodeGraphError::Index {
         path: root.to_path_buf(),
         message: format!("无法解析工作区根: {error}"),
     })?;
     let scan = scan_files(&root, options)?;
-    let extractor_names = if registry.is_empty() {
+    // 增量口径:语言解析器 + 制品解析器名字一起进清单,任一变化都强制全量重建。
+    // 没有制品解析器时字符串与旧版本完全一致,旧缓存仍可复用。
+    let mut extractor_names: Vec<String> = registry
+        .languages()
+        .iter()
+        .map(|language| language.as_str().to_string())
+        .collect();
+    extractor_names.extend(
+        artifacts
+            .names()
+            .iter()
+            .map(|name| format!("artifact:{name}")),
+    );
+    let extractor_names = if extractor_names.is_empty() {
         "none".to_string()
     } else {
-        registry
-            .languages()
-            .iter()
-            .map(|language| language.as_str())
-            .collect::<Vec<_>>()
-            .join(",")
+        extractor_names.join(",")
     };
     let mut manifest = IndexManifest::new(&root, extractor_names.clone());
     manifest.warnings.extend(cache.warnings.iter().cloned());
@@ -558,7 +596,14 @@ pub fn build_index_cached(
     for path in &scan.files {
         files.push(relative_path(&root, path)?);
     }
-    let processed = process_files(&scan.files, &files, registry, old_stamps, options);
+    let processed = process_files(
+        &scan.files,
+        &files,
+        registry,
+        artifacts,
+        old_stamps,
+        options,
+    );
     if processed.cancelled() {
         // 取消即放弃本轮:不写盘,调用方保留旧图。
         return Err(CodeGraphError::Cancelled);
@@ -586,12 +631,14 @@ pub fn build_index_cached(
                 stamp,
                 fragment,
                 lossy,
+                warnings,
             } => {
                 if lossy {
                     manifest
                         .warnings
                         .push(format!("{relative}: 不是合法 UTF-8,已按替换字符解码后解析"));
                 }
+                manifest.warnings.extend(warnings);
                 manifest.files.insert(relative.clone(), stamp);
                 fragments.push((relative.clone(), fragment));
                 stats.parsed += 1;
@@ -609,17 +656,21 @@ pub fn build_index_cached(
             FileOutcome::Cancelled => return Err(CodeGraphError::Cancelled),
         };
         // 覆盖度:这个语言的代码文件里,有多少真的抽到了符号。
-        // 没有解析器的语言用扩展名当标签(php/csharp/ruby…),让"没接入"可见。
+        // 没有解析器的语言用扩展名当标签(php/csharp/ruby…),让"没接入"可见;
+        // 制品文件(.prisma/OpenAPI)没有解析器也没有 code_tag,用制品种类当标签。
         let tag = Language::from_path(&relative)
             .map(|language| language.as_str().to_string())
-            .or_else(|| Language::code_tag(&relative).map(str::to_string));
+            .or_else(|| Language::code_tag(&relative).map(str::to_string))
+            .or_else(|| {
+                ArtifactFileKind::from_path(&relative).map(|kind| kind.as_str().to_string())
+            });
         if let Some(language) = tag {
             let entry = coverage.entry(language).or_default();
             entry.files += 1;
-            if extracted
-                && Language::from_path(&relative)
-                    .is_some_and(|language| registry.get(language).is_some())
-            {
+            let parsed_by_language = Language::from_path(&relative)
+                .is_some_and(|language| registry.get(language).is_some());
+            let parsed_by_artifact = ArtifactFileKind::from_path(&relative).is_some();
+            if extracted && (parsed_by_language || parsed_by_artifact) {
                 entry.extracted += 1;
             }
         }
@@ -757,6 +808,12 @@ pub fn build_index_cached(
             link_stats.ambiguous
         ));
     }
+    if link_stats.materialized > 0 {
+        manifest.warnings.push(format!(
+            "{} 个跨端规范目标(端点/表)在仓库内没有定义,已物化为占位节点(契约漂移或隐式表)",
+            link_stats.materialized
+        ));
+    }
 
     let problems = graph.validate();
     if !problems.is_empty() {
@@ -795,6 +852,8 @@ enum FileOutcome {
         fragment: FileFragment,
         /// 源码不是合法 UTF-8(已按替换字符解码)。
         lossy: bool,
+        /// 非致命问题(例如制品补充扫描失败);不影响本文件其他分片入图。
+        warnings: Vec<String>,
     },
     /// 读取/解析失败(含 panic 隔离):调用方决定是否回退旧分片。
     Failed {
@@ -837,6 +896,7 @@ fn process_files(
     paths: &[PathBuf],
     relatives: &[String],
     registry: &ExtractorRegistry,
+    artifacts: &ArtifactRegistry,
     old_stamps: Option<&BTreeMap<String, FileStamp>>,
     options: &IndexOptions,
 ) -> ProcessOutcome {
@@ -846,7 +906,9 @@ fn process_files(
         let items = paths
             .iter()
             .zip(relatives)
-            .map(|(path, relative)| process_file(path, relative, registry, old_stamps, cancel))
+            .map(|(path, relative)| {
+                process_file(path, relative, registry, artifacts, old_stamps, cancel)
+            })
             .collect();
         return ProcessOutcome::from_items(items);
     }
@@ -864,7 +926,7 @@ fn process_files(
                         .iter()
                         .zip(relative_chunk)
                         .map(|(path, relative)| {
-                            process_file(path, relative, registry, old_stamps, cancel)
+                            process_file(path, relative, registry, artifacts, old_stamps, cancel)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -890,11 +952,12 @@ fn effective_threads(requested: usize, jobs: usize) -> usize {
     requested.clamp(1, jobs.max(1))
 }
 
-/// 处理单个文件:元数据短路 → 内容戳 → 解析(panic 隔离)。
+/// 处理单个文件:元数据短路 → 内容戳 → (制品抽取 | AST 抽取 + 制品补充)→ 结果。
 fn process_file(
     path: &Path,
     relative: &str,
     registry: &ExtractorRegistry,
+    artifacts: &ArtifactRegistry,
     old_stamps: Option<&BTreeMap<String, FileStamp>>,
     cancel: Option<&CancelToken>,
 ) -> FileOutcome {
@@ -968,6 +1031,14 @@ fn process_file(
         lines,
     };
     let Some(language) = Language::from_path(relative) else {
+        // 独立的非 AST 制品文件(.sql/.proto/.prisma/OpenAPI JSON):
+        // 由认领它的制品解析器直接产出分片,同样走 FileStamp 增量复用。
+        if let Some((extractor, _kind)) = artifacts.artifact_for(relative) {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return FileOutcome::Cancelled;
+            }
+            return run_artifact_extractor(extractor, relative, &source, stamp, lossy);
+        }
         return FileOutcome::Unparsed {
             relative: relative.to_string(),
             stamp,
@@ -991,12 +1062,18 @@ fn process_file(
     // 解析器 panic 不能拖垮整次索引(§13 panic 隔离)。
     let outcome = panic::catch_unwind(panic::AssertUnwindSafe(|| extractor.extract(&source_file)));
     match outcome {
-        Ok(Ok(fragment)) => FileOutcome::Parsed {
-            relative: relative.to_string(),
-            stamp,
-            fragment,
-            lossy,
-        },
+        Ok(Ok(fragment)) => {
+            // 主语言 AST 分片先落地,再让制品解析器串行补充契约/读写分片;
+            // 合并只追加(同 ID 节点保留 AST 版本),故增量复用逻辑零改造。
+            let (fragment, warnings) = enrich_source_fragment(fragment, &source_file, artifacts);
+            FileOutcome::Parsed {
+                relative: relative.to_string(),
+                stamp,
+                fragment,
+                lossy,
+                warnings,
+            }
+        }
         Ok(Err(error)) => FileOutcome::Failed {
             relative: relative.to_string(),
             warning: format!("{relative}: 解析失败: {error}"),
@@ -1006,6 +1083,63 @@ fn process_file(
             warning: format!("{relative}: 解析器 panic,已隔离"),
         },
     }
+}
+
+/// 跑一个独立制品文件的抽取;失败或 panic 都只影响这个文件(回退旧分片)。
+fn run_artifact_extractor(
+    extractor: &dyn ArtifactExtractor,
+    relative: &str,
+    source: &str,
+    stamp: FileStamp,
+    lossy: bool,
+) -> FileOutcome {
+    let name = extractor.name();
+    let outcome = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        extractor.extract_artifact(relative, source)
+    }));
+    match outcome {
+        Ok(Ok(fragment)) => FileOutcome::Parsed {
+            relative: relative.to_string(),
+            stamp,
+            fragment,
+            lossy,
+            warnings: Vec::new(),
+        },
+        Ok(Err(error)) => FileOutcome::Failed {
+            relative: relative.to_string(),
+            warning: format!("{relative}: 制品解析失败({name}): {error}"),
+        },
+        Err(_) => FileOutcome::Failed {
+            relative: relative.to_string(),
+            warning: format!("{relative}: 制品解析器 {name} panic,已隔离"),
+        },
+    }
+}
+
+/// 串行跑所有制品解析器的源码补充扫描,并把结果追加合并进 AST 分片。
+///
+/// 单个解析器失败/panic 只记警告:主语言 AST 结果必须保住,不能因为契约扫描
+/// 出错就整文件失败(那会让 `verify` 的覆盖率无谓下降)。
+fn enrich_source_fragment(
+    mut fragment: FileFragment,
+    file: &SourceFile<'_>,
+    artifacts: &ArtifactRegistry,
+) -> (FileFragment, Vec<String>) {
+    let mut warnings: Vec<String> = Vec::new();
+    for extractor in artifacts.extractors() {
+        let name = extractor.name();
+        let outcome = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            extractor.enrich_source(file, &fragment)
+        }));
+        match outcome {
+            Ok(Ok(extra)) => merge_fragment(&mut fragment, extra),
+            Ok(Err(error)) => {
+                warnings.push(format!("{}: 制品补充扫描失败({name}): {error}", file.path))
+            }
+            Err(_) => warnings.push(format!("{}: 制品补充扫描 {name} panic,已隔离", file.path)),
+        }
+    }
+    (fragment, warnings)
 }
 
 /// 解析失败时把旧分片标成"复用";返回是否有旧分片可复用。
@@ -2365,5 +2499,417 @@ fn c() {}
         assert_eq!(effective_threads(8, 3), 3);
         assert_eq!(effective_threads(0, 1), 1);
         assert!(effective_threads(0, 64) >= 1);
+    }
+
+    // ---- 非 AST 制品与源码补充扫描 -----------------------------------------
+
+    /// 测试用制品解析器。
+    ///
+    /// - `.proto`:`rpc <Method>` 行产出 `endpoint:rpc:svc/<Method>` 端点节点;
+    /// - 源码补充扫描:`use_endpoint <id>` 行产出跨端调用引用,`read_table <name>`
+    ///   行产出读表引用,`def_table <name>` 行产出表节点(用于验证合并顺序)。
+    struct ProtoArtifact;
+
+    impl ArtifactExtractor for ProtoArtifact {
+        fn name(&self) -> &'static str {
+            "fake-proto"
+        }
+
+        fn detect_artifact(&self, path: &str) -> Option<ArtifactFileKind> {
+            path.ends_with(".proto").then_some(ArtifactFileKind::Proto)
+        }
+
+        fn extract_artifact(&self, path: &str, source: &str) -> Result<FileFragment> {
+            let mut fragment = FileFragment::default();
+            for (index, line) in source.lines().enumerate() {
+                let Some(method) = line.trim().strip_prefix("rpc ") else {
+                    continue;
+                };
+                let line_no = index as u32 + 1;
+                let id = format!("endpoint:rpc:svc/{}", method.trim());
+                fragment.nodes.push(Node {
+                    id: id.clone(),
+                    label: method.trim().to_string(),
+                    kind: NodeKind::ApiEndpoint,
+                    file: path.to_string(),
+                    line: line_no,
+                    end_line: line_no,
+                    signature: None,
+                    language: None,
+                });
+                fragment.edges.push(Edge {
+                    src: format!("file:{path}"),
+                    dst: id,
+                    relation: Relation::Contains,
+                    confidence: Confidence::Extracted,
+                    file: Some(path.to_string()),
+                    line: line_no,
+                });
+            }
+            Ok(fragment)
+        }
+
+        fn enrich_source(
+            &self,
+            file: &SourceFile<'_>,
+            existing: &FileFragment,
+        ) -> Result<FileFragment> {
+            let owner = existing
+                .nodes
+                .first()
+                .map(|node| node.id.clone())
+                .unwrap_or_else(|| format!("file:{}", file.path));
+            let mut fragment = FileFragment::default();
+            for (index, line) in file.source.lines().enumerate() {
+                let line = line.trim();
+                let line_no = index as u32 + 1;
+                if let Some(name) = line.strip_prefix("use_endpoint ") {
+                    fragment.unresolved.push(UnresolvedRef {
+                        src: owner.clone(),
+                        relation: Relation::CallsEndpoint,
+                        name: name.trim().into(),
+                        qualifier: String::new(),
+                        file: file.path.into(),
+                        line: line_no,
+                    });
+                } else if let Some(name) = line.strip_prefix("read_table ") {
+                    fragment.unresolved.push(UnresolvedRef {
+                        src: owner.clone(),
+                        relation: Relation::ReadsTable,
+                        name: format!("table:{}", name.trim()),
+                        qualifier: String::new(),
+                        file: file.path.into(),
+                        line: line_no,
+                    });
+                } else if let Some(name) = line.strip_prefix("def_table ") {
+                    let id = format!("table:{}", name.trim());
+                    fragment.nodes.push(Node {
+                        id: id.clone(),
+                        label: name.trim().to_string(),
+                        kind: NodeKind::DbTable,
+                        file: file.path.into(),
+                        line: line_no,
+                        end_line: line_no,
+                        signature: None,
+                        language: None,
+                    });
+                    fragment.edges.push(Edge {
+                        src: format!("file:{}", file.path),
+                        dst: id,
+                        relation: Relation::Contains,
+                        confidence: Confidence::Extracted,
+                        file: Some(file.path.into()),
+                        line: line_no,
+                    });
+                }
+            }
+            Ok(fragment)
+        }
+    }
+
+    /// 补充扫描永远失败的制品解析器(验证主 AST 结果不被拖垮)。
+    struct BrokenEnrich;
+
+    impl ArtifactExtractor for BrokenEnrich {
+        fn name(&self) -> &'static str {
+            "broken-enrich"
+        }
+
+        fn detect_artifact(&self, _path: &str) -> Option<ArtifactFileKind> {
+            None
+        }
+
+        fn extract_artifact(&self, _path: &str, _source: &str) -> Result<FileFragment> {
+            Ok(FileFragment::default())
+        }
+
+        fn enrich_source(
+            &self,
+            _file: &SourceFile<'_>,
+            _existing: &FileFragment,
+        ) -> Result<FileFragment> {
+            Err(CodeGraphError::Unsupported("故意失败".into()))
+        }
+    }
+
+    fn artifacts_of(extractors: Vec<Box<dyn ArtifactExtractor>>) -> ArtifactRegistry {
+        let mut artifacts = ArtifactRegistry::new();
+        for extractor in extractors {
+            artifacts.register(extractor);
+        }
+        artifacts
+    }
+
+    #[test]
+    fn scan_accepts_artifact_whitelist_but_never_plain_json() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("db")).unwrap();
+        fs::create_dir_all(dir.path().join("proto")).unwrap();
+        fs::create_dir_all(dir.path().join("api")).unwrap();
+        fs::write(dir.path().join("db/schema.sql"), "CREATE TABLE users ();\n").unwrap();
+        fs::write(
+            dir.path().join("proto/routes.proto"),
+            "service S { rpc M; }\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("db/schema.prisma"), "model User {}\n").unwrap();
+        fs::write(dir.path().join("api/openapi.json"), "{\"paths\":{}}\n").unwrap();
+        fs::write(dir.path().join("api/swagger.json"), "{\"paths\":{}}\n").unwrap();
+        fs::write(dir.path().join("api/openapi.v2.json"), "{\"paths\":{}}\n").unwrap();
+        // 通用 JSON 一律不扫。
+        fs::write(dir.path().join("api/package-lock.json"), "{}").unwrap();
+        fs::write(dir.path().join("api/tsconfig.json"), "{}").unwrap();
+        fs::write(dir.path().join("api/i18n.json"), "{}").unwrap();
+        fs::write(dir.path().join("api/routes.json"), "{}").unwrap();
+
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let outcome = scan_files(&root, &IndexOptions::default()).unwrap();
+        let mut names: Vec<String> = outcome
+            .files
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "api/openapi.json",
+                "api/openapi.v2.json",
+                "api/swagger.json",
+                "db/schema.prisma",
+                "db/schema.sql",
+                "proto/routes.proto",
+            ]
+        );
+    }
+
+    /// 带制品的工作区:`src/app.rs` 调一个由 `.proto` 定义的 RPC。
+    fn artifact_workspace() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("proto")).unwrap();
+        fs::write(
+            dir.path().join("src/app.rs"),
+            "fn app\nuse_endpoint endpoint:rpc:svc/Find\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("proto/routes.proto"), "rpc Find\n").unwrap();
+        fs::write(dir.path().join("src/other.rs"), "fn other\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn artifact_fragment_links_across_files_and_reuses_incrementally() {
+        let dir = artifact_workspace();
+        let registry = registry_of(Scripted);
+        let artifacts = artifacts_of(vec![Box::new(ProtoArtifact)]);
+        let first = build_index_cached_with_artifacts(
+            dir.path(),
+            &IndexOptions::default(),
+            &registry,
+            &artifacts,
+            &IndexCache::default(),
+        )
+        .unwrap();
+
+        assert!(first.graph.node("file:proto/routes.proto").is_some());
+        let endpoint = first
+            .graph
+            .node("endpoint:rpc:svc/Find")
+            .expect("制品产出的端点节点");
+        assert_eq!(endpoint.kind, NodeKind::ApiEndpoint);
+        assert_eq!(endpoint.file, "proto/routes.proto");
+        // 源码补充扫描产出的跨端引用被链接阶段落成边。
+        assert!(has_edge(
+            &first.graph,
+            "src/app.rs::app",
+            Relation::CallsEndpoint,
+            "endpoint:rpc:svc/Find"
+        ));
+        assert_eq!(first.manifest.stats.parsed, 3);
+        assert!(
+            first.manifest.extractor.contains("artifact:fake-proto"),
+            "制品解析器要进增量口径: {}",
+            first.manifest.extractor
+        );
+
+        // 第二次构建:全部复用,制品边与节点都还在(FileStamp 增量覆盖制品分片)。
+        let cache = cache_of(&first, dir.path());
+        let second = build_index_cached_with_artifacts(
+            dir.path(),
+            &IndexOptions::default(),
+            &registry,
+            &artifacts,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(second.manifest.stats.parsed, 0);
+        assert_eq!(second.manifest.stats.reused, 3);
+        assert!(second.graph.node("endpoint:rpc:svc/Find").is_some());
+        assert!(has_edge(
+            &second.graph,
+            "src/app.rs::app",
+            Relation::CallsEndpoint,
+            "endpoint:rpc:svc/Find"
+        ));
+        assert_eq!(
+            graph_signature(&second.graph),
+            graph_signature(&first.graph),
+            "增量重建结果必须与全量一致"
+        );
+    }
+
+    #[test]
+    fn changing_artifact_extractor_set_forces_full_rebuild() {
+        let dir = artifact_workspace();
+        let registry = registry_of(Scripted);
+        let artifacts = artifacts_of(vec![Box::new(ProtoArtifact)]);
+        let first = build_index_cached_with_artifacts(
+            dir.path(),
+            &IndexOptions::default(),
+            &registry,
+            &artifacts,
+            &IndexCache::default(),
+        )
+        .unwrap();
+        let cache = cache_of(&first, dir.path());
+
+        let empty = ArtifactRegistry::new();
+        let second = build_index_cached_with_artifacts(
+            dir.path(),
+            &IndexOptions::default(),
+            &registry,
+            &empty,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(
+            second.manifest.stats.reused, 0,
+            "制品解析器集合变了必须全量重建"
+        );
+        assert!(second.graph.node("endpoint:rpc:svc/Find").is_none());
+    }
+
+    #[test]
+    fn enrich_merges_into_ast_fragment_without_losing_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/repo.rs"),
+            "fn load_orders\ndef_table orders\nread_table orders\n",
+        )
+        .unwrap();
+        let result = build_index_with_artifacts(
+            dir.path(),
+            &IndexOptions::default(),
+            &registry_of(Scripted),
+            &artifacts_of(vec![Box::new(ProtoArtifact)]),
+        )
+        .unwrap();
+        let (graph, manifest) = result;
+
+        // AST 节点原样保留。
+        let ast_node = graph.node("src/repo.rs::load_orders").expect("AST 节点");
+        assert_eq!(ast_node.kind, NodeKind::Function);
+        assert_eq!(ast_node.line, 1);
+        // 补充扫描产出的表节点与读表边都进了同一张图。
+        assert_eq!(
+            graph.node("table:orders").map(|node| node.kind),
+            Some(NodeKind::DbTable)
+        );
+        assert!(has_edge(
+            &graph,
+            "src/repo.rs::load_orders",
+            Relation::ReadsTable,
+            "table:orders"
+        ));
+        assert!(graph.validate().is_empty(), "合并后不允许悬空边");
+        assert_eq!(manifest.link.materialized, 0, "表节点由补充扫描直接给出");
+    }
+
+    #[test]
+    fn removed_artifact_definition_falls_back_to_placeholder() {
+        let dir = artifact_workspace();
+        let registry = registry_of(Scripted);
+        let artifacts = artifacts_of(vec![Box::new(ProtoArtifact)]);
+        let first = build_index_cached_with_artifacts(
+            dir.path(),
+            &IndexOptions::default(),
+            &registry,
+            &artifacts,
+            &IndexCache::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            first
+                .graph
+                .node("endpoint:rpc:svc/Find")
+                .map(|node| node.file.clone()),
+            Some("proto/routes.proto".to_string())
+        );
+
+        // 删掉定义方(.proto):重建必须物化占位,保证 validate 无悬空边。
+        fs::remove_file(dir.path().join("proto/routes.proto")).unwrap();
+        let cache = cache_of(&first, dir.path());
+        let second = build_index_cached_with_artifacts(
+            dir.path(),
+            &IndexOptions::default(),
+            &registry,
+            &artifacts,
+            &cache,
+        )
+        .unwrap();
+
+        let placeholder = second
+            .graph
+            .node("endpoint:rpc:svc/Find")
+            .expect("定义删除后应物化占位节点");
+        assert_eq!(
+            placeholder.signature.as_deref(),
+            Some("unresolved_endpoint"),
+            "契约漂移必须能被视图识别"
+        );
+        assert_eq!(placeholder.file, "src/app.rs");
+        assert!(second.graph.validate().is_empty());
+        assert_eq!(second.manifest.link.materialized, 1);
+        assert!(
+            second
+                .manifest
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("物化为占位节点")),
+            "占位物化要在清单里可追溯: {:?}",
+            second.manifest.warnings
+        );
+    }
+
+    #[test]
+    fn enrich_failure_keeps_ast_fragment_and_warns() {
+        let dir = scripted_workspace();
+        let result = build_index_with_artifacts(
+            dir.path(),
+            &IndexOptions::default(),
+            &registry_of(Scripted),
+            &artifacts_of(vec![Box::new(BrokenEnrich)]),
+        )
+        .unwrap();
+        let (graph, manifest) = result;
+
+        assert_eq!(manifest.stats.failed, 0, "补充扫描失败不算文件解析失败");
+        assert!(graph.node("src/a.rs::a").is_some());
+        assert!(graph.validate().is_empty());
+        assert!(
+            manifest
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("制品补充扫描失败")),
+            "warnings={:?}",
+            manifest.warnings
+        );
     }
 }

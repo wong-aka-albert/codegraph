@@ -6,6 +6,7 @@ import { shortPath } from "../components/ui";
 import { useData } from "../hooks/useData";
 import type { ViewRecipe } from "../state/recipe";
 import { FlowTimeline } from "./FlowTimeline";
+import { FlowToolbar } from "./FlowToolbar";
 import { FlowTopology } from "./FlowTopology";
 import { entryKindLabel } from "./flowShared";
 
@@ -69,17 +70,16 @@ export function FlowView({ client, recipe, onRecipe, onNode, onEdge }: Props) {
 
   return (
     <div className="entry-flow-view">
-      <div className="business-toolbar">
-        <button className="butterfly-back" onClick={() => onRecipe({ ...recipe, view: "flow", focus: null })}>← 入口候选</button>
-        <div className="business-focus" title={data.entry.id}><span>{entryKindLabel(data.entry.entry_kind)}</span><strong>{data.entry.label}</strong><small>{shortPath(data.entry.file, 42)}:{data.entry.line}</small></div>
-        <span className="tabular">{data.nodes.length} 节点 · {data.steps.length} 步 · {data.lanes.length} 泳道</span>
-        <div className="segmented-control" aria-label="执行流渲染模式">
-          <button className={recipe.flowMode === "timeline" ? "active" : ""} onClick={() => onRecipe({ ...recipe, flowMode: "timeline" })}>泳道时序</button>
-          <button className={recipe.flowMode === "topology" ? "active" : ""} onClick={() => onRecipe({ ...recipe, flowMode: "topology" })}>垂直切片</button>
-        </div>
-        <span className="direction-colors">实线=EXTRACTED · 虚线=INFERRED · ↺=环回 · ↗=复用</span>
-        {data.truncated && <span className="warning">预算截断：{data.truncate_reason ?? "unknown"}</span>}
-      </div>
+      <FlowToolbar
+        entry={data.entry}
+        nodeCount={data.nodes.length}
+        stepCount={data.steps.length}
+        laneCount={data.lanes.length}
+        truncated={data.truncated}
+        truncateReason={data.truncate_reason}
+        recipe={recipe}
+        onRecipe={onRecipe}
+      />
       <div className="entry-flow-content">
         {recipe.flowMode === "timeline"
           ? <FlowTimeline data={data} onNode={onNode} onEdge={onEdge} />

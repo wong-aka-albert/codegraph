@@ -24,7 +24,7 @@ use std::path::Path;
 
 use crate::graph::Relation;
 #[cfg(feature = "fs")]
-use crate::graph::{Confidence, Edge, Graph, NodeKind};
+use crate::graph::{Confidence, Edge, Graph, Node, NodeKind};
 use serde::{Deserialize, Serialize};
 
 /// 审计选项。
@@ -47,6 +47,13 @@ impl Default for AuditOptions {
                 Relation::HasField,
                 Relation::Implements,
                 Relation::Inherits,
+                // 跨边界关系同样逐条回源码核对:少了它们,契约漂移与表读写会变成
+                // 无人核实的"看起来对"。
+                Relation::CallsEndpoint,
+                Relation::HandledBy,
+                Relation::ReadsTable,
+                Relation::WritesTable,
+                Relation::ForeignKey,
             ],
             max_edges: 0,
             line_window: 2,
@@ -297,6 +304,11 @@ pub fn audit(graph: &Graph, root: &Path, options: &AuditOptions) -> AuditReport 
 }
 
 /// 记录行附近是否真的出现了目标名。
+///
+/// 普通符号按 `dst.label` 原串匹配;规范中间节点(`api_endpoint`/`db_table`)另有一套
+/// 保守口径:端点核对**静态路径前缀**(源码里可能写成 `/api/users/${id}`,归一化后
+/// 是 `/api/users/{param}`),表名忽略大小写与 SQL 引号按整词核对
+/// (`FROM "Users"` 要能对上 `table:users`,但 `users_archive` 不能)。
 #[cfg(feature = "fs")]
 fn locate(graph: &Graph, edge: &Edge, lines: &[String], line_window: u32) -> bool {
     let Some(dst) = graph.node(&edge.dst) else {
@@ -307,9 +319,121 @@ fn locate(graph: &Graph, edge: &Edge, lines: &[String], line_window: u32) -> boo
     }
     let start = edge.line as usize;
     let end = (start + line_window as usize).min(lines.len());
-    (start..=end)
-        .filter_map(|line| lines.get(line - 1))
-        .any(|text| text.contains(dst.label.as_str()))
+    let window = || {
+        (start..=end)
+            .filter_map(|line| lines.get(line - 1))
+            .map(String::as_str)
+    };
+    match dst.kind {
+        NodeKind::ApiEndpoint => window().any(|text| endpoint_matches(dst, text)),
+        NodeKind::DbTable => window().any(|text| table_matches(dst, text)),
+        _ => window().any(|text| text.contains(dst.label.as_str())),
+    }
+}
+
+/// 端点节点与源码行的保守匹配。
+///
+/// 口径按协议分派:
+/// - HTTP:核对静态路径前缀(`/api/view/arch`),前缀不可用时退到最后一段静态路径;
+/// - RPC:核对方法名(`pkg.Svc/Method` → `Method`);
+/// - MCP:核对工具名。
+///
+/// 全部参数化(`{param}`)的路径没有可核对内容,直接判失败——宁可报问题也不放宽。
+#[cfg(feature = "fs")]
+fn endpoint_matches(node: &Node, text: &str) -> bool {
+    let label = node.label.as_str();
+    if let Some((_method, path)) = label.split_once(' ') {
+        // 行里通常只写路径;带参数的路径要按静态前缀核对。
+        // 路径本身太短(只有 `/`)时不做整路径匹配,否则任意含斜杠的行都会命中。
+        if path.len() >= 2 && contains_path_prefix(text, path) {
+            return true;
+        }
+        let static_prefix = path.split('{').next().unwrap_or(path).trim_end_matches('/');
+        if static_prefix.len() >= 2 && contains_path_prefix(text, static_prefix) {
+            return true;
+        }
+        // 嵌套路由的注册行可能只写尾段(`.nest("/api/view", route("/arch"))`),
+        // 所以允许退到最后一个静态段,但必须整段命中(`/api/usersX` 不含 `users`)。
+        return path
+            .split('/')
+            .rfind(|segment| !segment.is_empty() && !segment.starts_with('{'))
+            .is_some_and(|segment| segment.len() >= 2 && contains_segment(text, segment));
+    }
+    if let Some(rpc) = label.rsplit('/').next()
+        && rpc.len() >= 2
+        && contains_segment(text, rpc)
+    {
+        return true;
+    }
+    contains_segment(text, label)
+}
+
+/// 路径片段里算作"同一个词"的字符(前后紧邻这些字符说明只是更长标识符的一部分)。
+#[cfg(feature = "fs")]
+fn is_segment_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// 路径前缀匹配:前缀后面必须是路径边界,避免 `/api/users` 命中 `/api/usersX`。
+#[cfg(feature = "fs")]
+fn contains_path_prefix(text: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(offset) = text[start..].find(prefix) {
+        let at = start + offset;
+        let after = text[at + prefix.len()..].chars().next();
+        if after.is_none_or(|c| !is_segment_char(c)) {
+            return true;
+        }
+        start = at + prefix.len();
+    }
+    false
+}
+
+/// 整段匹配:`/arch` 里能命中 `arch`,但 `users_archive`/`usersX` 里不能命中 `users`。
+#[cfg(feature = "fs")]
+fn contains_segment(text: &str, segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(offset) = text[start..].find(segment) {
+        let at = start + offset;
+        let before = text[..at].chars().next_back();
+        let after = text[at + segment.len()..].chars().next();
+        let bounded = |c: Option<char>| c.is_none_or(|c| !is_segment_char(c));
+        if bounded(before) && bounded(after) {
+            return true;
+        }
+        start = at + segment.len();
+    }
+    false
+}
+
+/// 表名匹配:忽略大小写与 `"`/`` ` ``/`[]` 引号,按整词核对。
+#[cfg(feature = "fs")]
+fn table_matches(node: &Node, text: &str) -> bool {
+    let name = node.label.to_ascii_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    let haystack = text.to_ascii_lowercase();
+    let mut start = 0usize;
+    while let Some(offset) = haystack[start..].find(name.as_str()) {
+        let at = start + offset;
+        let before = haystack[..at].chars().next_back();
+        let after = haystack[at + name.len()..].chars().next();
+        let boundary = |c: Option<char>| {
+            c.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        };
+        if boundary(before) && boundary(after) {
+            return true;
+        }
+        start = at + name.len();
+    }
+    false
 }
 
 /// 身份证据:抽取事实 → 唯一名 → 限定路径 → 导入。
@@ -346,20 +470,43 @@ fn evidence<'a>(
     let Some(dst) = graph.node(&edge.dst) else {
         return EdgeEvidence::Unexplained;
     };
-    let language = graph
+    // 规范中间节点(端点/表)按完整 ID 精确汇合,同一 ID 只有一个节点:身份天然唯一,
+    // 不需要靠"同名候选数"解释,也不受语言隔离影响。
+    if dst.kind.is_canonical() {
+        return EdgeEvidence::UniqueName;
+    }
+    let source_language = graph
         .node(&edge.src)
-        .and_then(|node| node.language.as_deref())
-        .unwrap_or("");
-    let counts = |map: &HashMap<(&str, &str), usize>| {
-        map.get(&(language, dst.label.as_str()))
+        .and_then(|node| node.language.as_deref());
+    // 唯一性口径必须与链接阶段一致:
+    // - 起点有语言时按 (语言, 名字) 分桶(链接阶段做语言隔离);
+    // - 起点是语言无关的规范中间节点(或外部导入的无语言节点)时,链接阶段不做隔离,
+    //   所以这里要跨语言数同名,否则合法的 `handled_by` 会被判成"无法解释"。
+    let counts = |map: &HashMap<(&str, &str), usize>| match source_language {
+        Some(language) => map
+            .get(&(language, dst.label.as_str()))
             .copied()
-            .unwrap_or(0)
+            .unwrap_or(0),
+        None => map
+            .iter()
+            .filter(|((_, label), _)| *label == dst.label.as_str())
+            .map(|(_, count)| *count)
+            .sum(),
     };
     let unique = match edge.relation {
         // 和链接阶段同一口径:无限定调用只可能是自由函数,限定调用才可能是方法。
         // 实现/继承只可能落到 trait:别被同名的 struct/enum 拖累。
         Relation::Implements | Relation::Inherits => counts(&label_counts.traits) == 1,
-        Relation::Calls => counts(&label_counts.functions) == 1 || counts(&label_counts.calls) == 1,
+        // 处理方就是函数/方法:和普通调用同一套身份证据。
+        Relation::Calls | Relation::HandledBy => {
+            counts(&label_counts.functions) == 1 || counts(&label_counts.calls) == 1
+        }
+        // 跨端关系落到规范节点的边已在上面按 ID 精确返回;能走到这里说明目标不是
+        // 规范节点(异常数据),不按名字给证据。
+        Relation::CallsEndpoint
+        | Relation::ReadsTable
+        | Relation::WritesTable
+        | Relation::ForeignKey => false,
         _ => counts(&label_counts.types) == 1,
     };
     if unique {
@@ -698,5 +845,365 @@ mod tests {
         assert_eq!(report.explained, 1);
         assert_eq!(report.by_evidence.get("unique_name"), Some(&1));
         assert_eq!(report.by_relation["has_field"].checked, 1);
+    }
+
+    // ---- 跨端规范节点(端点 / 表)的审计口径 -------------------------------
+
+    /// 一个"前端 + 后端"工作区:`web/src/api/client.ts` 调 `/api/users/${id}`。
+    fn cross_boundary_workspace() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("web/src/api")).unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("web/src/api/client.ts"),
+            "async function load(id: string) {\n  return this.request(`/api/users/${id}`);\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/repo.rs"),
+            "fn load() {\n    sql(\"SELECT * FROM \\\"Users\\\" WHERE id = ?\");\n}\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn canonical_node(id: &str, label: &str, kind: NodeKind, file: &str, line: u32) -> Node {
+        Node {
+            id: id.to_string(),
+            label: label.to_string(),
+            kind,
+            file: file.to_string(),
+            line,
+            end_line: line,
+            signature: None,
+            language: None,
+        }
+    }
+
+    #[test]
+    fn default_options_audit_cross_boundary_relations() {
+        for relation in [
+            Relation::CallsEndpoint,
+            Relation::HandledBy,
+            Relation::ReadsTable,
+            Relation::WritesTable,
+            Relation::ForeignKey,
+        ] {
+            assert!(
+                AuditOptions::default().relations.contains(&relation),
+                "默认审计必须覆盖 {}",
+                relation.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_endpoint_path_is_located_from_template_literal() {
+        let dir = cross_boundary_workspace();
+        let graph = Graph::from_parts(
+            vec![
+                Node::file("web/src/api/client.ts"),
+                node(
+                    "web/src/api/client.ts::load",
+                    NodeKind::Function,
+                    "web/src/api/client.ts",
+                    1,
+                ),
+                canonical_node(
+                    "endpoint:http:GET:/api/users/{param}",
+                    "GET /api/users/{param}",
+                    NodeKind::ApiEndpoint,
+                    "src/api.rs",
+                    40,
+                ),
+            ],
+            vec![Edge {
+                src: "web/src/api/client.ts::load".into(),
+                dst: "endpoint:http:GET:/api/users/{param}".into(),
+                relation: Relation::CallsEndpoint,
+                confidence: Confidence::Inferred,
+                file: Some("web/src/api/client.ts".into()),
+                line: 2,
+            }],
+        );
+        let report = audit(&graph, dir.path(), &AuditOptions::default());
+        assert_eq!(report.checked, 1);
+        assert_eq!(
+            report.located, 1,
+            "归一化后的 /api/users/{{param}} 要能对上源码里的 ${{id}}: {:?}",
+            report.issues
+        );
+        assert_eq!(report.explained, 1, "规范 ID 精确汇合本身就是身份证据");
+        assert_eq!(report.by_evidence.get("unique_name"), Some(&1));
+        assert_eq!(report.by_relation["calls_endpoint"].located, 1);
+    }
+
+    #[test]
+    fn endpoint_path_mismatch_is_reported() {
+        let dir = cross_boundary_workspace();
+        let graph = Graph::from_parts(
+            vec![
+                Node::file("web/src/api/client.ts"),
+                node(
+                    "web/src/api/client.ts::load",
+                    NodeKind::Function,
+                    "web/src/api/client.ts",
+                    1,
+                ),
+                canonical_node(
+                    "endpoint:http:GET:/api/orders/{param}",
+                    "GET /api/orders/{param}",
+                    NodeKind::ApiEndpoint,
+                    "src/api.rs",
+                    40,
+                ),
+            ],
+            vec![Edge {
+                src: "web/src/api/client.ts::load".into(),
+                dst: "endpoint:http:GET:/api/orders/{param}".into(),
+                relation: Relation::CallsEndpoint,
+                confidence: Confidence::Inferred,
+                file: Some("web/src/api/client.ts".into()),
+                line: 2,
+            }],
+        );
+        let report = audit(&graph, dir.path(), &AuditOptions::default());
+        assert_eq!(report.located, 0, "路径不同的端点不能被判成已核实");
+        assert_eq!(report.issues.len(), 1);
+        assert!(report.issues[0].reason.contains("没有出现目标名"));
+    }
+
+    #[test]
+    fn endpoint_prefix_must_end_on_a_path_boundary() {
+        let dir = cross_boundary_workspace();
+        // 源码里只有 `/api/usersX`,不该被 `/api/users` 前缀误判成命中。
+        fs::write(
+            dir.path().join("web/src/api/client.ts"),
+            "async function load() {\n  return this.request(`/api/usersX/1`);\n}\n",
+        )
+        .unwrap();
+        let graph = Graph::from_parts(
+            vec![
+                Node::file("web/src/api/client.ts"),
+                node(
+                    "web/src/api/client.ts::load",
+                    NodeKind::Function,
+                    "web/src/api/client.ts",
+                    1,
+                ),
+                canonical_node(
+                    "endpoint:http:GET:/api/users",
+                    "GET /api/users",
+                    NodeKind::ApiEndpoint,
+                    "src/api.rs",
+                    40,
+                ),
+            ],
+            vec![Edge {
+                src: "web/src/api/client.ts::load".into(),
+                dst: "endpoint:http:GET:/api/users".into(),
+                relation: Relation::CallsEndpoint,
+                confidence: Confidence::Inferred,
+                file: Some("web/src/api/client.ts".into()),
+                line: 2,
+            }],
+        );
+        let report = audit(&graph, dir.path(), &AuditOptions::default());
+        assert_eq!(report.located, 0, "前缀后接单词字符不算命中");
+    }
+
+    #[test]
+    fn table_edges_match_quoted_and_case_folded_names() {
+        let dir = cross_boundary_workspace();
+        let graph = Graph::from_parts(
+            vec![
+                Node::file("src/repo.rs"),
+                node("src/repo.rs::load", NodeKind::Function, "src/repo.rs", 1),
+                canonical_node(
+                    "table:users",
+                    "users",
+                    NodeKind::DbTable,
+                    "db/schema.sql",
+                    3,
+                ),
+            ],
+            vec![Edge {
+                src: "src/repo.rs::load".into(),
+                dst: "table:users".into(),
+                relation: Relation::ReadsTable,
+                confidence: Confidence::Inferred,
+                file: Some("src/repo.rs".into()),
+                line: 2,
+            }],
+        );
+        let report = audit(&graph, dir.path(), &AuditOptions::default());
+        assert_eq!(
+            report.located, 1,
+            r#"FROM "Users" 要能对上 table:users: {:?}"#,
+            report.issues
+        );
+        assert_eq!(report.by_relation["reads_table"].checked, 1);
+        assert_eq!(report.explained, 1);
+    }
+
+    #[test]
+    fn table_edges_reject_partial_word_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src/repo.rs"),
+            "fn load() {\n    sql(\"SELECT * FROM users_archive\");\n}\n",
+        )
+        .unwrap();
+        let graph = Graph::from_parts(
+            vec![
+                Node::file("src/repo.rs"),
+                node("src/repo.rs::load", NodeKind::Function, "src/repo.rs", 1),
+                canonical_node(
+                    "table:users",
+                    "users",
+                    NodeKind::DbTable,
+                    "db/schema.sql",
+                    3,
+                ),
+            ],
+            vec![Edge {
+                src: "src/repo.rs::load".into(),
+                dst: "table:users".into(),
+                relation: Relation::ReadsTable,
+                confidence: Confidence::Inferred,
+                file: Some("src/repo.rs".into()),
+                line: 2,
+            }],
+        );
+        let report = audit(&graph, dir.path(), &AuditOptions::default());
+        assert_eq!(report.located, 0, "users_archive 不是 users");
+        assert_eq!(report.issues.len(), 1);
+    }
+
+    #[test]
+    fn ordinary_symbols_keep_the_strict_label_match() {
+        // 放宽只对规范节点生效:普通符号仍按 label 原串核对。
+        let dir = workspace();
+        let graph = Graph::from_parts(
+            vec![
+                Node::file("src/a.rs"),
+                node("src/a.rs::caller", NodeKind::Function, "src/a.rs", 1),
+                node("src/b.rs::helper", NodeKind::Function, "src/b.rs", 1),
+            ],
+            vec![call_edge(
+                "src/a.rs::caller",
+                "src/b.rs::helper",
+                Confidence::Extracted,
+                "src/a.rs",
+                1,
+            )],
+        );
+        let strict = AuditOptions {
+            line_window: 0,
+            ..AuditOptions::default()
+        };
+        let report = audit(&graph, dir.path(), &strict);
+        assert_eq!(report.located, 0, "第 1 行没有 helper 字样");
+        assert_eq!(report.issues.len(), 1);
+
+        // 同一个文件里的普通调用仍然照旧命中。
+        let relaxed = AuditOptions::default();
+        assert_eq!(audit(&graph, dir.path(), &relaxed).located, 1);
+    }
+
+    #[test]
+    fn handled_by_edge_is_explained_by_handler_identity() {
+        // 端点 → 处理方:起点是语言无关的规范节点,处理函数唯一即可解释。
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("crates/server/src")).unwrap();
+        fs::write(
+            dir.path().join("crates/server/src/api.rs"),
+            "impl Bridge {\n    fn arch(&self) {}\n}\n",
+        )
+        .unwrap();
+        let graph = Graph::from_parts(
+            vec![
+                Node::file("crates/server/src/api.rs"),
+                canonical_node(
+                    "endpoint:http:GET:/api/view/arch",
+                    "GET /api/view/arch",
+                    NodeKind::ApiEndpoint,
+                    "crates/server/src/api.rs",
+                    1,
+                ),
+                node(
+                    "crates/server/src/api.rs::Bridge::arch",
+                    NodeKind::Method,
+                    "crates/server/src/api.rs",
+                    2,
+                ),
+            ],
+            vec![Edge {
+                src: "endpoint:http:GET:/api/view/arch".into(),
+                dst: "crates/server/src/api.rs::Bridge::arch".into(),
+                relation: Relation::HandledBy,
+                confidence: Confidence::Inferred,
+                file: Some("crates/server/src/api.rs".into()),
+                line: 2,
+            }],
+        );
+        let report = audit(&graph, dir.path(), &AuditOptions::default());
+        assert_eq!(report.checked, 1);
+        assert_eq!(report.located, 1, "行里出现了处理函数名");
+        assert_eq!(
+            report.explained, 1,
+            "处理函数全图唯一就是身份证据: {:?}",
+            report.issues
+        );
+        assert_eq!(report.by_evidence.get("unique_name"), Some(&1));
+        assert_eq!(report.by_relation["handled_by"].checked, 1);
+    }
+
+    #[test]
+    fn ambiguous_handler_is_not_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("crates/server/src")).unwrap();
+        fs::write(
+            dir.path().join("crates/server/src/api.rs"),
+            "fn dispatch() {\n    arch();\n}\n",
+        )
+        .unwrap();
+        let graph = Graph::from_parts(
+            vec![
+                Node::file("crates/server/src/api.rs"),
+                canonical_node(
+                    "endpoint:http:GET:/api/view/arch",
+                    "GET /api/view/arch",
+                    NodeKind::ApiEndpoint,
+                    "crates/server/src/api.rs",
+                    1,
+                ),
+                // 两个同名处理函数、都不在端点文件里,也没有 import 关系。
+                node(
+                    "crates/a/src/h.rs::arch",
+                    NodeKind::Function,
+                    "crates/a/src/h.rs",
+                    3,
+                ),
+                node(
+                    "crates/b/src/h.rs::arch",
+                    NodeKind::Function,
+                    "crates/b/src/h.rs",
+                    4,
+                ),
+            ],
+            vec![Edge {
+                src: "endpoint:http:GET:/api/view/arch".into(),
+                dst: "crates/a/src/h.rs::arch".into(),
+                relation: Relation::HandledBy,
+                confidence: Confidence::Inferred,
+                file: Some("crates/server/src/api.rs".into()),
+                line: 2,
+            }],
+        );
+        let report = audit(&graph, dir.path(), &AuditOptions::default());
+        assert_eq!(report.explained, 0, "同名处理函数不能被解释成唯一身份");
+        assert_eq!(report.by_evidence.get("unexplained"), Some(&1));
     }
 }

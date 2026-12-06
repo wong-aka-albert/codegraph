@@ -1,6 +1,8 @@
 //! 分层架构视图与跨分组 Contributing Links。
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
+
+use crate::ordered::{OrderedMap, OrderedSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -120,7 +122,7 @@ pub(crate) struct DependencyLink {
 struct EdgeAccumulator {
     seen: HashSet<PathEdge>,
     ref_count: usize,
-    relation_counts: BTreeMap<String, usize>,
+    relation_counts: OrderedMap<String, usize>,
     samples: Vec<PathEdge>,
 }
 
@@ -142,7 +144,7 @@ impl EdgeAccumulator {
 pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureView {
     let links = dependency_links(graph, &options.filters);
     let symbol_counts = symbol_counts(graph, &options.filters);
-    let mut files_by_group: BTreeMap<String, Vec<Node>> = BTreeMap::new();
+    let mut files_by_group: OrderedMap<String, Vec<Node>> = OrderedMap::new();
     for node in graph
         .nodes()
         .filter(|node| node.kind == NodeKind::File && options.filters.allows_node(node))
@@ -156,9 +158,9 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
         files.sort_by(|left, right| left.id.cmp(&right.id));
     }
 
-    let mut group_adjacency: BTreeMap<String, BTreeSet<String>> = files_by_group
+    let mut group_adjacency: OrderedMap<String, OrderedSet<String>> = files_by_group
         .keys()
-        .map(|group| (group.clone(), BTreeSet::new()))
+        .map(|group| (group.clone(), OrderedSet::new()))
         .collect();
     for link in &links {
         let src = group_of(&link.src_file);
@@ -168,7 +170,7 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
         }
     }
     let group_topology = Topology::build(&group_adjacency);
-    let mut connected: BTreeSet<String> = group_adjacency
+    let mut connected: OrderedSet<String> = group_adjacency
         .iter()
         .filter(|(_, targets)| !targets.is_empty())
         .map(|(group, _)| group.clone())
@@ -185,15 +187,15 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
         .collect();
     expanded.sort();
     expanded.dedup();
-    let expanded_set: BTreeSet<String> = expanded.iter().cloned().collect();
-    let expanded_topology: BTreeMap<String, Topology> = expanded
+    let expanded_set: OrderedSet<String> = expanded.iter().cloned().collect();
+    let expanded_topology: OrderedMap<String, Topology> = expanded
         .iter()
         .map(|group| {
-            let mut adjacency: BTreeMap<String, BTreeSet<String>> = files_by_group
+            let mut adjacency: OrderedMap<String, OrderedSet<String>> = files_by_group
                 .get(group)
                 .into_iter()
                 .flatten()
-                .map(|file| (file.id.clone(), BTreeSet::new()))
+                .map(|file| (file.id.clone(), OrderedSet::new()))
                 .collect();
             for link in links.iter().filter(|link| {
                 group_of(&link.src_file) == *group && group_of(&link.dst_file) == *group
@@ -210,7 +212,7 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
         })
         .collect();
 
-    let mut projected: BTreeMap<(String, String), EdgeAccumulator> = BTreeMap::new();
+    let mut projected: OrderedMap<(String, String), EdgeAccumulator> = OrderedMap::new();
     for link in links {
         let (src, dst) = display_pair(
             &link.src_file,
@@ -267,7 +269,7 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
             src,
             dst,
             ref_count: accumulator.ref_count,
-            relation_counts: accumulator.relation_counts,
+            relation_counts: accumulator.relation_counts.into_iter().collect(),
             sample_callsites: accumulator.samples,
             is_feedback_cycle: cycle,
             is_transitive_redundant: redundant,
@@ -305,8 +307,8 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
     });
     isolated_groups.sort_by(|left, right| left.path.cmp(&right.path));
 
-    let mut indegree: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut outdegree: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut indegree: OrderedMap<&str, usize> = OrderedMap::new();
+    let mut outdegree: OrderedMap<&str, usize> = OrderedMap::new();
     for edge in &edges {
         *outdegree.entry(edge.src.as_str()).or_default() += 1;
         *indegree.entry(edge.dst.as_str()).or_default() += 1;
@@ -383,7 +385,7 @@ fn contributing_filtered(
 fn display_pair(
     src_file: &str,
     dst_file: &str,
-    expanded: &BTreeSet<String>,
+    expanded: &OrderedSet<String>,
     expand_cross: bool,
 ) -> (String, String) {
     let src_group = group_of(src_file);
@@ -444,7 +446,7 @@ fn projected_relative<'a>(group: &str, file: &'a str) -> &'a str {
 }
 
 fn directory_count(group: &str, files: &[Node]) -> usize {
-    let mut directories = BTreeSet::new();
+    let mut directories = OrderedSet::new();
     for file in files {
         let relative = projected_relative(group, &file.file);
         let Some((parent, _)) = relative.rsplit_once('/') else {
@@ -465,7 +467,7 @@ fn directory_count(group: &str, files: &[Node]) -> usize {
 fn group_node(
     group: &str,
     files: &[Node],
-    symbol_counts: &BTreeMap<String, usize>,
+    symbol_counts: &OrderedMap<String, usize>,
     topology: &Topology,
 ) -> ArchNode {
     ArchNode {
@@ -496,12 +498,12 @@ fn append_expanded_nodes(
     nodes: &mut Vec<ArchNode>,
     group: &str,
     files: &[Node],
-    symbol_counts: &BTreeMap<String, usize>,
+    symbol_counts: &OrderedMap<String, usize>,
     file_topology: Option<&Topology>,
     group_topology: &Topology,
 ) {
     let group_id = format!("group:{group}");
-    let mut directories: BTreeMap<String, ArchNode> = BTreeMap::new();
+    let mut directories: OrderedMap<String, ArchNode> = OrderedMap::new();
     for file in files {
         let relative = projected_relative(group, &file.file);
         let directory_parts: Vec<&str> = relative
@@ -590,8 +592,8 @@ fn append_expanded_nodes(
     nodes.extend(directories.into_values());
 }
 
-pub(crate) fn symbol_counts(graph: &Graph, filters: &FilterOptions) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
+pub(crate) fn symbol_counts(graph: &Graph, filters: &FilterOptions) -> OrderedMap<String, usize> {
+    let mut counts = OrderedMap::new();
     for node in graph.nodes().filter(|node| {
         node.kind != NodeKind::File && !node.file.is_empty() && filters.allows_node(node)
     }) {
@@ -602,12 +604,12 @@ pub(crate) fn symbol_counts(graph: &Graph, filters: &FilterOptions) -> BTreeMap<
 
 /// 展开 `dir:<path>` 包节点为目录内文件，其它符号映射到其定义文件。
 pub(crate) fn dependency_links(graph: &Graph, filters: &FilterOptions) -> Vec<DependencyLink> {
-    let files: BTreeMap<String, &Node> = graph
+    let files: OrderedMap<String, &Node> = graph
         .nodes()
         .filter(|node| node.kind == NodeKind::File && filters.allows_node(node))
         .map(|node| (node.id.clone(), node))
         .collect();
-    let mut package_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut package_files: OrderedMap<String, Vec<String>> = OrderedMap::new();
     for edge in graph.edges().iter().filter(|edge| {
         edge.relation == crate::graph::Relation::Contains && edge.src.starts_with("dir:")
     }) {
@@ -662,8 +664,8 @@ pub(crate) fn dependency_links(graph: &Graph, filters: &FilterOptions) -> Vec<De
 
 fn owner_files(
     node: &Node,
-    files: &BTreeMap<String, &Node>,
-    package_files: &BTreeMap<String, Vec<String>>,
+    files: &OrderedMap<String, &Node>,
+    package_files: &OrderedMap<String, Vec<String>>,
 ) -> Vec<String> {
     if node.id.starts_with("dir:") {
         return package_files

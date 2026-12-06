@@ -1,6 +1,8 @@
 //! 代码库指标 Treemap 的路径树、单子目录压缩与文件度量聚合。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
+
+use crate::ordered::OrderedMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -93,7 +95,7 @@ struct MutableNode {
     label: String,
     path: String,
     file: Option<FileMetrics>,
-    children: BTreeMap<String, MutableNode>,
+    children: OrderedMap<String, MutableNode>,
 }
 
 impl MutableNode {
@@ -102,7 +104,7 @@ impl MutableNode {
             label,
             path,
             file: None,
-            children: BTreeMap::new(),
+            children: OrderedMap::new(),
         }
     }
 }
@@ -124,7 +126,7 @@ pub fn treemap_view(
     let selected: HashSet<&str> = files.iter().map(|node| node.file.as_str()).collect();
     let symbols = symbol_counts(graph, &options.filters);
     let coupling = cross_coupling(graph, options);
-    let mut unresolved = BTreeMap::new();
+    let mut unresolved = OrderedMap::new();
     for reference in &graph_file.unresolved {
         if selected.contains(reference.file.as_str()) {
             *unresolved.entry(reference.file.clone()).or_insert(0) += 1;
@@ -169,8 +171,8 @@ pub fn treemap_view(
     }
 }
 
-fn cross_coupling(graph: &Graph, options: &TreemapOptions) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::new();
+fn cross_coupling(graph: &Graph, options: &TreemapOptions) -> OrderedMap<String, usize> {
+    let mut counts = OrderedMap::new();
     let mut seen: HashSet<(String, String, PathEdge)> = HashSet::new();
     for link in dependency_links(graph, &options.filters) {
         if group_of(&link.src_file) == group_of(&link.dst_file)
@@ -192,14 +194,14 @@ fn isolated_symbols(
     graph: &Graph,
     options: &TreemapOptions,
     selected: &HashSet<&str>,
-) -> BTreeMap<String, usize> {
+) -> OrderedMap<String, usize> {
     let linked: HashSet<&str> = graph
         .edges()
         .iter()
         .filter(|edge| options.filters.allows_edge(edge))
         .flat_map(|edge| [edge.src.as_str(), edge.dst.as_str()])
         .collect();
-    let mut counts = BTreeMap::new();
+    let mut counts = OrderedMap::new();
     for node in graph.nodes().filter(|node| {
         node.kind != NodeKind::File
             && selected.contains(node.file.as_str())

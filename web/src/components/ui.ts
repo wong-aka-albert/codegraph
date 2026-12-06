@@ -136,6 +136,24 @@ export interface EndpointPresentation {
 
 /** 把内部节点 ID 还原成可读端点，保留完整文件路径用于消歧。 */
 export function endpointPresentation(id: string): EndpointPresentation {
+  // 跨端规范中间节点：展示可读的协议口径，而不是内部 ID 前缀。
+  if (id.startsWith("endpoint:")) {
+    const rest = id.slice("endpoint:".length);
+    const schemeEnd = rest.indexOf(":");
+    if (schemeEnd < 0) return { name: rest, file: null };
+    const scheme = rest.slice(0, schemeEnd);
+    const tail = rest.slice(schemeEnd + 1);
+    if (scheme === "http") {
+      const methodEnd = tail.indexOf(":");
+      if (methodEnd > 0) {
+        return { name: `${tail.slice(0, methodEnd)} ${tail.slice(methodEnd + 1)}`, file: null };
+      }
+    }
+    return { name: tail, file: null };
+  }
+  if (id.startsWith("table:")) {
+    return { name: id.slice("table:".length), file: null };
+  }
   if (/^(file|dir|group):/.test(id)) {
     return { name: id.replace(/^(file|dir|group):/, ""), file: null };
   }
@@ -162,6 +180,11 @@ export function relationPresentation(relation: PathEdge["relation"]): {
     case "contains": return { action: "包含", sourceRole: "容器", targetRole: "包含项" };
     case "defines": return { action: "定义", sourceRole: "定义方", targetRole: "定义项" };
     case "uses": return { action: "使用", sourceRole: "使用方", targetRole: "被使用符号" };
+    case "calls_endpoint": return { action: "跨端调用", sourceRole: "调用方", targetRole: "接口端点" };
+    case "handled_by": return { action: "路由绑定", sourceRole: "接口端点", targetRole: "处理方" };
+    case "reads_table": return { action: "读取", sourceRole: "读取方", targetRole: "数据表" };
+    case "writes_table": return { action: "写入", sourceRole: "写入方", targetRole: "数据表" };
+    case "foreign_key": return { action: "外键引用", sourceRole: "子表", targetRole: "父表" };
   }
 }
 
@@ -178,6 +201,10 @@ export function kindIcon(kind: string): string {
       return "ƒ";
     case "file":
       return "▤";
+    case "api_endpoint":
+      return "⇄";
+    case "db_table":
+      return "▥";
     case "module":
     case "group":
       return "▦";

@@ -60,4 +60,135 @@ describe("View Recipe URL 持久化", () => {
     expect(parseRecipe("v=flow").flowGranularity).toBe("group");
     expect(parseRecipe("v=domain").domainScope).toBeNull();
   });
+
+  it("contracts 视图的协议/健康态/作用域/前缀/预算完整往返", () => {
+    const recipe = defaultRecipe();
+    recipe.view = "contracts";
+    recipe.focus = null;
+    recipe.filters = { hide_tests: true, extracted_only: true, relations: ["calls", "references"] };
+    recipe.contractProtocols = ["mcp", "http"];
+    recipe.contractHealth = ["orphan_server", "dangling_client"];
+    recipe.contractScope = "crates/codegraph-viz-server";
+    recipe.contractPathPrefix = "/api/";
+    recipe.contractLimit = 120;
+    recipe.contractHideTests = false;
+    const encoded = serializeRecipe(recipe);
+    expect(encoded).toContain("v=contracts");
+    expect(encoded).toContain("protocols=http%2Cmcp");
+    expect(encoded).toContain("health=dangling_client%2Corphan_server");
+    expect(encoded).toContain("contract_scope=crates%2Fcodegraph-viz-server");
+    expect(encoded).toContain("contract_path_prefix=%2Fapi%2F");
+    expect(encoded).toContain("contract_limit=120");
+    expect(encoded).toContain("contract_hide_tests=0");
+    const decoded = parseRecipe(`#${encoded}`);
+    expect(decoded).toEqual({
+      ...recipe,
+      contractProtocols: ["http", "mcp"],
+      contractHealth: ["dangling_client", "orphan_server"],
+    });
+    expect(serializeRecipe(decoded)).toBe(encoded);
+  });
+
+  it("data_model 是合法视图；无契约字段的旧 URL 仍按默认值恢复", () => {
+    expect(parseRecipe("v=data_model").view).toBe("data_model");
+    expect(serializeRecipe({ ...defaultRecipe(), view: "data_model" })).toContain("v=data_model");
+
+    const legacy = "v=path&focus=a&from=a&to=b&in=1&out=2&depth=3&expanded=crates%2Fa"
+      + "&hide_tests=0&extracted=1&relations=calls,references&reduce=1&expand_cross=0"
+      + "&type=0&audit=0&impact=0&lane=file&flow_depth=6&max_steps=200&max_nodes=90"
+      + "&flow_hide_tests=0&collapse_same_lane=1&collapse_fanout_over=12&flow_mode=topology"
+      + "&domain_limit=120&domain_hide_tests=0&hide_isolated=0&hide_scaffolding=0&signature_refs=1";
+    const decoded = parseRecipe(`#${legacy}`);
+    expect(decoded.view).toBe("path");
+    expect(decoded.from).toBe("a");
+    expect(decoded.to).toBe("b");
+    expect(decoded.pathDepth).toBe(3);
+    expect(decoded.expanded).toEqual(["crates/a"]);
+    expect(decoded.filters).toEqual({
+      hide_tests: false,
+      extracted_only: true,
+      relations: ["calls", "references"],
+    });
+    expect(decoded.flowGranularity).toBe("file");
+    expect(decoded.flowMode).toBe("topology");
+    expect(decoded.contractProtocols).toEqual([]);
+    expect(decoded.contractHealth).toEqual([]);
+    expect(decoded.contractScope).toBeNull();
+    expect(decoded.contractPathPrefix).toBeNull();
+    expect(decoded.contractLimit).toBe(100);
+    expect(decoded.contractHideTests).toBe(true);
+  });
+
+  it("旧 7 个视图值全部保持可解析，非法协议/健康态被过滤并收敛预算", () => {
+    for (const view of ["architecture", "dsm", "treemap", "flow", "butterfly", "path", "domain"]) {
+      expect(parseRecipe(`v=${view}`).view).toBe(view);
+    }
+    const decoded = parseRecipe(
+      "v=contracts&protocols=mcp,unknown,mcp&health=connected,weird"
+      + "&contract_scope=%20%20web%20%20&contract_path_prefix=%2Fapi%2F&contract_limit=500",
+    );
+    expect(decoded.view).toBe("contracts");
+    expect(decoded.contractProtocols).toEqual(["mcp"]);
+    expect(decoded.contractHealth).toEqual(["connected"]);
+    expect(decoded.contractScope).toBe("web");
+    expect(decoded.contractPathPrefix).toBe("/api/");
+    expect(decoded.contractLimit).toBe(200);
+    expect(parseRecipe("v=contracts&contract_limit=0").contractLimit).toBe(10);
+    expect(parseRecipe("v=contracts&contract_limit=NaN").contractLimit).toBe(100);
+    expect(parseRecipe("v=contracts&contract_hide_tests=0").contractHideTests).toBe(false);
+    expect(parseRecipe("v=contracts&contract_hide_tests=garbage").contractHideTests).toBe(true);
+  });
+
+  it("数据模型字段完整往返：模式/焦点/作用域/共写/跳数/预算/独立隐藏测试", () => {
+    const recipe = defaultRecipe();
+    recipe.view = "data_model";
+    recipe.dataMode = "erd";
+    recipe.dataFocusTable = "table:orders";
+    recipe.dataScope = "crates/orders";
+    recipe.dataSharedWritesOnly = true;
+    recipe.dataErdHops = 2;
+    recipe.dataLimit = 40;
+    recipe.dataHideTests = false;
+    // 序列化会把 relations 排序，先归一化再比对完整往返。
+    recipe.filters = { ...recipe.filters, relations: [...recipe.filters.relations].sort() };
+    const encoded = serializeRecipe(recipe);
+    expect(encoded).toContain("v=data_model");
+    expect(encoded).toContain("data_mode=erd");
+    expect(encoded).toContain("data_focus_table=table%3Aorders");
+    expect(encoded).toContain("data_scope=crates%2Forders");
+    expect(encoded).toContain("shared_writes_only=1");
+    expect(encoded).toContain("erd_hops=2");
+    expect(encoded).toContain("data_limit=40");
+    expect(encoded).toContain("data_hide_tests=0");
+    const decoded = parseRecipe(`#${encoded}`);
+    expect(decoded).toEqual(recipe);
+    expect(serializeRecipe(decoded)).toBe(encoded);
+  });
+
+  it("旧 data_model URL 缺省时按默认值恢复，非法模式/跳数/预算安全收敛", () => {
+    const decoded = parseRecipe("v=data_model");
+    expect(decoded.view).toBe("data_model");
+    expect(decoded.dataMode).toBe("ownership");
+    expect(decoded.dataFocusTable).toBeNull();
+    expect(decoded.dataScope).toBeNull();
+    expect(decoded.dataSharedWritesOnly).toBe(false);
+    expect(decoded.dataErdHops).toBe(1);
+    expect(decoded.dataLimit).toBe(80);
+    // 独立开关默认 1，与 core DataModelOptions 一致。
+    expect(decoded.dataHideTests).toBe(true);
+
+    expect(parseRecipe("v=data_model&data_mode=graph").dataMode).toBe("ownership");
+    expect(parseRecipe("v=data_model&data_mode=erd&erd_hops=9").dataErdHops).toBe(2);
+    expect(parseRecipe("v=data_model&erd_hops=0").dataErdHops).toBe(1);
+    expect(parseRecipe("v=data_model&data_limit=500").dataLimit).toBe(200);
+    expect(parseRecipe("v=data_model&data_limit=1").dataLimit).toBe(10);
+    expect(parseRecipe("v=data_model&data_limit=NaN").dataLimit).toBe(80);
+    expect(parseRecipe("v=data_model&data_hide_tests=0").dataHideTests).toBe(false);
+    expect(parseRecipe("v=data_model&data_hide_tests=garbage").dataHideTests).toBe(true);
+    // 空白作用域/焦点归一为 null，不写脏值。
+    expect(parseRecipe("v=data_model&data_scope=%20%20&data_focus_table=%20").dataScope).toBeNull();
+    expect(parseRecipe("v=data_model&data_scope=%20%20").dataFocusTable).toBeNull();
+    // 其他视图不受新字段影响。
+    expect(parseRecipe("v=contracts").dataMode).toBe("ownership");
+  });
 });

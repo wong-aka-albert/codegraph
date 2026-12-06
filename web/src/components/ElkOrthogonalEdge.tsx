@@ -25,6 +25,14 @@ export interface RoutedEdgeData extends Record<string, unknown> {
   curved?: boolean;
   /** 领域语义端点；默认仍是普通实心三角。 */
   arrow?: "filled" | "hollow" | "diamond";
+  /**
+   * 边标签的语义 class。
+   *
+   * 标签通过 EdgeLabelRenderer 渲染在独立的 label 层，不在 edge 元素内部——
+   * 所以 `.data-edge-writes_table .elk-edge-label` 这类祖先选择器永远匹配不到；
+   * 语义色必须由标签自己携带。
+   */
+  labelClass?: string;
 }
 
 function withoutDuplicates(points: LayoutPoint[]): LayoutPoint[] {
@@ -140,7 +148,7 @@ export function ElkOrthogonalEdge(props: EdgeProps<Edge<RoutedEdgeData>>) {
       {label !== undefined && label !== "" && (
         <EdgeLabelRenderer>
           <div
-            className={`elk-edge-label ${selected ? "selected" : ""}`}
+            className={`elk-edge-label ${selected ? "selected" : ""} ${data?.labelClass ?? ""}`}
             style={{
               position: "absolute",
               transform: `translate(-50%, -50%) translate(${labelPos.x}px,${labelPos.y}px)`,

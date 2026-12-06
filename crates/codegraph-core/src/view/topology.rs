@@ -1,6 +1,8 @@
 //! 视图共享的有向图拓扑:SCC 缩点、稳定拓扑层与 DAG 传递冗余识别。
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
+
+use crate::ordered::{OrderedMap, OrderedSet};
 
 use crate::query::strongly_connected;
 
@@ -9,20 +11,20 @@ pub(crate) struct Topology {
     /// 按最小节点 ID 排序的强连通分量。
     pub(crate) components: Vec<Vec<String>>,
     /// 原节点 → 分量下标。
-    pub(crate) component_of: BTreeMap<String, usize>,
+    pub(crate) component_of: OrderedMap<String, usize>,
     /// 缩点 DAG 的拓扑序（依赖方在被依赖方之前）。
     pub(crate) order: Vec<usize>,
     /// 每个分量的最长拓扑层。
     pub(crate) layers: Vec<usize>,
     /// 缩点 DAG 中可由更长的其它路径替代的原始节点对。
-    pub(crate) redundant: BTreeSet<(String, String)>,
+    pub(crate) redundant: OrderedSet<(String, String)>,
     /// 含环分量（含单节点自环）。
-    cyclic_components: BTreeSet<usize>,
+    cyclic_components: OrderedSet<usize>,
 }
 
 impl Topology {
-    pub(crate) fn build(adjacency: &BTreeMap<String, BTreeSet<String>>) -> Self {
-        let mut list_adjacency: BTreeMap<String, Vec<String>> = adjacency
+    pub(crate) fn build(adjacency: &OrderedMap<String, OrderedSet<String>>) -> Self {
+        let mut list_adjacency: OrderedMap<String, Vec<String>> = adjacency
             .iter()
             .map(|(node, targets)| (node.clone(), targets.iter().cloned().collect()))
             .collect();
@@ -36,17 +38,17 @@ impl Topology {
             component.sort();
         }
         components.sort();
-        let component_of: BTreeMap<String, usize> = components
+        let component_of: OrderedMap<String, usize> = components
             .iter()
             .enumerate()
             .flat_map(|(index, component)| component.iter().map(move |node| (node.clone(), index)))
             .collect();
 
-        let mut dag: BTreeMap<usize, BTreeSet<usize>> = (0..components.len())
-            .map(|index| (index, BTreeSet::new()))
+        let mut dag: OrderedMap<usize, OrderedSet<usize>> = (0..components.len())
+            .map(|index| (index, OrderedSet::new()))
             .collect();
-        let mut reverse: BTreeMap<usize, BTreeSet<usize>> = dag.clone();
-        let mut cyclic_components = BTreeSet::new();
+        let mut reverse: OrderedMap<usize, OrderedSet<usize>> = dag.clone();
+        let mut cyclic_components = OrderedSet::new();
         for (src, targets) in adjacency {
             let Some(&src_component) = component_of.get(src) else {
                 continue;
@@ -69,8 +71,8 @@ impl Topology {
             }
         }
 
-        let mut indegree: BTreeMap<usize, usize> = (0..components.len())
-            .map(|index| (index, reverse.get(&index).map_or(0, BTreeSet::len)))
+        let mut indegree: OrderedMap<usize, usize> = (0..components.len())
+            .map(|index| (index, reverse.get(&index).map_or(0, OrderedSet::len)))
             .collect();
         let mut ready: VecDeque<usize> = indegree
             .iter()
@@ -91,7 +93,7 @@ impl Topology {
         }
         // SCC 缩点后理论上必为 DAG；即使输入异常也保持输出完整且确定。
         if order.len() != components.len() {
-            let present: BTreeSet<usize> = order.iter().copied().collect();
+            let present: OrderedSet<usize> = order.iter().copied().collect();
             order.extend((0..components.len()).filter(|index| !present.contains(index)));
         }
 
@@ -104,9 +106,9 @@ impl Topology {
         }
 
         // 反向拓扑递推可达闭包；直接边 u→v 冗余当且仅当另一个直接后继能到 v。
-        let mut reachable: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let mut reachable: OrderedMap<usize, OrderedSet<usize>> = OrderedMap::new();
         for node in order.iter().rev() {
-            let mut targets = BTreeSet::new();
+            let mut targets = OrderedSet::new();
             for next in dag.get(node).into_iter().flatten() {
                 targets.insert(*next);
                 if let Some(descendants) = reachable.get(next) {
@@ -115,7 +117,7 @@ impl Topology {
             }
             reachable.insert(*node, targets);
         }
-        let mut redundant = BTreeSet::new();
+        let mut redundant = OrderedSet::new();
         for (src, targets) in adjacency {
             let Some(&src_component) = component_of.get(src) else {
                 continue;

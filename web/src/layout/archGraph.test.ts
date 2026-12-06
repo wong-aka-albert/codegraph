@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import ELK from "elkjs/lib/elk.bundled.js";
 import type { ElkNode } from "elkjs/lib/elk-api";
 import type { ArchNode } from "../api/types";
-import { ARCH_LAYOUT_OPTIONS, architectureLayoutGraph } from "./archGraph";
+import { ARCH_LAYOUT_OPTIONS, archEdgeVisual, architectureLayoutGraph } from "./archGraph";
 
 function node(
   id: string,
@@ -85,5 +85,69 @@ describe("architectureLayoutGraph", () => {
     const src = core?.children?.find((entry) => entry.id === "dir:crates/core/src");
     expect(src?.edges?.map((edge) => edge.id)).toEqual(["e0"]);
     expect(graph.edges?.map((edge) => edge.id)).toEqual(["e1"]);
+  });
+});
+
+describe("架构边视觉：跨边界关系不与源码直连混同", () => {
+  it("纯 HTTP 契约边画成虚线并带 HTTP 前缀", () => {
+    const visual = archEdgeVisual({
+      is_feedback_cycle: false,
+      ref_count: 16,
+      relation_counts: { calls_endpoint: 16 },
+    });
+    expect(visual.label).toBe("HTTP ×16");
+    expect(visual.labelClass).toBe("edge-http");
+    expect(visual.strokeDasharray).toBe("6 4");
+    expect(visual.className).toContain("boundary-edge");
+    expect(visual.pureBoundary).toBe(true);
+  });
+
+  it("纯表关系（读写/外键）用数据语义色并标「表」", () => {
+    const visual = archEdgeVisual({
+      is_feedback_cycle: false,
+      ref_count: 3,
+      relation_counts: { reads_table: 2, writes_table: 1 },
+    });
+    expect(visual.label).toBe("表 ×3");
+    expect(visual.labelClass).toBe("edge-table");
+    expect(visual.stroke).toBe("var(--data-fk)");
+    expect(visual.pureBoundary).toBe(true);
+  });
+
+  it("源码直连与跨边界混合时仍是普通颜色，但保留虚线与前缀", () => {
+    const visual = archEdgeVisual({
+      is_feedback_cycle: false,
+      ref_count: 5,
+      relation_counts: { calls: 4, calls_endpoint: 1 },
+    });
+    expect(visual.pureBoundary).toBe(false);
+    expect(visual.stroke).toBe("var(--accent)");
+    expect(visual.label).toBe("HTTP ×5");
+  });
+
+  it("循环回边优先红色虚线，并保留跨边界标记", () => {
+    const visual = archEdgeVisual({
+      is_feedback_cycle: true,
+      ref_count: 2,
+      relation_counts: { calls_endpoint: 2 },
+    });
+    expect(visual.label).toBe("↺ HTTP ×2");
+    expect(visual.stroke).toBe("var(--sem-risk)");
+    expect(visual.strokeDasharray).toBe("7 5");
+  });
+
+  it("普通源码边完全不受影响", () => {
+    const visual = archEdgeVisual({
+      is_feedback_cycle: false,
+      ref_count: 9,
+      relation_counts: { calls: 6, imports: 3 },
+    });
+    expect(visual).toEqual({
+      label: "×9",
+      stroke: "var(--edge-default)",
+      className: "",
+      labelClass: "",
+      pureBoundary: false,
+    });
   });
 });

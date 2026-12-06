@@ -1,6 +1,6 @@
 //! 全局领域类型与关系图：纯计算、有界且可回到源码核验。
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::ordered::{OrderedMap, OrderedSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -148,7 +148,7 @@ pub fn domain_model_view(graph: &Graph, options: &DomainOptions) -> DomainModelV
         .edges()
         .iter()
         .any(|edge| edge.relation == Relation::HasField);
-    let type_nodes: BTreeMap<NodeId, &Node> = graph
+    let type_nodes: OrderedMap<NodeId, &Node> = graph
         .nodes()
         .filter(|node| is_domain_type(node.kind) && options.filters.allows_node(node))
         .map(|node| (node.id.clone(), node))
@@ -166,7 +166,7 @@ pub fn domain_model_view(graph: &Graph, options: &DomainOptions) -> DomainModelV
     let methods = collect_methods(&graph, &type_nodes);
 
     let mut isolated_types = Vec::new();
-    let mut eligible = BTreeSet::new();
+    let mut eligible = OrderedSet::new();
     for (id, node) in &type_nodes {
         let degree =
             in_degrees.get(id).copied().unwrap_or(0) + out_degrees.get(id).copied().unwrap_or(0);
@@ -291,7 +291,7 @@ fn domain_edge_kind(
 
 fn collect_domain_edges<'a>(
     graph: &'a Graph,
-    types: &BTreeMap<NodeId, &Node>,
+    types: &OrderedMap<NodeId, &Node>,
     options: &DomainOptions,
     fallback: bool,
 ) -> Vec<TypedEdge<'a>> {
@@ -311,9 +311,9 @@ fn collect_domain_edges<'a>(
         .collect()
 }
 
-fn degrees(edges: &[TypedEdge<'_>]) -> (BTreeMap<NodeId, usize>, BTreeMap<NodeId, usize>) {
-    let mut incoming = BTreeMap::new();
-    let mut outgoing = BTreeMap::new();
+fn degrees(edges: &[TypedEdge<'_>]) -> (OrderedMap<NodeId, usize>, OrderedMap<NodeId, usize>) {
+    let mut incoming = OrderedMap::new();
+    let mut outgoing = OrderedMap::new();
     for edge in edges {
         *outgoing.entry(edge.edge.src.clone()).or_insert(0) += 1;
         *incoming.entry(edge.edge.dst.clone()).or_insert(0) += 1;
@@ -337,14 +337,14 @@ fn is_scaffolding(graph: &Graph, node: &Node, degree: usize) -> bool {
 
 fn scoped_candidates(
     scope: Option<&str>,
-    eligible: &BTreeSet<NodeId>,
+    eligible: &OrderedSet<NodeId>,
     edges: &[TypedEdge<'_>],
-) -> BTreeSet<NodeId> {
+) -> OrderedSet<NodeId> {
     let Some(scope) = scope else {
         return eligible.clone();
     };
     // 调用方先按 node.file 过滤核心集合；这里通过边的端点补齐外部直接邻居。
-    let mut core = BTreeSet::new();
+    let mut core = OrderedSet::new();
     for edge in edges {
         for id in [&edge.edge.src, &edge.edge.dst] {
             if eligible.contains(id) {
@@ -381,7 +381,7 @@ fn scoped_candidates(
 fn centrality(
     id: &str,
     edges: &[TypedEdge<'_>],
-    methods: &BTreeMap<NodeId, BTreeMap<NodeId, &Node>>,
+    methods: &OrderedMap<NodeId, OrderedMap<NodeId, &Node>>,
 ) -> usize {
     let mut contracts = 0usize;
     let mut fields = 0usize;
@@ -397,13 +397,13 @@ fn centrality(
             DomainEdgeKind::References => {}
         }
     }
-    contracts * 4 + fields * 2 + methods.get(id).map_or(0, BTreeMap::len) + degree
+    contracts * 4 + fields * 2 + methods.get(id).map_or(0, OrderedMap::len) + degree
 }
 
 fn ranked_nodes(
-    ids: &BTreeSet<NodeId>,
+    ids: &OrderedSet<NodeId>,
     edges: &[TypedEdge<'_>],
-    methods: &BTreeMap<NodeId, BTreeMap<NodeId, &Node>>,
+    methods: &OrderedMap<NodeId, OrderedMap<NodeId, &Node>>,
 ) -> Vec<NodeId> {
     let mut ranked: Vec<NodeId> = ids.iter().cloned().collect();
     ranked.sort_by(|left, right| {
@@ -416,12 +416,12 @@ fn ranked_nodes(
 
 fn select_nodes(
     graph: &Graph,
-    candidates: &BTreeSet<NodeId>,
+    candidates: &OrderedSet<NodeId>,
     scope: Option<&str>,
     edges: &[TypedEdge<'_>],
-    methods: &BTreeMap<NodeId, BTreeMap<NodeId, &Node>>,
+    methods: &OrderedMap<NodeId, OrderedMap<NodeId, &Node>>,
     limit: usize,
-) -> BTreeSet<NodeId> {
+) -> OrderedSet<NodeId> {
     let mut ranked = ranked_nodes(candidates, edges, methods);
     if let Some(scope) = scope {
         // 作用域内核心类型优先于高中心度的外部邻居。
@@ -434,8 +434,8 @@ fn select_nodes(
     }
 
     // 全仓模式先给每个顶层分组一个代表，再按中心度填满剩余预算。
-    let mut represented = BTreeSet::new();
-    let mut selected = BTreeSet::new();
+    let mut represented = OrderedSet::new();
+    let mut selected = OrderedSet::new();
     for id in &ranked {
         let Some(node) = graph.node(id) else {
             continue;
@@ -455,9 +455,9 @@ fn select_nodes(
 
 fn collect_methods<'a>(
     graph: &'a Graph,
-    types: &BTreeMap<NodeId, &Node>,
-) -> BTreeMap<NodeId, BTreeMap<NodeId, &'a Node>> {
-    let mut methods: BTreeMap<NodeId, BTreeMap<NodeId, &Node>> = BTreeMap::new();
+    types: &OrderedMap<NodeId, &Node>,
+) -> OrderedMap<NodeId, OrderedMap<NodeId, &'a Node>> {
+    let mut methods: OrderedMap<NodeId, OrderedMap<NodeId, &Node>> = OrderedMap::new();
     for method in graph.nodes().filter(|node| node.kind == NodeKind::Method) {
         if let Some((parent, _)) = method.id.rsplit_once("::")
             && let Some(owner) = types.get(parent)
@@ -495,7 +495,7 @@ fn domain_node(
     node: &Node,
     scope: Option<&str>,
     edges: &[TypedEdge<'_>],
-    methods: &BTreeMap<NodeId, BTreeMap<NodeId, &Node>>,
+    methods: &OrderedMap<NodeId, OrderedMap<NodeId, &Node>>,
     in_degree: usize,
     out_degree: usize,
 ) -> DomainTypeNode {
@@ -544,13 +544,13 @@ fn domain_node(
         .iter()
         .filter(|edge| edge.kind == DomainEdgeKind::HasField)
         .map(|edge| edge.edge.dst.clone())
-        .collect::<BTreeSet<_>>()
+        .collect::<OrderedSet<_>>()
         .len();
     let impl_count = outgoing
         .iter()
         .filter(|edge| edge.kind == DomainEdgeKind::Implements)
         .map(|edge| edge.edge.dst.clone())
-        .collect::<BTreeSet<_>>()
+        .collect::<OrderedSet<_>>()
         .len();
     let container_path = if scope.is_some() {
         node.file.clone()
@@ -587,7 +587,7 @@ fn visibility_rank(node: &Node) -> u8 {
 }
 
 fn containers_for(nodes: &[DomainTypeNode], scoped: bool) -> Vec<DomainContainer> {
-    let mut containers: BTreeMap<String, usize> = BTreeMap::new();
+    let mut containers: OrderedMap<String, usize> = OrderedMap::new();
     for node in nodes {
         let path = if scoped {
             node.file.clone()
@@ -611,9 +611,9 @@ fn containers_for(nodes: &[DomainTypeNode], scoped: bool) -> Vec<DomainContainer
         .collect()
 }
 
-fn aggregate_edges(edges: &[TypedEdge<'_>], selected: &BTreeSet<NodeId>) -> Vec<DomainEdge> {
-    let mut aggregated: BTreeMap<(NodeId, NodeId, DomainEdgeKind), EdgeAccumulator> =
-        BTreeMap::new();
+fn aggregate_edges(edges: &[TypedEdge<'_>], selected: &OrderedSet<NodeId>) -> Vec<DomainEdge> {
+    let mut aggregated: OrderedMap<(NodeId, NodeId, DomainEdgeKind), EdgeAccumulator> =
+        OrderedMap::new();
     for typed in edges {
         if !selected.contains(&typed.edge.src) || !selected.contains(&typed.edge.dst) {
             continue;

@@ -1,0 +1,53 @@
+/**
+ * 视图内部的跨视图上下文动作。
+ *
+ * 本文件包含:
+ * - [`FlowToPathAction`] —执行流已选入口时，在 Flow 工具栏显示「在路径追踪中查下游 →」，
+ *   设置 `path.from = focus`;
+ * - [`ContractToFlowAction`] —接口契约选中服务端函数/方法 Handler 时，在契约工具栏显示
+ *   「展开执行流 →」，设置 `flow.focus = handler`。
+ *
+ * 约束:两个动作都渲染在各自视图**已有**的工具栏里，不新增任何全局布局行;
+ * recipe 变换全部来自 [`pathFromEntry`]/[`flowFromHandler`] 纯函数，条件不成立时返回 `null`。
+ */
+
+import type { ContractPartyNode } from "../api/types";
+import type { ViewRecipe } from "../state/recipe";
+import { flowFromHandler, pathFromEntry } from "../state/viewShortcuts";
+
+interface FlowToPathProps {
+  recipe: ViewRecipe;
+  onRecipe(recipe: ViewRecipe): void;
+}
+
+export function FlowToPathAction({ recipe, onRecipe }: FlowToPathProps) {
+  const next = pathFromEntry(recipe);
+  if (!next) return null;
+  return (
+    <button
+      type="button"
+      className="view-action"
+      title={`以 ${next.from} 为起点追踪下游`}
+      onClick={() => onRecipe(next)}
+    >在路径追踪中查下游 →</button>
+  );
+}
+
+interface ContractToFlowProps {
+  recipe: ViewRecipe;
+  handler: ContractPartyNode | null;
+  onRecipe(recipe: ViewRecipe): void;
+}
+
+export function ContractToFlowAction({ recipe, handler, onRecipe }: ContractToFlowProps) {
+  const next = flowFromHandler(recipe, handler);
+  if (!next || !handler) return null;
+  return (
+    <button
+      type="button"
+      className="view-action"
+      title={`以 ${handler.label} 为入口展开执行流`}
+      onClick={() => onRecipe(next)}
+    >展开执行流 →</button>
+  );
+}

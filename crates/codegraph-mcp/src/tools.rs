@@ -8,15 +8,17 @@
 //! 工具面只暴露"任务级"查询(找符号、谁调用、影响面、仓库地图),
 //! 不暴露整张图;所有结果带 `file:line`,并受 `limit`/`budget` 约束。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use codegraph_core::{
-    ArchOptions, ContextSide, DEFAULT_IMPACT_RELATIONS, DomainOptions, FilterOptions,
-    FlowLaneGranularity, FlowOptions, Graph, Node, NodeKind, QueryOptions, Relation, ResolveError,
-    SymbolQuery, architecture_view, callees, callers, code_map, contributing_links_for_endpoints,
-    domain_model_view, entry_flow_view, impact_many, import_cycles, resolve_target, search,
-    symbol_context, trace_paths,
+    ArchOptions, ContextSide, ContractHealth, ContractOptions, ContractPartyNode, ContractProtocol,
+    ContractSide, DEFAULT_IMPACT_RELATIONS, DataModelEdge, DataModelOptions, DataModelView,
+    DataPartyNode, DataTableNode, DataViewMode, DomainOptions, FilterOptions, FlowLaneGranularity,
+    FlowOptions, Graph, Node, NodeKind, QueryOptions, Relation, ResolveError, SymbolQuery,
+    architecture_view, callees, callers, code_map, contracts_view,
+    contributing_links_for_endpoints, data_model_view, domain_model_view, entry_flow_view,
+    impact_many, import_cycles, resolve_target, search, symbol_context, trace_paths,
 };
 use serde_json::{Value, json};
 
@@ -263,6 +265,47 @@ pub fn definitions() -> Value {
                     "include_signature_refs": { "type": "boolean", "default": false, "description": "是否展示低优先级 references 签名边" }
                 }
             }
+        },
+        {
+            "name": "query_contracts",
+            "description": "查询接口契约与跨端通信：HTTP/RPC/MCP 端点及健康态(已联通/悬空调用/无站内调用)、调用方与处理方 file:line；端点与每侧参与方都有预算上限，不返回整图。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "protocol": {
+                        "oneOf": [
+                            { "type": "string", "enum": ["http", "rpc", "mcp"] },
+                            { "type": "array", "items": { "type": "string", "enum": ["http", "rpc", "mcp"] } }
+                        ],
+                        "description": "可选:协议过滤；单值或数组，缺省表示全部"
+                    },
+                    "health": {
+                        "oneOf": [
+                            { "type": "string", "enum": ["connected", "dangling_client", "orphan_server"] },
+                            { "type": "array", "items": { "type": "string", "enum": ["connected", "dangling_client", "orphan_server"] } }
+                        ],
+                        "description": "可选:健康态过滤；单值或数组，缺省表示全部"
+                    },
+                    "path_prefix": { "type": "string", "description": "可选:路径或端点名前缀，如 /api/" },
+                    "scope": { "type": "string", "description": "可选:调用方/处理方或端点定义所在文件与顶层分组前缀" },
+                    "limit": { "type": "integer", "minimum": 10, "maximum": 200, "default": 40 },
+                    "hide_tests": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "query_tables",
+            "description": "查询数据表读写所有权与局部外键邻域：按顶层业务分组判定单域持有/多域共写/只读/隐式表(代码有读写但无 DDL)，每张表列出读/写方与外键的 file:line(readers/writers 的 file:line 是读/写发生处)；传 table 得到该表完整所有权 + 1 跳外键邻域。参与方与外键都有预算上限，不返回整图。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "table": { "type": "string", "description": "可选:单表查询(table:orders 或 orders)，附带 1 跳外键邻域" },
+                    "scope": { "type": "string", "description": "可选:表定义或读/写方所在文件与顶层分组前缀" },
+                    "shared_writes_only": { "type": "boolean", "default": false, "description": "可选:只看被 2 个及以上顶层分组共写的表" },
+                    "limit": { "type": "integer", "minimum": 10, "maximum": 200, "default": 40 },
+                    "hide_tests": { "type": "boolean", "default": true }
+                }
+            }
         }
     ]);
     for tool in definitions.as_array_mut().into_iter().flatten() {
@@ -295,6 +338,8 @@ pub fn call(service: &GraphService, name: &str, args: &Value) -> Result<Value, T
         "refresh" => refresh_tool(service),
         "entry_flow" => entry_flow_tool(service, args),
         "domain_model" => domain_model_tool(service, args),
+        "query_contracts" => query_contracts_tool(service, args),
+        "query_tables" => query_tables_tool(service, args),
         _ => Err(ToolError::invalid(format!("未知工具: {name}"))),
     }
 }
@@ -1170,6 +1215,445 @@ fn domain_model_tool(service: &GraphService, args: &Value) -> Result<Value, Tool
     })))
 }
 
+/// 单个端点每侧最多返回的参与方数量(紧凑输出预算)。
+const MAX_CONTRACT_PARTIES_PER_SIDE: usize = 12;
+
+fn query_contracts_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let options = ContractOptions {
+        filters: FilterOptions {
+            hide_tests: args
+                .get("hide_tests")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            relations: vec![Relation::CallsEndpoint, Relation::HandledBy],
+            ..FilterOptions::default()
+        },
+        protocols: contract_protocols(args)?,
+        health: contract_health(args)?,
+        scope: optional_text(args, "scope"),
+        path_prefix: optional_text(args, "path_prefix"),
+        limit: optional_usize(args, "limit", 40).clamp(10, 200),
+    };
+    let graph = graph(service)?;
+    let view = contracts_view(&graph, &options);
+    // 参与方按 (id, side) 去重;边与参与方都由核心投影给出,工具不再自己扫图。
+    let mut parties: BTreeMap<(&str, ContractSide), &ContractPartyNode> = BTreeMap::new();
+    for party in &view.parties {
+        parties.insert((party.id.as_str(), party.side), party);
+    }
+    let mut trimmed = false;
+    let mut endpoints = Vec::with_capacity(view.endpoints.len());
+    for card in &view.endpoints {
+        let mut callers = Vec::new();
+        let mut handlers = Vec::new();
+        let mut caller_seen: BTreeSet<String> = BTreeSet::new();
+        let mut handler_seen: BTreeSet<String> = BTreeSet::new();
+        for edge in &view.edges {
+            match edge.relation {
+                Relation::CallsEndpoint if edge.dst == card.id => push_contract_party(
+                    &mut callers,
+                    &mut caller_seen,
+                    parties
+                        .get(&(edge.src.as_str(), ContractSide::Client))
+                        .copied(),
+                    &mut trimmed,
+                ),
+                Relation::HandledBy if edge.src == card.id => push_contract_party(
+                    &mut handlers,
+                    &mut handler_seen,
+                    parties
+                        .get(&(edge.dst.as_str(), ContractSide::Server))
+                        .copied(),
+                    &mut trimmed,
+                ),
+                _ => {}
+            }
+        }
+        endpoints.push(json!({
+            "id": card.id,
+            "protocol": card.protocol,
+            "label": card.label,
+            "health": card.health,
+            "file": card.file,
+            "line": card.line,
+            "caller_count": card.caller_count,
+            "handler_count": card.handler_count,
+            "callers": callers,
+            "handlers": handlers,
+        }));
+    }
+
+    let mut hints = hints(service, false, None);
+    if view.truncated {
+        hints.push(format!(
+            "结果已到 limit({});请用 protocol/health/path_prefix/scope 缩小范围或提高 limit。",
+            options.limit
+        ));
+    }
+    if trimmed {
+        hints.push(format!(
+            "单端点的调用方/处理方每侧最多列 {MAX_CONTRACT_PARTIES_PER_SIDE} 条;caller_count/handler_count 是去重后的完整数量。"
+        ));
+    }
+    if view.summary.total_endpoints == 0 {
+        hints.push(
+            "没有匹配的接口契约端点:确认索引包含路由/HTTP 客户端/.proto/MCP 工具注册(需要制品提取器参与索引),或放宽 protocol/health/path_prefix/scope 过滤。"
+                .into(),
+        );
+    }
+    if view.summary.dangling_client_count > 0 {
+        hints.push(format!(
+            "{} 个端点只有调用方(契约漂移):调用侧路径在仓库里找不到对应路由定义,通常是接口改名或删路由后的残留调用。",
+            view.summary.dangling_client_count
+        ));
+    }
+    if view.summary.orphan_server_count > 0 {
+        hints.push(format!(
+            "{} 个端点没有站内调用方:可能是外部消费端或孤立接口,改动前先确认调用方在仓库外。",
+            view.summary.orphan_server_count
+        ));
+    }
+    Ok(json_text(json!({
+        "summary": view.summary,
+        "endpoints": endpoints,
+        "truncated": view.truncated || trimmed,
+        "hints": hints,
+    })))
+}
+
+/// 每张表每侧最多列出的读写参与方数量(紧凑输出预算)。
+const MAX_TABLE_PARTIES: usize = 12;
+/// 每张表最多列出的外键数量(紧凑输出预算)。
+const MAX_TABLE_FOREIGN_KEYS: usize = 12;
+
+/// `query_tables`:数据表读写所有权(+ 可选单表 1 跳外键邻域)。
+///
+/// 事实全部来自核心投影:所有权用 [`DataViewMode::Ownership`](1 表或多表),
+/// 外键邻域用 [`DataViewMode::Erd`](只在 `table` 给出时跑一次,1 跳)。工具只做
+/// 紧凑化(去重 / 限量 / 位置平铺),不再自己扫图或补边。
+fn query_tables_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let table = strict_text_argument(args, "table")?;
+    let scope = strict_text_argument(args, "scope")?;
+    let shared_writes_only = args
+        .get("shared_writes_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let limit = optional_usize(args, "limit", 40).clamp(10, 200);
+    let graph = graph(service)?;
+    let options = DataModelOptions {
+        filters: FilterOptions {
+            hide_tests,
+            relations: vec![
+                Relation::ReadsTable,
+                Relation::WritesTable,
+                Relation::ForeignKey,
+            ],
+            ..FilterOptions::default()
+        },
+        mode: DataViewMode::Ownership,
+        focus_table: table.clone(),
+        scope: scope.clone(),
+        shared_writes_only,
+        erd_hops: 1,
+        limit,
+    };
+    let ownership = data_model_view(&graph, &options);
+    // 单表查询额外取 1 跳外键邻域:邻表只用来给外键入口定位,不塞进 tables。
+    let neighborhood = table.as_ref().map(|_| {
+        data_model_view(
+            &graph,
+            &DataModelOptions {
+                mode: DataViewMode::Erd,
+                ..options.clone()
+            },
+        )
+    });
+    let mut locations: BTreeMap<&str, &DataTableNode> = BTreeMap::new();
+    for node in ownership
+        .tables
+        .iter()
+        .chain(neighborhood.iter().flat_map(|view| view.tables.iter()))
+    {
+        locations.entry(node.id.as_str()).or_insert(node);
+    }
+    let fk_edges: &[DataModelEdge] = match &neighborhood {
+        Some(view) => &view.edges,
+        None => &ownership.edges,
+    };
+    let parties = parties_by_id(&ownership);
+
+    let mut trimmed = false;
+    let mut tables = Vec::with_capacity(ownership.tables.len());
+    for node in &ownership.tables {
+        let (readers, readers_cut) =
+            table_parties(&parties, &ownership.edges, &node.id, Relation::ReadsTable);
+        let (writers, writers_cut) =
+            table_parties(&parties, &ownership.edges, &node.id, Relation::WritesTable);
+        let (foreign_keys, keys_cut) = table_foreign_keys(fk_edges, &locations, &node.id);
+        trimmed |= readers_cut || writers_cut || keys_cut;
+        tables.push(json!({
+            "id": node.id,
+            "label": node.label,
+            "ownership_status": node.ownership_status,
+            "writer_groups": node.writer_groups,
+            "readers": readers,
+            "writers": writers,
+            "foreign_keys": foreign_keys,
+            "file": node.file,
+            "line": node.line,
+        }));
+    }
+
+    let truncated =
+        ownership.truncated || neighborhood.as_ref().is_some_and(|view| view.truncated) || trimmed;
+    let mut hints = hints(service, false, None);
+    for hint in ownership
+        .hints
+        .iter()
+        .chain(neighborhood.iter().flat_map(|view| view.hints.iter()))
+    {
+        if !hints.contains(hint) {
+            hints.push(hint.clone());
+        }
+    }
+    if ownership.summary.total_tables == 0 {
+        hints.push(
+            "没有匹配的数据表:确认索引包含 .sql DDL/迁移、Diesel/Prisma/SQLAlchemy Schema 或源码嵌入式 SQL 读写(需要制品提取器 data),或放宽 table/scope/shared_writes_only。"
+                .into(),
+        );
+    }
+    if truncated {
+        hints.push(format!(
+            "结果已到 limit({limit});请用 table/scope/shared_writes_only 缩小范围或提高 limit。"
+        ));
+    }
+    if trimmed {
+        hints.push(format!(
+            "单表每侧最多列 {MAX_TABLE_PARTIES} 个读写方、{MAX_TABLE_FOREIGN_KEYS} 条外键;完整数量看该表的读/写边总数。"
+        ));
+    }
+    if ownership.summary.shared_write_count > 0 {
+        hints.push(format!(
+            "{} 张表被 2 个及以上顶层业务分组共写:这些模块之间没有调用/导入边也会通过表结构互相波及,改表字段前先看 writer_groups。",
+            ownership.summary.shared_write_count
+        ));
+    }
+    if ownership.summary.implicit_count > 0 {
+        hints.push(format!(
+            "{} 张表只有读写、没有 DDL/ORM 定义(隐式表):迁移里可能出现别的表名或该表由外部系统维护,改动前先确认归属。",
+            ownership.summary.implicit_count
+        ));
+    }
+    Ok(json_text(json!({
+        "summary": {
+            "total_tables": ownership.summary.total_tables,
+            "shared_write_count": ownership.summary.shared_write_count,
+            "implicit_count": ownership.summary.implicit_count,
+        },
+        "tables": tables,
+        "truncated": truncated,
+        "hints": hints,
+    })))
+}
+
+fn parties_by_id(view: &DataModelView) -> BTreeMap<&str, &DataPartyNode> {
+    view.parties
+        .iter()
+        .map(|party| (party.id.as_str(), party))
+        .collect()
+}
+
+/// 一张表某一侧的读写参与方(按 ID 去重,`file:line` 取读写发生处)。
+fn table_parties(
+    parties: &BTreeMap<&str, &DataPartyNode>,
+    edges: &[DataModelEdge],
+    table: &str,
+    relation: Relation,
+) -> (Vec<Value>, bool) {
+    let mut seen: BTreeMap<&str, &DataModelEdge> = BTreeMap::new();
+    for edge in edges {
+        if edge.relation == relation && edge.dst == table {
+            // 边已由核心投影稳定排序:同一定义保留最靠前的读写处。
+            seen.entry(edge.src.as_str()).or_insert(edge);
+        }
+    }
+    let mut list = Vec::with_capacity(seen.len().min(MAX_TABLE_PARTIES));
+    let mut trimmed = false;
+    for (id, edge) in seen {
+        if list.len() >= MAX_TABLE_PARTIES {
+            trimmed = true;
+            break;
+        }
+        let party = parties.get(id);
+        list.push(json!({
+            "id": id,
+            "label": party.map_or(id, |party| party.label.as_str()),
+            "kind": party.map(|party| party.kind),
+            "file": edge.file,
+            "line": edge.line,
+        }));
+    }
+    (list, trimmed)
+}
+
+/// 一张表的外键入口:对端表的位置 + 外键定义处,方向永远 `父/子` 明确。
+fn table_foreign_keys(
+    edges: &[DataModelEdge],
+    locations: &BTreeMap<&str, &DataTableNode>,
+    table: &str,
+) -> (Vec<Value>, bool) {
+    let mut list = Vec::new();
+    let mut trimmed = false;
+    for edge in edges {
+        if edge.relation != Relation::ForeignKey {
+            continue;
+        }
+        let (other, direction) = if edge.src == table {
+            (edge.dst.as_str(), "parent")
+        } else if edge.dst == table {
+            (edge.src.as_str(), "child")
+        } else {
+            continue;
+        };
+        if list.len() >= MAX_TABLE_FOREIGN_KEYS {
+            trimmed = true;
+            break;
+        }
+        let location = locations.get(other);
+        list.push(json!({
+            "id": other,
+            "label": location.map_or(other, |node| node.label.as_str()),
+            "direction": direction,
+            "file": location.map(|node| node.file.clone()),
+            "line": location.map(|node| node.line),
+            "via_file": edge.file,
+            "via_line": edge.line,
+        }));
+    }
+    (list, trimmed)
+}
+
+/// 追加一个调用方/处理方,按 ID 去重并受每侧预算约束。
+fn push_contract_party(
+    list: &mut Vec<Value>,
+    seen: &mut BTreeSet<String>,
+    party: Option<&ContractPartyNode>,
+    trimmed: &mut bool,
+) {
+    let Some(party) = party else {
+        return;
+    };
+    if !seen.insert(party.id.clone()) {
+        return;
+    }
+    if list.len() >= MAX_CONTRACT_PARTIES_PER_SIDE {
+        *trimmed = true;
+        return;
+    }
+    list.push(json!({
+        "id": party.id,
+        "label": party.label,
+        "kind": party.kind,
+        "file": party.file,
+        "line": party.line,
+    }));
+}
+
+/// `protocol` 接受单值或数组(与 `impact` 的 target/targets 风格一致)。
+fn contract_protocols(args: &Value) -> Result<Vec<ContractProtocol>, ToolError> {
+    let mut protocols = Vec::new();
+    for token in argument_tokens(args, "protocol")? {
+        protocols.push(match token.to_ascii_lowercase().as_str() {
+            "http" => ContractProtocol::Http,
+            "rpc" => ContractProtocol::Rpc,
+            "mcp" => ContractProtocol::Mcp,
+            _ => {
+                return Err(ToolError::invalid(format!(
+                    "protocol 仅支持 http/rpc/mcp;收到 {token}"
+                )));
+            }
+        });
+    }
+    protocols.sort();
+    protocols.dedup();
+    Ok(protocols)
+}
+
+/// `health` 接受单值或数组,取值与 [`ContractHealth`] 的序列化值一致。
+fn contract_health(args: &Value) -> Result<Vec<ContractHealth>, ToolError> {
+    let mut health = Vec::new();
+    for token in argument_tokens(args, "health")? {
+        health.push(match token.to_ascii_lowercase().as_str() {
+            "connected" => ContractHealth::Connected,
+            "dangling_client" => ContractHealth::DanglingClient,
+            "orphan_server" => ContractHealth::OrphanServer,
+            _ => {
+                return Err(ToolError::invalid(format!(
+                    "health 仅支持 connected/dangling_client/orphan_server;收到 {token}"
+                )));
+            }
+        });
+    }
+    health.sort();
+    health.dedup();
+    Ok(health)
+}
+
+/// 读取「单值或字符串数组」参数;缺省为空。
+fn argument_tokens(args: &Value, key: &str) -> Result<Vec<String>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(token)) => Ok(split_tokens(token)),
+        Some(Value::Array(values)) => {
+            let mut tokens = Vec::new();
+            for value in values {
+                let token = value
+                    .as_str()
+                    .ok_or_else(|| ToolError::invalid(format!("{key} 数组元素必须是字符串")))?;
+                tokens.extend(split_tokens(token));
+            }
+            Ok(tokens)
+        }
+        Some(_) => Err(ToolError::invalid(format!(
+            "{key} 必须是字符串或字符串数组"
+        ))),
+    }
+}
+
+/// 逗号分隔兼容:`protocol: "http,mcp"` 与 `["http","mcp"]` 等价。
+fn split_tokens(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn optional_text(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// 可选字符串参数:类型不对直接报参数错误(静默忽略会让调用方以为过滤生效了)。
+fn strict_text_argument(args: &Value, key: &str) -> Result<Option<String>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(_) => Err(ToolError::invalid(format!("{key} 必须是字符串"))),
+    }
+}
+
 fn code_map_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
     let budget = optional_usize(args, "budget", 1_200);
     let graph = graph(service)?;
@@ -1354,6 +1838,126 @@ mod tests {
         GraphService::from_graph(graph, "/repo")
     }
 
+    /// 契约工具夹具:已联通 HTTP、契约漂移占位、孤立 MCP 与 RPC 定义。
+    fn contracts_service() -> GraphService {
+        let mut graph = Graph::new();
+        for (id, file, line, signature) in [
+            (
+                "endpoint:http:GET:/api/view/arch",
+                "crates/api/src/api.rs",
+                10,
+                None,
+            ),
+            (
+                "endpoint:http:POST:/api/missing",
+                "web/src/client.ts",
+                40,
+                Some("unresolved_endpoint"),
+            ),
+            ("endpoint:rpc:demo.Api/Ping", "proto/routes.proto", 3, None),
+            (
+                "endpoint:mcp:query_map",
+                "crates/mcp/src/tools.rs",
+                50,
+                None,
+            ),
+        ] {
+            let rest = id.strip_prefix("endpoint:").unwrap_or(id);
+            let label = rest.split_once(':').map_or(rest, |(_, tail)| tail);
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.to_string(),
+                kind: NodeKind::ApiEndpoint,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: signature.map(str::to_string),
+                language: None,
+            });
+        }
+        for (id, label, kind, file, line) in [
+            (
+                "web/src/client.ts::HttpClient::arch",
+                "arch",
+                NodeKind::Method,
+                "web/src/client.ts",
+                30,
+            ),
+            (
+                "web/src/client.ts::HttpClient::callers",
+                "callers",
+                NodeKind::Method,
+                "web/src/client.ts",
+                60,
+            ),
+            (
+                "crates/api/src/api.rs::Bridge::api",
+                "api",
+                NodeKind::Method,
+                "crates/api/src/api.rs",
+                12,
+            ),
+            (
+                "crates/mcp/src/tools.rs::query_map_tool",
+                "query_map_tool",
+                NodeKind::Function,
+                "crates/mcp/src/tools.rs",
+                52,
+            ),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: Some(format!("fn {label}()")),
+                language: Some("rust".into()),
+            });
+        }
+        for (src, dst, relation, file, line) in [
+            (
+                "web/src/client.ts::HttpClient::arch",
+                "endpoint:http:GET:/api/view/arch",
+                Relation::CallsEndpoint,
+                "web/src/client.ts",
+                31,
+            ),
+            (
+                "web/src/client.ts::HttpClient::callers",
+                "endpoint:http:POST:/api/missing",
+                Relation::CallsEndpoint,
+                "web/src/client.ts",
+                61,
+            ),
+            (
+                "endpoint:http:GET:/api/view/arch",
+                "crates/api/src/api.rs::Bridge::api",
+                Relation::HandledBy,
+                "crates/api/src/api.rs",
+                11,
+            ),
+            (
+                "endpoint:mcp:query_map",
+                "crates/mcp/src/tools.rs::query_map_tool",
+                Relation::HandledBy,
+                "crates/mcp/src/tools.rs",
+                51,
+            ),
+        ] {
+            graph.add_edge(Edge {
+                src: src.into(),
+                dst: dst.into(),
+                relation,
+                confidence: Confidence::Extracted,
+                file: Some(file.into()),
+                line,
+            });
+        }
+        GraphService::from_graph(graph, "/repo")
+    }
+
     fn business_service(field_relation: Relation) -> GraphService {
         let service = service();
         let mut graph = (*service.graph().unwrap()).clone();
@@ -1412,7 +2016,9 @@ mod tests {
         assert!(names.contains(&"architecture"));
         assert!(names.contains(&"entry_flow"));
         assert!(names.contains(&"domain_model"));
-        assert_eq!(names.len(), 14);
+        assert!(names.contains(&"query_contracts"));
+        assert!(names.contains(&"query_tables"));
+        assert_eq!(names.len(), 16);
     }
 
     #[test]
@@ -1502,6 +2108,648 @@ mod tests {
             hint.as_str()
                 .is_some_and(|text| text.contains("重新 index"))
         }));
+    }
+
+    #[test]
+    fn query_contracts_reports_health_participants_and_is_single_line() {
+        let service = contracts_service();
+        let result = call(&service, "query_contracts", &json!({})).unwrap();
+        assert_eq!(result["isError"], false);
+        // 该工具不声明 structuredContent,保持 content[0].text 契约。
+        assert!(result.get("structuredContent").is_none());
+        assert_eq!(result["content"][0]["type"], "text");
+        let text = text(&result);
+        assert!(!text.contains('\n'), "输出必须是单行紧凑 JSON");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["truncated"], false);
+        assert_eq!(parsed["summary"]["total_endpoints"], 4);
+        assert_eq!(parsed["summary"]["connected_count"], 1);
+        assert_eq!(parsed["summary"]["dangling_client_count"], 1);
+        assert_eq!(parsed["summary"]["orphan_server_count"], 2);
+        let ids: Vec<&str> = parsed["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|endpoint| endpoint["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "endpoint:http:POST:/api/missing",
+                "endpoint:http:GET:/api/view/arch",
+                "endpoint:rpc:demo.Api/Ping",
+                "endpoint:mcp:query_map",
+            ]
+        );
+        let connected = &parsed["endpoints"][1];
+        assert_eq!(connected["protocol"], "http");
+        assert_eq!(connected["label"], "GET /api/view/arch");
+        assert_eq!(connected["health"], "connected");
+        assert_eq!(connected["file"], "crates/api/src/api.rs");
+        assert_eq!(connected["line"], 10);
+        assert_eq!(connected["caller_count"], 1);
+        assert_eq!(connected["handler_count"], 1);
+        assert_eq!(
+            connected["callers"][0]["id"],
+            "web/src/client.ts::HttpClient::arch"
+        );
+        assert_eq!(connected["callers"][0]["label"], "arch");
+        assert_eq!(connected["callers"][0]["file"], "web/src/client.ts");
+        assert_eq!(connected["callers"][0]["line"], 30);
+        assert_eq!(
+            connected["handlers"][0]["id"],
+            "crates/api/src/api.rs::Bridge::api"
+        );
+        assert_eq!(connected["handlers"][0]["file"], "crates/api/src/api.rs");
+        assert_eq!(connected["handlers"][0]["line"], 12);
+        let dangling = &parsed["endpoints"][0];
+        assert_eq!(dangling["health"], "dangling_client");
+        assert_eq!(dangling["handler_count"], 0);
+        assert_eq!(dangling["handlers"].as_array().map(Vec::len), Some(0));
+        // 悬空提示会点名漂移原因。
+        assert!(
+            parsed["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hint| { hint.as_str().is_some_and(|hint| hint.contains("契约漂移")) })
+        );
+    }
+
+    #[test]
+    fn query_contracts_filters_by_protocol_health_scope_prefix_and_limit() {
+        let service = contracts_service();
+        let parsed = |args: Value| -> Value {
+            let result = call(&service, "query_contracts", &args).unwrap();
+            serde_json::from_str(&text(&result)).unwrap()
+        };
+
+        let http = parsed(json!({ "protocol": "http" }));
+        assert_eq!(http["summary"]["total_endpoints"], 2);
+        let both = parsed(json!({ "protocol": ["mcp", "rpc"] }));
+        assert_eq!(both["summary"]["total_endpoints"], 2);
+        let merged = parsed(json!({ "protocol": "http,mcp" }));
+        assert_eq!(merged["summary"]["total_endpoints"], 3);
+
+        let orphan = parsed(json!({ "health": ["orphan_server"] }));
+        assert_eq!(orphan["summary"]["total_endpoints"], 2);
+        assert!(
+            orphan["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|endpoint| endpoint["health"] == "orphan_server")
+        );
+
+        let prefixed = parsed(json!({ "path_prefix": "/api/view/" }));
+        assert_eq!(prefixed["summary"]["total_endpoints"], 1);
+        assert_eq!(
+            prefixed["endpoints"][0]["id"],
+            "endpoint:http:GET:/api/view/arch"
+        );
+
+        let scoped = parsed(json!({ "scope": "crates/mcp" }));
+        assert_eq!(scoped["summary"]["total_endpoints"], 1);
+        assert_eq!(scoped["endpoints"][0]["id"], "endpoint:mcp:query_map");
+
+        // limit 默认 40,下界收敛到 10:4 个端点不会被截。
+        let clamped = parsed(json!({ "limit": 1 }));
+        assert_eq!(clamped["summary"]["total_endpoints"], 4);
+        assert_eq!(clamped["truncated"], false);
+
+        let empty = parsed(json!({ "protocol": "mcp", "path_prefix": "/api/" }));
+        assert_eq!(empty["summary"]["total_endpoints"], 0);
+        assert!(
+            empty["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hint| hint.as_str().is_some_and(|hint| hint.contains("没有匹配"))),
+            "空结果要说明口径: {empty}"
+        );
+    }
+
+    #[test]
+    fn query_contracts_rejects_invalid_arguments() {
+        let service = contracts_service();
+        for args in [
+            json!({ "protocol": "ws" }),
+            json!({ "protocol": [3] }),
+            json!({ "health": "oops" }),
+            json!({ "health": ["connected", false] }),
+            json!({ "protocol": 7 }),
+            json!({ "unknown": 1 }),
+        ] {
+            let error = call(&service, "query_contracts", &args).unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT", "{args}: {error}");
+        }
+        // 类型不对的 limit 与其它工具一致:忽略并落回默认预算,而不是报错。
+        let result = call(&service, "query_contracts", &json!({ "limit": -1 })).unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["summary"]["total_endpoints"], 4);
+    }
+
+    #[test]
+    fn query_contracts_caps_participants_per_side() {
+        let service = contracts_service();
+        let mut graph = (*service.graph().unwrap()).clone();
+        for index in 0..(MAX_CONTRACT_PARTIES_PER_SIDE + 4) {
+            let id = format!("web/src/client.ts::HttpClient::call{index:02}");
+            graph.add_node(Node {
+                id: id.clone(),
+                label: format!("call{index:02}"),
+                kind: NodeKind::Method,
+                file: "web/src/client.ts".into(),
+                line: 100 + index as u32,
+                end_line: 101 + index as u32,
+                signature: Some("fn call()".into()),
+                language: Some("rust".into()),
+            });
+            graph.add_edge(Edge {
+                src: id,
+                dst: "endpoint:http:GET:/api/view/arch".into(),
+                relation: Relation::CallsEndpoint,
+                confidence: Confidence::Extracted,
+                file: Some("web/src/client.ts".into()),
+                line: 200 + index as u32,
+            });
+        }
+        let service = GraphService::from_graph(graph, "/repo");
+        let result = call(&service, "query_contracts", &json!({})).unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        let arch = parsed["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|endpoint| endpoint["id"] == "endpoint:http:GET:/api/view/arch")
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(
+            arch["callers"].as_array().map(Vec::len),
+            Some(MAX_CONTRACT_PARTIES_PER_SIDE)
+        );
+        assert_eq!(
+            arch["caller_count"].as_u64(),
+            Some((MAX_CONTRACT_PARTIES_PER_SIDE + 5) as u64),
+            "count 报完整去重数量"
+        );
+        assert_eq!(parsed["truncated"], true);
+        assert!(
+            parsed["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hint| { hint.as_str().is_some_and(|hint| hint.contains("最多列")) })
+        );
+    }
+
+    #[test]
+    fn query_contracts_honours_endpoint_limit_budget() {
+        let mut graph = Graph::new();
+        for index in 0..14 {
+            let id = format!("endpoint:mcp:tool_{index:02}");
+            graph.add_node(Node {
+                id: id.clone(),
+                label: format!("tool_{index:02}"),
+                kind: NodeKind::ApiEndpoint,
+                file: "crates/mcp/src/tools.rs".into(),
+                line: 10 + index,
+                end_line: 10 + index,
+                signature: None,
+                language: None,
+            });
+        }
+        let service = GraphService::from_graph(graph, "/repo");
+        let result = call(&service, "query_contracts", &json!({ "limit": 10 })).unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["endpoints"].as_array().map(Vec::len), Some(10));
+        assert_eq!(parsed["summary"]["total_endpoints"], 14);
+        assert_eq!(parsed["summary"]["orphan_server_count"], 14);
+        assert_eq!(parsed["truncated"], true);
+        assert!(
+            parsed["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hint| hint.as_str().is_some_and(|hint| hint.contains("limit(10)"))),
+            "截断要说明口径: {parsed}"
+        );
+    }
+
+    /// 数据模型夹具:多域共写、单域持有、只读、隐式表与外键链 users ← orders ← order_items。
+    fn tables_service() -> GraphService {
+        use codegraph_core::{IMPLICIT_TABLE_SIGNATURE, canonical_node, table_id};
+
+        let mut graph = Graph::new();
+        for (name, file, line, signature) in [
+            (
+                "orders",
+                "db/migrations/001_init.sql",
+                3,
+                Some("id: bigint PK, user_id: bigint FK"),
+            ),
+            (
+                "order_items",
+                "db/migrations/001_init.sql",
+                20,
+                Some("id: bigint PK, order_id: bigint FK"),
+            ),
+            (
+                "users",
+                "db/migrations/001_init.sql",
+                10,
+                Some("id: bigint PK, email: text"),
+            ),
+            (
+                "audit_log",
+                "db/migrations/002_audit.sql",
+                4,
+                Some("id: bigint PK"),
+            ),
+            (
+                "legacy_events",
+                "web/src/api/client.ts",
+                20,
+                Some(IMPLICIT_TABLE_SIGNATURE),
+            ),
+        ] {
+            let id = table_id(name).expect("表 ID");
+            graph.add_node(
+                canonical_node(NodeKind::DbTable, &id, file, line, signature).expect("规范表节点"),
+            );
+        }
+        for (id, label, file, line) in [
+            (
+                "crates/orders/src/repo.rs::create",
+                "create",
+                "crates/orders/src/repo.rs",
+                12,
+            ),
+            (
+                "crates/billing/src/sync.rs::sync",
+                "sync",
+                "crates/billing/src/sync.rs",
+                30,
+            ),
+            (
+                "crates/auth/src/session.rs::load",
+                "load",
+                "crates/auth/src/session.rs",
+                5,
+            ),
+            (
+                "crates/reporting/src/report.rs::totals",
+                "totals",
+                "crates/reporting/src/report.rs",
+                40,
+            ),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind: NodeKind::Function,
+                file: file.into(),
+                line,
+                end_line: line + 2,
+                signature: Some(format!("fn {label}()")),
+                language: Some("rust".into()),
+            });
+        }
+        for (src, dst, relation, file, line) in [
+            (
+                "crates/orders/src/repo.rs::create",
+                "table:orders",
+                Relation::WritesTable,
+                "crates/orders/src/repo.rs",
+                13,
+            ),
+            (
+                "crates/billing/src/sync.rs::sync",
+                "table:orders",
+                Relation::WritesTable,
+                "crates/billing/src/sync.rs",
+                31,
+            ),
+            (
+                "crates/reporting/src/report.rs::totals",
+                "table:orders",
+                Relation::ReadsTable,
+                "crates/reporting/src/report.rs",
+                41,
+            ),
+            (
+                "crates/orders/src/repo.rs::create",
+                "table:order_items",
+                Relation::WritesTable,
+                "crates/orders/src/repo.rs",
+                14,
+            ),
+            (
+                "crates/auth/src/session.rs::load",
+                "table:users",
+                Relation::ReadsTable,
+                "crates/auth/src/session.rs",
+                6,
+            ),
+            (
+                "crates/reporting/src/report.rs::totals",
+                "table:audit_log",
+                Relation::ReadsTable,
+                "crates/reporting/src/report.rs",
+                42,
+            ),
+            (
+                "crates/orders/src/repo.rs::create",
+                "table:legacy_events",
+                Relation::WritesTable,
+                "crates/orders/src/repo.rs",
+                15,
+            ),
+            (
+                "crates/reporting/src/report.rs::totals",
+                "table:legacy_events",
+                Relation::WritesTable,
+                "crates/reporting/src/report.rs",
+                43,
+            ),
+            (
+                "table:order_items",
+                "table:orders",
+                Relation::ForeignKey,
+                "db/migrations/001_init.sql",
+                24,
+            ),
+            (
+                "table:orders",
+                "table:users",
+                Relation::ForeignKey,
+                "db/migrations/001_init.sql",
+                7,
+            ),
+        ] {
+            graph.add_edge(Edge {
+                src: src.into(),
+                dst: dst.into(),
+                relation,
+                confidence: Confidence::Extracted,
+                file: Some(file.into()),
+                line,
+            });
+        }
+        GraphService::from_graph(graph, "/repo")
+    }
+
+    #[test]
+    fn query_tables_reports_ownership_participants_and_is_single_line() {
+        let service = tables_service();
+        let result = call(&service, "query_tables", &json!({})).unwrap();
+        assert_eq!(result["isError"], false);
+        // 与 query_contracts 一致:不声明 structuredContent / _meta。
+        assert!(result.get("structuredContent").is_none());
+        assert!(result.get("_meta").is_none());
+        assert_eq!(result["content"][0]["type"], "text");
+        let raw = text(&result);
+        assert!(!raw.contains('\n'), "输出必须是单行紧凑 JSON");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["summary"]["total_tables"], 5);
+        assert_eq!(parsed["summary"]["shared_write_count"], 2);
+        assert_eq!(parsed["summary"]["implicit_count"], 1);
+        assert_eq!(parsed["truncated"], false);
+        let ids: Vec<&str> = parsed["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|table| table["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "table:orders",
+                "table:legacy_events",
+                "table:order_items",
+                "table:users",
+                "table:audit_log",
+            ],
+            "风险优先 + 中心度 + ID"
+        );
+        let orders = &parsed["tables"][0];
+        assert_eq!(orders["label"], "orders");
+        assert_eq!(orders["ownership_status"], "shared_write");
+        assert_eq!(
+            orders["writer_groups"],
+            json!(["crates/billing", "crates/orders"])
+        );
+        assert_eq!(orders["file"], "db/migrations/001_init.sql");
+        assert_eq!(orders["line"], 3);
+        // readers/writers 的 file:line 是读写发生处。
+        assert_eq!(
+            orders["readers"][0]["id"],
+            "crates/reporting/src/report.rs::totals"
+        );
+        assert_eq!(orders["readers"][0]["label"], "totals");
+        assert_eq!(
+            orders["readers"][0]["file"],
+            "crates/reporting/src/report.rs"
+        );
+        assert_eq!(orders["readers"][0]["line"], 41);
+        assert_eq!(orders["writers"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            orders["writers"][1]["id"],
+            "crates/orders/src/repo.rs::create"
+        );
+        assert_eq!(orders["writers"][1]["line"], 13);
+        // 多表模式下外键只列两端都可见的表之间那一条。
+        assert_eq!(orders["foreign_keys"][0]["id"], "table:order_items");
+        assert_eq!(orders["foreign_keys"][0]["direction"], "child");
+        assert_eq!(orders["foreign_keys"][0]["via_line"], 24);
+        let legacy = &parsed["tables"][1];
+        assert_eq!(legacy["ownership_status"], "implicit_only");
+        assert_eq!(legacy["file"], "web/src/api/client.ts");
+        assert_eq!(legacy["line"], 20);
+        assert!(
+            parsed["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hint| hint.as_str().is_some_and(|hint| hint.contains("共写"))),
+            "多域共写要给风险提示: {parsed}"
+        );
+        assert!(
+            parsed["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hint| hint.as_str().is_some_and(|hint| hint.contains("隐式表"))),
+            "隐式表要给口径提示"
+        );
+    }
+
+    #[test]
+    fn query_tables_single_table_adds_one_hop_foreign_keys() {
+        let service = tables_service();
+        let result = call(
+            &service,
+            "query_tables",
+            &json!({ "table": "table:orders" }),
+        )
+        .unwrap();
+        let raw = text(&result);
+        assert!(!raw.contains('\n'));
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["summary"]["total_tables"], 1);
+        assert_eq!(parsed["tables"].as_array().map(Vec::len), Some(1));
+        let orders = &parsed["tables"][0];
+        assert_eq!(orders["id"], "table:orders");
+        assert_eq!(orders["ownership_status"], "shared_write");
+        assert_eq!(orders["readers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(orders["writers"].as_array().map(Vec::len), Some(2));
+        // 1 跳邻域:父表 users 与子表 order_items 各一条,位置真实。
+        let keys = orders["foreign_keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2, "{parsed}");
+        assert_eq!(keys[0]["id"], "table:order_items");
+        assert_eq!(keys[0]["direction"], "child");
+        assert_eq!(keys[0]["label"], "order_items");
+        assert_eq!(keys[0]["file"], "db/migrations/001_init.sql");
+        assert_eq!(keys[0]["line"], 20);
+        assert_eq!(keys[0]["via_file"], "db/migrations/001_init.sql");
+        assert_eq!(keys[0]["via_line"], 24);
+        assert_eq!(keys[1]["id"], "table:users");
+        assert_eq!(keys[1]["direction"], "parent");
+        assert_eq!(keys[1]["line"], 10);
+        assert_eq!(keys[1]["via_line"], 7);
+
+        // 焦点表归一化:裸表名 / 大小写等价。
+        let bare = call(&service, "query_tables", &json!({ "table": "Orders" })).unwrap();
+        assert_eq!(text(&bare), raw);
+
+        // 焦点不存在:空表 + 明确 hints,不换成随便一张表。
+        let missing = call(&service, "query_tables", &json!({ "table": "ghosts" })).unwrap();
+        let parsed: Value = serde_json::from_str(&text(&missing)).unwrap();
+        assert_eq!(parsed["summary"]["total_tables"], 0);
+        assert_eq!(parsed["tables"].as_array().map(Vec::len), Some(0));
+        assert!(parsed["hints"].as_array().unwrap().iter().any(|hint| {
+            hint.as_str()
+                .is_some_and(|hint| hint.contains("不在索引里"))
+        }));
+        assert!(
+            parsed["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hint| hint.as_str().is_some_and(|hint| hint.contains("可选表")))
+        );
+    }
+
+    #[test]
+    fn query_tables_filters_by_scope_shared_writes_and_limit() {
+        let service = tables_service();
+        let parsed = |args: Value| -> Value {
+            let result = call(&service, "query_tables", &args).unwrap();
+            serde_json::from_str(&text(&result)).unwrap()
+        };
+
+        let scoped = parsed(json!({ "scope": "crates/auth" }));
+        assert_eq!(scoped["summary"]["total_tables"], 1);
+        assert_eq!(scoped["tables"][0]["id"], "table:users");
+        assert_eq!(
+            scoped["tables"][0]["readers"][0]["id"],
+            "crates/auth/src/session.rs::load"
+        );
+
+        let shared = parsed(json!({ "shared_writes_only": true }));
+        let ids: Vec<&str> = shared["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|table| table["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["table:orders", "table:legacy_events"]);
+        assert_eq!(shared["summary"]["total_tables"], 2);
+
+        // limit 收敛:下界 10,5 张表不会被截断;上界 200。
+        let clamped = parsed(json!({ "limit": 1 }));
+        assert_eq!(clamped["summary"]["total_tables"], 5);
+        assert_eq!(clamped["truncated"], false);
+        assert_eq!(clamped["tables"].as_array().map(Vec::len), Some(5));
+
+        // hide_tests 关掉不会改变本夹具,但口径要能透传(不报未知参数)。
+        let with_tests = parsed(json!({ "hide_tests": false }));
+        assert_eq!(with_tests["summary"]["total_tables"], 5);
+    }
+
+    #[test]
+    fn query_tables_caps_parties_per_table() {
+        let mut graph = (*tables_service().graph().unwrap()).clone();
+        for index in 0..(MAX_TABLE_PARTIES + 3) {
+            let id = format!("crates/orders/src/repo.rs::write{index:02}");
+            graph.add_node(Node {
+                id: id.clone(),
+                label: format!("write{index:02}"),
+                kind: NodeKind::Function,
+                file: "crates/orders/src/repo.rs".into(),
+                line: 200 + index as u32,
+                end_line: 201 + index as u32,
+                signature: Some("fn write()".into()),
+                language: Some("rust".into()),
+            });
+            graph.add_edge(Edge {
+                src: id,
+                dst: "table:orders".into(),
+                relation: Relation::WritesTable,
+                confidence: Confidence::Extracted,
+                file: Some("crates/orders/src/repo.rs".into()),
+                line: 300 + index as u32,
+            });
+        }
+        let service = GraphService::from_graph(graph, "/repo");
+        let result = call(&service, "query_tables", &json!({ "table": "orders" })).unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        let writers = parsed["tables"][0]["writers"].as_array().unwrap();
+        assert_eq!(writers.len(), MAX_TABLE_PARTIES);
+        assert_eq!(parsed["truncated"], true);
+        assert!(
+            parsed["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hint| hint.as_str().is_some_and(|hint| hint.contains("最多列")))
+        );
+    }
+
+    #[test]
+    fn query_tables_rejects_invalid_arguments() {
+        let service = tables_service();
+        for args in [
+            json!({ "table": 3 }),
+            json!({ "scope": ["crates/a"] }),
+            json!({ "table": { "id": "orders" } }),
+            json!({ "unknown": true }),
+        ] {
+            let error = call(&service, "query_tables", &args).unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT", "{args}: {error}");
+        }
+        // limit 类型不对与其它工具一致:落回默认预算而不是报错。
+        let result = call(&service, "query_tables", &json!({ "limit": "many" })).unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["summary"]["total_tables"], 5);
+    }
+
+    #[test]
+    fn query_tables_empty_graph_explains_supported_sources() {
+        let service = GraphService::from_graph(Graph::new(), "/repo");
+        let result = call(&service, "query_tables", &json!({})).unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["summary"]["total_tables"], 0);
+        assert_eq!(parsed["summary"]["shared_write_count"], 0);
+        assert_eq!(parsed["summary"]["implicit_count"], 0);
+        assert_eq!(parsed["tables"].as_array().map(Vec::len), Some(0));
+        assert_eq!(parsed["truncated"], false);
+        assert!(
+            parsed["hints"].as_array().unwrap().iter().any(|hint| hint
+                .as_str()
+                .is_some_and(|hint| hint.contains("没有扫描到数据库表"))),
+            "空库要说明支持的数据源: {parsed}"
+        );
     }
 
     #[test]

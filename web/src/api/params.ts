@@ -1,5 +1,19 @@
-import type { ArchParams, ButterflyParams, DomainParams, FlowParams } from "./types";
+import type {
+  ArchParams,
+  ButterflyParams,
+  ContractParams,
+  DataModelParams,
+  DomainParams,
+  FlowParams,
+  Relation,
+} from "./types";
 import { ALL_RELATIONS, type ViewRecipe } from "../state/recipe";
+
+/** 契约图只消费两条跨端边;显式传入可避免共享过滤口径漂移。 */
+export const CONTRACT_RELATIONS: Relation[] = ["calls_endpoint", "handled_by"];
+
+/** 数据模型图只消费表关系的三条边;同理显式传入。 */
+export const DATA_MODEL_RELATIONS: Relation[] = ["reads_table", "writes_table", "foreign_key"];
 
 export function archParams(recipe: ViewRecipe): ArchParams {
   return {
@@ -56,5 +70,42 @@ export function domainParams(recipe: ViewRecipe): DomainParams {
     hide_isolated: recipe.hideIsolated,
     hide_scaffolding: recipe.hideScaffolding,
     include_signature_refs: recipe.includeSignatureRefs,
+  };
+}
+
+/**
+ * 契约图参数:扁平过滤器与 Bridge 查询串一致;
+ * `protocols`/`health` 空数组表示「全部」,与 core `ContractOptions` 相同。
+ */
+export function contractParams(recipe: ViewRecipe): ContractParams {
+  return {
+    hide_tests: recipe.contractHideTests,
+    extracted_only: recipe.filters.extracted_only,
+    relations: [...CONTRACT_RELATIONS],
+    protocols: [...recipe.contractProtocols],
+    health: [...recipe.contractHealth],
+    scope: recipe.contractScope,
+    path_prefix: recipe.contractPathPrefix,
+    limit: recipe.contractLimit,
+  };
+}
+
+/**
+ * 数据模型参数:扁平过滤器与 Bridge 查询串一致。
+ *
+ * `hide_tests` 用数据模型自己的开关（core `DataModelOptions` 默认 true），
+ * `relations` 固定为表关系的三条边，不会被别的视图改过的共享过滤口径带偏。
+ */
+export function dataModelParams(recipe: ViewRecipe): DataModelParams {
+  return {
+    hide_tests: recipe.dataHideTests,
+    extracted_only: recipe.filters.extracted_only,
+    relations: [...DATA_MODEL_RELATIONS],
+    mode: recipe.dataMode,
+    focus_table: recipe.dataFocusTable,
+    scope: recipe.dataScope,
+    shared_writes_only: recipe.dataSharedWritesOnly,
+    erd_hops: recipe.dataErdHops,
+    limit: recipe.dataLimit,
   };
 }

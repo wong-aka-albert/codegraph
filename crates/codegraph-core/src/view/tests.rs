@@ -739,6 +739,70 @@ fn grouping_and_recipe_are_stable() {
     assert_eq!(legacy.flow_granularity, FlowLaneGranularity::Group);
     assert_eq!(legacy.flow_depth, 5);
     assert!(legacy.hide_scaffolding);
+    // 视图 8/9 的新字段必须对旧配方全部取默认值。
+    assert!(legacy.contract_protocols.is_empty());
+    assert!(legacy.contract_health.is_empty());
+    assert_eq!(legacy.contract_scope, None);
+    assert_eq!(legacy.contract_path_prefix, None);
+    assert_eq!(legacy.data_mode, DataViewMode::Ownership);
+    assert_eq!(legacy.data_focus_table, None);
+    assert_eq!(legacy.data_scope, None);
+    assert!(!legacy.shared_writes_only);
+    assert_eq!(legacy.erd_hops, 1);
+}
+
+#[test]
+fn contracts_and_data_model_recipes_roundtrip() {
+    // 扁平 `v=` 值不变:只新增枚举成员,旧 URL 依然可解析。
+    for (view, token) in [
+        (ViewKind::Contracts, "\"contracts\""),
+        (ViewKind::DataModel, "\"data_model\""),
+    ] {
+        assert_eq!(serde_json::to_string(&view).unwrap(), token);
+    }
+    let legacy: ViewKind = serde_json::from_str("\"architecture\"").expect("旧视图值兼容");
+    assert_eq!(legacy, ViewKind::Architecture);
+
+    let mut recipe: ViewRecipe = serde_json::from_str(
+        r#"{"view":"contracts","contract_protocols":["mcp","http","http"],
+            "contract_health":["dangling_client","connected","connected"],
+            "contract_path_prefix":"/api/","data_mode":"erd",
+            "data_focus_table":"table:orders","shared_writes_only":true,"erd_hops":2}"#,
+    )
+    .expect("新字段可反序列化");
+    assert_eq!(recipe.view, ViewKind::Contracts);
+    assert_eq!(recipe.data_mode, DataViewMode::Erd);
+    assert_eq!(recipe.erd_hops, 2);
+    assert!(recipe.shared_writes_only);
+    recipe.normalize();
+    assert_eq!(
+        recipe.contract_protocols,
+        vec![ContractProtocol::Http, ContractProtocol::Mcp]
+    );
+    assert_eq!(
+        recipe.contract_health,
+        vec![ContractHealth::Connected, ContractHealth::DanglingClient]
+    );
+    // 归一化后可稳定往返。
+    let text = serde_json::to_string(&recipe).unwrap();
+    let mut again: ViewRecipe = serde_json::from_str(&text).unwrap();
+    again.normalize();
+    assert_eq!(text, serde_json::to_string(&again).unwrap());
+
+    // 跨边界关系默认参与视图过滤。
+    for relation in [
+        Relation::CallsEndpoint,
+        Relation::HandledBy,
+        Relation::ReadsTable,
+        Relation::WritesTable,
+        Relation::ForeignKey,
+    ] {
+        assert!(
+            ViewRecipe::default().filters.relations.contains(&relation),
+            "默认过滤器必须包含 {}",
+            relation.as_str()
+        );
+    }
 }
 
 #[test]
@@ -842,5 +906,57 @@ fn entry_discovery_balances_across_kinds_without_main_helpers_crowding() {
             .count()
             == 0,
         "main.rs 内部有生产调用方的私有子函数不应冒充入口"
+    );
+}
+
+/// DSM 截断必须按耦合强度选行/列，并如实报出截断前的总数。
+///
+/// 夹具里最耦合的文件是字典序最后的 `zeta.rs`（4 条出入边）：按路径截断会把它丢掉，
+/// 只留下两个叶子文件。这个测试锁住"按度排序 + 总数透明"的口径。
+#[test]
+fn dsm_truncation_keeps_most_coupled_items_and_reports_total() {
+    let mut graph = Graph::new();
+    for path in ["src/alpha.rs", "src/beta.rs", "src/gamma.rs", "src/zeta.rs"] {
+        add_file(&mut graph, path, 20);
+    }
+    let alpha = add_symbol(&mut graph, "src/alpha.rs", "alpha", NodeKind::Function, 2);
+    let beta = add_symbol(&mut graph, "src/beta.rs", "beta", NodeKind::Function, 2);
+    let gamma = add_symbol(&mut graph, "src/gamma.rs", "gamma", NodeKind::Function, 2);
+    let zeta = add_symbol(&mut graph, "src/zeta.rs", "zeta", NodeKind::Function, 2);
+    // 中心是字典序最后的 zeta：出边连 alpha/beta/gamma，并被 alpha 反向引用
+    // （环，避免被缩点三角化排到边角）。
+    add_edge(&mut graph, &zeta, &alpha, Relation::Calls, "src/zeta.rs", 3);
+    add_edge(&mut graph, &zeta, &beta, Relation::Calls, "src/zeta.rs", 4);
+    add_edge(&mut graph, &zeta, &gamma, Relation::Calls, "src/zeta.rs", 5);
+    add_edge(
+        &mut graph,
+        &alpha,
+        &zeta,
+        Relation::Calls,
+        "src/alpha.rs",
+        3,
+    );
+
+    let view = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::File,
+            limit: 2,
+            ..DsmOptions::default()
+        },
+    );
+    assert!(view.truncated);
+    assert_eq!(view.total_items, 4);
+    assert_eq!(view.items.len(), 2);
+    // 行/列最终按 SCC + 拓扑序重排，所以这里只锁"选中了谁"这个集合：
+    // 字典序会选 alpha/beta；按度排序必须是 zeta（度 4）+ alpha（度 2）。
+    let mut paths: Vec<&str> = view.items.iter().map(|item| item.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, vec!["src/alpha.rs", "src/zeta.rs"]);
+    // 两行都真的在结果里，且排序位置与 cells 的 row/column 对应。
+    assert!(
+        view.cells
+            .iter()
+            .all(|cell| cell.row < 2 && cell.column < 2)
     );
 }

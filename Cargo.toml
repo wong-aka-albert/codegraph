@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/codegraph-core",
+    "crates/codegraph-artifacts",
     "crates/codegraph-mcp",
     "crates/codegraph-cli",
     "crates/codegraph-rust",

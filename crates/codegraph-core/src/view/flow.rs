@@ -1,6 +1,8 @@
 //! 业务入口执行流：确定性入口发现与有界有序调用切片。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use crate::ordered::{OrderedMap, OrderedSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -199,15 +201,15 @@ fn select_balanced(sorted: Vec<EntryCandidate>, limit: usize) -> Vec<EntryCandid
     if sorted.len() <= cap {
         return sorted;
     }
-    let present_kinds: BTreeSet<EntryKind> = sorted
+    let present_kinds: OrderedSet<EntryKind> = sorted
         .iter()
         .map(|candidate| candidate.entry_kind)
         .collect();
     let kind_floor = (cap / present_kinds.len().max(1)).max(3);
     let mut selected = vec![false; sorted.len()];
     let mut picked = 0usize;
-    let mut by_kind: BTreeMap<EntryKind, usize> = BTreeMap::new();
-    let mut by_kind_file: BTreeMap<(EntryKind, &str), usize> = BTreeMap::new();
+    let mut by_kind: OrderedMap<EntryKind, usize> = OrderedMap::new();
+    let mut by_kind_file: OrderedMap<(EntryKind, &str), usize> = OrderedMap::new();
 
     for (index, candidate) in sorted.iter().enumerate() {
         if picked >= cap {
@@ -316,8 +318,8 @@ pub fn entry_flow_view(
     traversal.finish(candidate)
 }
 
-fn call_adjacency(graph: &Graph, filters: &FilterOptions) -> BTreeMap<NodeId, Vec<Edge>> {
-    let mut adjacency: BTreeMap<NodeId, Vec<Edge>> = BTreeMap::new();
+fn call_adjacency(graph: &Graph, filters: &FilterOptions) -> OrderedMap<NodeId, Vec<Edge>> {
+    let mut adjacency: OrderedMap<NodeId, Vec<Edge>> = OrderedMap::new();
     for edge in graph.edges() {
         if edge.relation != Relation::Calls || !filters.allows_edge(edge) {
             continue;
@@ -345,8 +347,8 @@ fn call_adjacency(graph: &Graph, filters: &FilterOptions) -> BTreeMap<NodeId, Ve
     adjacency
 }
 
-fn production_indegrees(graph: &Graph) -> BTreeMap<NodeId, usize> {
-    let mut indegrees = BTreeMap::new();
+fn production_indegrees(graph: &Graph) -> OrderedMap<NodeId, usize> {
+    let mut indegrees = OrderedMap::new();
     for edge in graph
         .edges()
         .iter()
@@ -417,7 +419,7 @@ fn entry_candidate(
     graph: &Graph,
     node: &Node,
     entry_kind: EntryKind,
-    adjacency: &BTreeMap<NodeId, Vec<Edge>>,
+    adjacency: &OrderedMap<NodeId, Vec<Edge>>,
 ) -> EntryCandidate {
     EntryCandidate {
         id: node.id.clone(),
@@ -433,8 +435,12 @@ fn entry_candidate(
     }
 }
 
-fn reachable_groups(graph: &Graph, entry: &Node, adjacency: &BTreeMap<NodeId, Vec<Edge>>) -> usize {
-    let mut groups = BTreeSet::new();
+fn reachable_groups(
+    graph: &Graph,
+    entry: &Node,
+    adjacency: &OrderedMap<NodeId, Vec<Edge>>,
+) -> usize {
+    let mut groups = OrderedSet::new();
     let mut seen = HashSet::from([entry.id.clone()]);
     let mut queue = VecDeque::from([(entry.id.clone(), 0usize)]);
     while let Some((id, depth)) = queue.pop_front() {
@@ -462,10 +468,10 @@ fn lane_id(node: &Node, granularity: FlowLaneGranularity) -> String {
 
 fn cross_lane_sources(
     graph: &Graph,
-    adjacency: &BTreeMap<NodeId, Vec<Edge>>,
+    adjacency: &OrderedMap<NodeId, Vec<Edge>>,
     granularity: FlowLaneGranularity,
-) -> BTreeSet<NodeId> {
-    let mut reverse: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+) -> OrderedSet<NodeId> {
+    let mut reverse: OrderedMap<NodeId, Vec<NodeId>> = OrderedMap::new();
     let mut queue = VecDeque::new();
     for edges in adjacency.values() {
         for edge in edges {
@@ -481,7 +487,7 @@ fn cross_lane_sources(
             }
         }
     }
-    let mut reachable = BTreeSet::new();
+    let mut reachable = OrderedSet::new();
     while let Some(id) = queue.pop_front() {
         if !reachable.insert(id.clone()) {
             continue;
@@ -496,9 +502,9 @@ fn cross_lane_sources(
 struct FlowTraversal<'a> {
     graph: &'a Graph,
     options: &'a FlowOptions,
-    adjacency: &'a BTreeMap<NodeId, Vec<Edge>>,
-    indegrees: &'a BTreeMap<NodeId, usize>,
-    cross_reachable: Option<BTreeSet<NodeId>>,
+    adjacency: &'a OrderedMap<NodeId, Vec<Edge>>,
+    indegrees: &'a OrderedMap<NodeId, usize>,
+    cross_reachable: Option<OrderedSet<NodeId>>,
     lanes: Vec<FlowLane>,
     lane_indices: HashMap<String, usize>,
     nodes: Vec<FlowNode>,
@@ -674,7 +680,7 @@ impl FlowTraversal<'_> {
     }
 
     fn finish(mut self, entry: EntryCandidate) -> EntryFlowView {
-        let mut lane_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut lane_files: OrderedMap<String, OrderedSet<String>> = OrderedMap::new();
         for node in &self.nodes {
             lane_files
                 .entry(node.lane_id.clone())
@@ -682,7 +688,7 @@ impl FlowTraversal<'_> {
                 .insert(node.file.clone());
         }
         for lane in &mut self.lanes {
-            lane.file_count = lane_files.get(&lane.id).map_or(0, BTreeSet::len);
+            lane.file_count = lane_files.get(&lane.id).map_or(0, OrderedSet::len);
         }
         EntryFlowView {
             entry: Some(entry),

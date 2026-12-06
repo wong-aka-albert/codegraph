@@ -2,11 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AuditOverlay, DataClient, DsmCell, ImpactOverlay, PathEdge, ViewFilters } from "../api/types";
 import { useData } from "../hooks/useData";
 import { auditFlag, impactClass, impactDepth } from "./overlayStyle";
-import { visibleRange } from "./dsmVirtual";
-
-const CELL = 28;
-const ROW_HEADER = 220;
-const COL_HEADER = 38;
+import {
+  DSM_CELL as CELL,
+  DSM_COL_HEADER as COL_HEADER,
+  DSM_ROW_HEADER as ROW_HEADER,
+  dsmWindow,
+} from "./dsmVirtual";
 
 interface Props {
   client: DataClient;
@@ -37,7 +38,8 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
   const [hover, setHover] = useState<{ row: number; col: number } | null>(null);
   const [selectedCell, setSelectedCell] = useState<{ row: number; col: number } | null>(null);
   const [cycleIndex, setCycleIndex] = useState(0);
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const observerRef = useRef<ResizeObserver | null>(null);
   const data = query.data;
   const cells = useMemo(() => {
     const map = new Map<string, DsmCell>();
@@ -45,15 +47,67 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
     return map;
   }, [data]);
 
+  const measureViewport = useCallback((element: HTMLDivElement) => {
+    const width = element.clientWidth;
+    const height = element.clientHeight;
+    if (width <= 0 && height <= 0) return;
+    setViewport((previous) => (
+      previous.width === width && previous.height === height ? previous : { width, height }
+    ));
+  }, []);
+
+  /**
+   * .dsm-scroll 只在 data 到达后挂载（`{data && ...}`），组件本身却更早挂载。
+   * 因此测量/监听必须绑定到「元素出现」这件事上：回调 ref 在 DOM 提交时立刻用真实
+   * clientWidth/clientHeight 校准视口，并注册 ResizeObserver；元素卸载或重挂载时先
+   * 断掉上一个观察者，避免 effect 空依赖只跑一次的旧写法永久停留在 800×600。
+   */
+  const attachScroller = useCallback((element: HTMLDivElement | null) => {
+    observerRef.current?.disconnect();
+    observerRef.current = null;
+    scrollRef.current = element;
+    if (!element) return;
+    measureViewport(element);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => measureViewport(element));
+    observer.observe(element);
+    observerRef.current = observer;
+  }, [measureViewport]);
+
+  // 粒度/上限切换：React 状态归零的同时必须把真实 DOM 滚动位置归零，
+  // 否则新矩阵按旧 scrollLeft 渲染，可视区右侧整片没有单元格。
   useEffect(() => {
     const element = scrollRef.current;
-    if (!element) return;
-    const resize = () => setViewport({ width: element.clientWidth, height: element.clientHeight });
-    resize();
-    const observer = new ResizeObserver(resize);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
+    if (element) {
+      element.scrollTop = 0;
+      element.scrollLeft = 0;
+    }
+    setScroll((previous) => (previous.top === 0 && previous.left === 0 ? previous : { top: 0, left: 0 }));
+    setSelectedCell(null);
+    setHover(null);
+  }, [granularity, limit]);
+
+  // 新矩阵到达（首次加载、筛选刷新、粒度切换）：行列轴序整体更换，清掉指向旧索引的
+  // 选中/交叉线；同时把 DOM 滚动位置夹到新内容范围内，保证状态与真实滚动位置一致。
+  useEffect(() => {
+    setSelectedCell(null);
+    setHover(null);
+    const element = scrollRef.current;
+    if (!element) {
+      setScroll({ top: 0, left: 0 });
+      return;
+    }
+    const maxLeft = Math.max(0, element.scrollWidth - element.clientWidth);
+    const maxTop = Math.max(0, element.scrollHeight - element.clientHeight);
+    const left = Math.min(element.scrollLeft, maxLeft);
+    const top = Math.min(element.scrollTop, maxTop);
+    if (left !== element.scrollLeft) element.scrollLeft = left;
+    if (top !== element.scrollTop) element.scrollTop = top;
+    setScroll((previous) => (previous.left === left && previous.top === top ? previous : { top, left }));
+    // 工具栏文案随新矩阵变长/变短会改变容器高度，数据到达时立刻重新测量，
+    // 不依赖下一帧 ResizeObserver 才补齐底部。
+    measureViewport(element);
+  }, [data, measureViewport]);
 
   const count = data?.items.length ?? 0;
 
@@ -80,8 +134,7 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
     return () => window.removeEventListener("keydown", onKey);
   }, [jumpNextCycle, data?.cycle_blocks.length]);
 
-  const rows = visibleRange(scroll.top, viewport.height, CELL, count, COL_HEADER);
-  const columns = visibleRange(scroll.left, viewport.width, CELL, count, ROW_HEADER);
+  const { rows, columns } = dsmWindow(scroll, viewport, count);
   const rowIndices = Array.from({ length: rows.end - rows.start }, (_, index) => rows.start + index);
   const columnIndices = Array.from({ length: columns.end - columns.start }, (_, index) => columns.start + index);
   const axisDepth = (row: number) => {
@@ -100,10 +153,16 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
       <div className="dsm-toolbar">
         <strong>依赖矩阵</strong>
         <span className="tabular">{count} × {count} · {data?.cells.length ?? 0} 非空</span>
+        {data?.truncated && (
+          <span
+            className="dsm-truncated"
+            title={`按耦合强度（出入引用数）选出前 ${count} 项，同分按路径排序；未显示的项不参与矩阵`}
+          >
+            已显示 {count}/{data.total_items} · 截断
+          </span>
+        )}
         <label>粒度 <select value={granularity} onChange={(event) => {
           setGranularity(event.target.value as "group" | "file");
-          setScroll({ top: 0, left: 0 });
-          setSelectedCell(null);
         }}><option value="group">分组</option><option value="file">文件</option></select></label>
         <label>上限 <select value={limit} onChange={(event) => setLimit(Number(event.target.value))}>
           {[25, 50, 100, 200].map((value) => <option key={value} value={value}>{value}</option>)}
@@ -124,7 +183,7 @@ export function DsmView({ client, filters, audit, impact, onEdge, onOpenInArch }
       {data && (
         <div
           className="dsm-scroll"
-          ref={scrollRef}
+          ref={attachScroller}
           onScroll={(event) => setScroll({ top: event.currentTarget.scrollTop, left: event.currentTarget.scrollLeft })}
         >
           <div className="dsm-space" style={{ width: ROW_HEADER + count * CELL, height: COL_HEADER + count * CELL }}>

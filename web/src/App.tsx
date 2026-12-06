@@ -11,7 +11,14 @@ import { TopBar } from "./components/TopBar";
 import type { InspectorNode, InspectorValue, SourceRequest } from "./components/ui";
 import { useData } from "./hooks/useData";
 import { NavHistory } from "./state/navHistory";
-import { defaultRecipe, normalizeRecipe, type ViewRecipe } from "./state/recipe";
+import {
+  browserCategoryStorage,
+  categoryOfView,
+  createCategoryMemory,
+  targetViewForCategory,
+  type ViewCategory,
+} from "./state/navCategories";
+import { defaultRecipe, migrateLegacyRecipe, normalizeRecipe, type ViewRecipe } from "./state/recipe";
 import { parseRecipe, serializeRecipe } from "./state/recipeUrl";
 import { ArchView, inspectorFromArch } from "./views/ArchView";
 import { ButterflyView, inspectorFromContext } from "./views/ButterflyView";
@@ -21,17 +28,32 @@ import { TreemapView } from "./views/TreemapView";
 import { expansionDecision } from "./views/expansion";
 import { initialImpactTargets } from "./views/overlayStyle";
 
-const RECIPE_STORAGE_KEY = "codegraph.view-recipe.v1";
+const RECIPE_STORAGE_KEY = "codegraph.view-recipe.v2";
+/** v1 旧键只用于一次性迁移：读出来升级后写回 v2 并删掉。 */
+const LEGACY_RECIPE_STORAGE_KEY = "codegraph.view-recipe.v1";
 const THEME_STORAGE_KEY = "codegraph.theme.v2";
 
 const FlowView = lazy(() => import("./views/FlowView").then((module) => ({ default: module.FlowView })));
 const DomainView = lazy(() => import("./views/DomainView").then((module) => ({ default: module.DomainView })));
+const ContractsView = lazy(() =>
+  import("./views/ContractsView").then((module) => ({ default: module.ContractsView })));
+const DataModelView = lazy(() =>
+  import("./views/DataModelView").then((module) => ({ default: module.DataModelView })));
 
 function loadInitialRecipe(): ViewRecipe {
   if (window.location.hash.length > 1) return parseRecipe(window.location.hash);
   try {
     const stored = window.localStorage.getItem(RECIPE_STORAGE_KEY);
     if (stored) return parseRecipe(stored);
+    // v1 → v2 一次性迁移：旧配方若仍是「7 条源码关系」的默认集，补上跨边界关系，
+    // 否则老用户刷新后看不到 HTTP/表连线（P1-4 闭环的最后一段）。
+    const legacy = window.localStorage.getItem(LEGACY_RECIPE_STORAGE_KEY);
+    if (legacy) {
+      const migrated = migrateLegacyRecipe(parseRecipe(legacy));
+      window.localStorage.setItem(RECIPE_STORAGE_KEY, serializeRecipe(migrated));
+      window.localStorage.removeItem(LEGACY_RECIPE_STORAGE_KEY);
+      return migrated;
+    }
   } catch {
     // 隐私模式禁用存储时，URL 仍提供完整恢复能力。
   }
@@ -81,6 +103,13 @@ function Workbench({ client }: { client: DataClient }) {
   const [impactTargets, setImpactTargets] = useState<string[]>([]);
   const [impactDepthLimit, setImpactDepthLimit] = useState(3);
   const [dismissedStale, setDismissedStale] = useState<string | null>(null);
+  // 当前业务视图是否「仓库里根本没有这类数据」：由视图自己上报，左栏据此收起无效筛选。
+  const [businessEmpty, setBusinessEmpty] = useState(false);
+  useEffect(() => {
+    setBusinessEmpty(false);
+  }, [recipe.view]);
+  /** 大类最近访问视图；localStorage 不可用时仅内存记忆。 */
+  const [categoryMemory] = useState(() => createCategoryMemory(browserCategoryStorage()));
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -89,6 +118,11 @@ function Workbench({ client }: { client: DataClient }) {
       themeColor.setAttribute("content", theme === "dark" ? "#0B0C0F" : "#FAF9F7");
     }
   }, [theme]);
+
+  // 大类「最近访问视图」记忆：只观察扁平 v= 值，不改 URL 语义。
+  useEffect(() => {
+    categoryMemory.remember(recipe.view);
+  }, [categoryMemory, recipe.view]);
 
   const toggleTheme = useCallback(() => {
     const next = theme === "dark" ? "light" : "dark";
@@ -170,6 +204,9 @@ function Workbench({ client }: { client: DataClient }) {
       setRightOpen(false);
     }
     commit({ ...recipe, view });
+  };
+  const chooseCategory = (category: ViewCategory) => {
+    chooseView(targetViewForCategory(category, recipe.view, categoryMemory));
   };
   const chooseNode = (node: InspectorNode) => {
     setInspector({ type: "node", node });
@@ -268,11 +305,19 @@ function Workbench({ client }: { client: DataClient }) {
     }));
     if (recipe.view === "flow") {
       commit({ ...recipe, view: "flow", focus: hit.id });
-    } else if (recipe.view !== "domain") {
+    } else if (recipe.view !== "domain" && recipe.view !== "contracts" && recipe.view !== "data_model") {
+      // 旧 7 视图语义保持不变：非 flow/domain 的搜索命中仍进入蝴蝶流。
       commit({ ...recipe, view: "butterfly", focus: hit.id });
     }
   };
 
+  const blastTarget = useCallback((id: string) => {
+    setImpactTargets([id]);
+    if (!recipe.impact) commit({ ...recipe, impact: true });
+  }, [commit, recipe]);
+
+  // 上下文动作「Flow → Path」与「Contract Handler → Flow」由各自视图工具栏渲染
+  // （views/viewActions.tsx）；App/TopBar 不再维护全局 contextShortcut 管道。
   const startResize = (side: "left" | "right", startX: number) => {
     const initial = side === "left" ? leftWidth : rightWidth;
     const onMove = (event: PointerEvent) => {
@@ -349,6 +394,7 @@ function Workbench({ client }: { client: DataClient }) {
     <div className="workbench-shell">
       <TopBar
         recipe={recipe}
+        activeCategory={categoryOfView(recipe.view)}
         theme={theme}
         leftOpen={leftOpen}
         rightOpen={rightOpen}
@@ -364,6 +410,7 @@ function Workbench({ client }: { client: DataClient }) {
         onBack={() => navigate("back")}
         onForward={() => navigate("forward")}
         onView={chooseView}
+        onCategory={chooseCategory}
         onSearch={() => setSearchOpen(true)}
         onAudit={() => commit({ ...recipe, audit: !recipe.audit })}
         onImpact={toggleImpact}
@@ -379,6 +426,7 @@ function Workbench({ client }: { client: DataClient }) {
               architecture={architecture.data}
               recipe={recipe}
               filters={recipe.filters}
+              businessEmpty={businessEmpty}
               onRecipe={commit}
               reduce={recipe.reduce}
               expandCross={recipe.expandCross}
@@ -468,6 +516,33 @@ function Workbench({ client }: { client: DataClient }) {
                   onRecipe={commit}
                   onNode={chooseNode}
                   onEdge={chooseEdge}
+                />
+              </Suspense>
+            )}
+            {recipe.view === "contracts" && (
+              <Suspense fallback={<div className="view-message"><span className="spinner" />正在加载接口契约…</div>}>
+                <ContractsView
+                  client={client}
+                  recipe={recipe}
+                  onRecipe={commit}
+                  onNode={chooseNode}
+                  onEdge={chooseEdge}
+                  onImpact={blastTarget}
+                  onBusinessEmpty={setBusinessEmpty}
+                />
+              </Suspense>
+            )}
+            {recipe.view === "data_model" && (
+              <Suspense fallback={<div className="view-message"><span className="spinner" />正在加载数据模型…</div>}>
+                <DataModelView
+                  client={client}
+                  recipe={recipe}
+                  onRecipe={commit}
+                  onNode={chooseNode}
+                  onEdge={chooseEdge}
+                  onImpact={blastTarget}
+                  onView={chooseView}
+                  onBusinessEmpty={setBusinessEmpty}
                 />
               </Suspense>
             )}

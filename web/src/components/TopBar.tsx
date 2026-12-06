@@ -1,19 +1,35 @@
+/**
+ * 顶栏：单行 44px —— 3 个 split 大类按钮 + 锚定浮层子视图选择。
+ *
+ * 本文件包含:
+ * - [`TopBar`] —品牌、历史、3 个大类 split 按钮、面包屑、Audit/Blast、Ctrl K、复制/导入、
+ *   主题与左右栏折叠;子视图只出现在锚定浮层 [`CategoryMenu`] 里;
+ * - [`CategorySplit`] —「点击文字进入最近视图 + 独立 chevron 展开浮层」的紧凑 split 按钮;
+ * - [`breadcrumbDetail`] —面包屑尾段的视图内定位信息（纯函数）。
+ *
+ * 约束:
+ * - 浮层是 `position: fixed` 的 overlay，**不占**文档流高度：顶栏下面直接就是工作区网格;
+ * - 同时最多展开一个大类浮层；点击浮层外、Escape/Tab、切换视图/历史/URL 变化、窗口 resize 都关闭它;
+ * - 大类只是 UI 分组，URL 仍是扁平 `v=architecture|…|data_model`;
+ * - 布局 `flex` + `nowrap`，宽屏与约 920px 都不折行、不互相遮挡。
+ */
+
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ViewKind } from "../api/types";
 import type { ViewRecipe } from "../state/recipe";
+import {
+  VIEW_CATEGORIES,
+  VIEW_LABELS,
+  categoryLabel,
+  type ViewCategory,
+  type ViewCategoryMeta,
+} from "../state/navCategories";
+import { CategoryMenu, NAV_MENU_WIDTH, navMenuId } from "./CategoryMenu";
 import { shortPath } from "./ui";
-
-const viewLabels: Record<ViewKind, string> = {
-  architecture: "分层架构",
-  flow: "执行流",
-  domain: "领域模型",
-  butterfly: "蝴蝶流",
-  path: "路径",
-  dsm: "DSM",
-  treemap: "Treemap",
-};
 
 interface Props {
   recipe: ViewRecipe;
+  activeCategory: ViewCategory;
   theme: "dark" | "light";
   leftOpen: boolean;
   rightOpen: boolean;
@@ -25,6 +41,7 @@ interface Props {
   onBack(): void;
   onForward(): void;
   onView(view: ViewKind): void;
+  onCategory(category: ViewCategory): void;
   onSearch(): void;
   onAudit(): void;
   onImpact(): void;
@@ -53,134 +70,264 @@ function breadcrumbDetail(recipe: ViewRecipe): { raw: string; display: string } 
       const single = recipe.from ?? recipe.to;
       return single ? { raw: single, display: shortPath(single) } : null;
     }
+    case "contracts": {
+      const scope = recipe.contractScope ?? recipe.contractPathPrefix;
+      return scope ? { raw: scope, display: scope } : null;
+    }
     default:
       return null;
   }
 }
 
+interface SplitProps {
+  category: ViewCategoryMeta;
+  active: boolean;
+  expanded: boolean;
+  currentView: ViewKind;
+  onEnter(): void;
+  onToggle(element: HTMLButtonElement): void;
+  onChevronRef(element: HTMLButtonElement | null): void;
+}
+
+/**
+ * 紧凑 split 按钮：左半点是「进入该大类最近访问视图」的一键入口，
+ * 激活时在同一按钮内追加当前子视图名；右半点是独立的 chevron，只负责开合浮层。
+ */
+function CategorySplit({
+  category,
+  active,
+  expanded,
+  currentView,
+  onEnter,
+  onToggle,
+  onChevronRef,
+}: SplitProps) {
+  const candidates = category.views.map((view) => VIEW_LABELS[view]).join(" / ");
+  const currentLabel = VIEW_LABELS[currentView];
+  return (
+    <div className={`nav-split${active ? " active" : ""}${expanded ? " open" : ""}`}>
+      <button
+        type="button"
+        className="nav-main"
+        title={`${category.label}：${candidates}｜${active ? "点击展开/收起子视图浮层" : "点击进入该组最近访问的视图"}`}
+        aria-pressed={active}
+        onClick={onEnter}
+      >
+        <span className="nav-main-label">{category.label}</span>
+        {active && (
+          <span className="nav-main-view" title={`当前子视图：${currentLabel}`}>· {currentLabel}</span>
+        )}
+      </button>
+      <button
+        type="button"
+        className="nav-chevron"
+        ref={onChevronRef}
+        title={`展开 ${category.label} 子视图（${candidates}）`}
+        aria-label={`选择${category.label}子视图`}
+        aria-haspopup="menu"
+        aria-expanded={expanded}
+        aria-controls={navMenuId(category.id)}
+        onClick={(event) => onToggle(event.currentTarget)}
+      >
+        <svg width="9" height="6" viewBox="0 0 9 6" fill="none" aria-hidden="true">
+          <path d="M1 1.1 4.5 4.6 8 1.1" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+    </div>
+  );
+}
+
 export function TopBar(props: Props) {
   const { recipe } = props;
   const detail = breadcrumbDetail(recipe);
+  /** 同时最多一个浮层；坐标来自触发按钮的视口矩形，浮层本身 fixed 不占高度。 */
+  const [menu, setMenu] = useState<{ category: ViewCategory; top: number; left: number } | null>(null);
+  const chevronRefs = useRef<Partial<Record<ViewCategory, HTMLButtonElement | null>>>({});
+  const headerRef = useRef<HTMLElement | null>(null);
+
+  const closeMenu = useCallback((restoreFocus = false) => {
+    // 先同步把焦点还给 chevron，再卸载浮层：不会把焦点丢到 body 上。
+    if (restoreFocus && menu) chevronRefs.current[menu.category]?.focus();
+    setMenu(null);
+  }, [menu]);
+
+  // 切视图、浏览历史、URL（hash）变化都会换掉 recipe 身份：浮层立即关闭。
+  useEffect(() => {
+    setMenu(null);
+  }, [recipe]);
+
+  // 浮层打开期间：Escape 关闭并把焦点还给 chevron；窗口尺寸变化时关闭，避免锚点错位。
+  useEffect(() => {
+    if (!menu) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      closeMenu(true);
+    };
+    const onResize = () => setMenu(null);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [closeMenu, menu]);
+
+  const toggleMenu = (category: ViewCategory, element: HTMLButtonElement) => {
+    if (menu?.category === category) {
+      setMenu(null);
+      return;
+    }
+    const rect = element.getBoundingClientRect();
+    const headerBottom = headerRef.current?.getBoundingClientRect().bottom ?? rect.bottom;
+    const maxLeft = Math.max(8, window.innerWidth - NAV_MENU_WIDTH - 8);
+    setMenu({
+      category,
+      // 垂直方向锚在整条 44px 顶栏下方，水平方向锚在该大类的 chevron 上。
+      top: Math.round(Math.max(rect.bottom, headerBottom) + 4),
+      left: Math.round(Math.max(8, Math.min(rect.left, maxLeft))),
+    });
+  };
+
   return (
-    <header className="topbar">
-      <div className="brand">
-        <span className="brand-mark" aria-hidden="true">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-            <defs>
-              <linearGradient id="cg-brand-grad" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#2563EB" />
-                <stop offset="100%" stopColor="#1D4ED8" />
-              </linearGradient>
-            </defs>
-            <rect width="24" height="24" rx="6" fill="url(#cg-brand-grad)" />
-            <line x1="16.5" y1="7" x2="16.5" y2="17" stroke="#93C5FD" strokeOpacity="0.55" strokeWidth="1.35" strokeLinecap="round" />
-            <path d="M16.5 7 L7 12 L16.5 17" stroke="#FFFFFF" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-            <circle cx="7" cy="12" r="2.3" fill="#FFFFFF" />
-            <circle cx="16.5" cy="7" r="2.15" fill="#93C5FD" />
-            <circle cx="16.5" cy="17" r="2.15" fill="#FFFFFF" />
-          </svg>
-        </span>
-        <strong>CodeGraph</strong>
-      </div>
-      <div className="history-buttons">
-        <button title="后退 (Alt+←)" disabled={!props.canBack} onClick={props.onBack}>←</button>
-        <button title="前进 (Alt+→)" disabled={!props.canForward} onClick={props.onForward}>→</button>
-      </div>
-      <nav className="view-tabs" aria-label="视图切换">
-        <button
-          className={recipe.view === "architecture" ? "active" : ""}
-          onClick={() => props.onView("architecture")}
-        >分层架构</button>
-        <button
-          className={recipe.view === "flow" ? "active" : ""}
-          onClick={() => props.onView("flow")}
-        >执行流</button>
-        <button
-          className={recipe.view === "domain" ? "active" : ""}
-          onClick={() => props.onView("domain")}
-        >领域模型</button>
-        <button
-          className={recipe.view === "butterfly" ? "active" : ""}
-          onClick={() => props.onView("butterfly")}
-        >蝴蝶流</button>
-        <button
-          className={recipe.view === "path" ? "active" : ""}
-          onClick={() => props.onView("path")}
-        >路径追踪</button>
-        <button
-          className={recipe.view === "dsm" ? "active" : ""}
-          onClick={() => props.onView("dsm")}
-        >DSM</button>
-        <button
-          className={recipe.view === "treemap" ? "active" : ""}
-          onClick={() => props.onView("treemap")}
-        >Treemap</button>
-      </nav>
-      <div className="breadcrumbs" title={detail?.raw ?? "当前仓库"}>
-        <span>工作区</span><span>›</span>
-        <span>{viewLabels[recipe.view]}</span>
-        {detail && <><span>›</span><strong>{detail.display}</strong></>}
-      </div>
-      {props.stale && (
-        <div
-          className="stale-status"
-          role="status"
-          title={`索引已过期：${props.stale.changed} 个变更，${props.stale.removed} 个删除。请运行 codegraph index 重建索引。`}
-        >
-          <span>索引过期 · {props.stale.changed + props.stale.removed}</span>
-          <button aria-label="关闭索引过期提示" title="关闭提示" onClick={props.onDismissStale}>×</button>
+    <>
+      <header className="topbar" ref={headerRef}>
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+              <defs>
+                <linearGradient id="cg-brand-grad" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#2563EB" />
+                  <stop offset="100%" stopColor="#1D4ED8" />
+                </linearGradient>
+              </defs>
+              <rect width="24" height="24" rx="6" fill="url(#cg-brand-grad)" />
+              <line x1="16.5" y1="7" x2="16.5" y2="17" stroke="#93C5FD" strokeOpacity="0.55" strokeWidth="1.35" strokeLinecap="round" />
+              <path d="M16.5 7 L7 12 L16.5 17" stroke="#FFFFFF" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+              <circle cx="7" cy="12" r="2.3" fill="#FFFFFF" />
+              <circle cx="16.5" cy="7" r="2.15" fill="#93C5FD" />
+              <circle cx="16.5" cy="17" r="2.15" fill="#FFFFFF" />
+            </svg>
+          </span>
+          <strong>CodeGraph</strong>
         </div>
+        <div className="history-buttons">
+          <button title="后退 (Alt+←)" disabled={!props.canBack} onClick={props.onBack}>←</button>
+          <button title="前进 (Alt+→)" disabled={!props.canForward} onClick={props.onForward}>→</button>
+        </div>
+        <nav className="category-tabs" aria-label="视图大类">
+          {VIEW_CATEGORIES.map((category) => (
+            <CategorySplit
+              key={category.id}
+              category={category}
+              active={props.activeCategory === category.id}
+              expanded={menu?.category === category.id}
+              currentView={recipe.view}
+              onEnter={() => {
+                // 已激活大类的主文字区不再是无反应的空操作：它就是这个大类浮层的开关；
+                // 未激活大类才直达该组最近访问的视图（一次点击换一组）。
+                if (props.activeCategory === category.id) {
+                  const toggleElement = chevronRefs.current[category.id];
+                  if (toggleElement) toggleMenu(category.id, toggleElement);
+                  return;
+                }
+                closeMenu();
+                props.onCategory(category.id);
+              }}
+              onToggle={(element) => toggleMenu(category.id, element)}
+              onChevronRef={(element) => {
+                chevronRefs.current[category.id] = element;
+              }}
+            />
+          ))}
+        </nav>
+        <div className="breadcrumbs" title={detail?.raw ?? "当前仓库"}>
+          <span>工作区</span><span>›</span>
+          <span>{categoryLabel(props.activeCategory)}</span><span>›</span>
+          <span>{VIEW_LABELS[recipe.view]}</span>
+          {detail && <><span>›</span><strong>{detail.display}</strong></>}
+        </div>
+        {props.stale && (
+          <div
+            className="stale-status"
+            role="status"
+            title={`索引已过期：${props.stale.changed} 个变更，${props.stale.removed} 个删除。请运行 codegraph index 重建索引。`}
+          >
+            <span>索引过期 · {props.stale.changed + props.stale.removed}</span>
+            <button aria-label="关闭索引过期提示" title="关闭提示" onClick={props.onDismissStale}>×</button>
+          </div>
+        )}
+        <div className="overlay-toggles">
+          <button className={recipe.audit ? "active audit" : ""} onClick={props.onAudit}>Audit</button>
+          <button
+            className={recipe.impact ? "active impact" : ""}
+            title="影响面分析 (Blast Radius)"
+            onClick={props.onImpact}
+          >Blast</button>
+        </div>
+        <button
+          className="command-button"
+          title="搜索符号 (Ctrl+K / ⌘K)"
+          aria-label="搜索符号"
+          onClick={props.onSearch}
+        ><kbd>Ctrl K</kbd></button>
+        <div className="recipe-actions">
+          <button title="复制含 ViewRecipe 的 URL" onClick={props.onCopyRecipe}>复制</button>
+          <button title="导入 URL 或 hash 配方" onClick={props.onImportRecipe}>导入</button>
+        </div>
+        <button
+          className="theme-toggle"
+          title={props.theme === "dark" ? "当前暗色主题，点击切换为亮色" : "当前亮色主题，点击切换为暗色"}
+          aria-label="切换主题"
+          onClick={props.onToggleTheme}
+        >{props.theme === "dark" ? "☀ 亮色" : "☾ 暗色"}</button>
+        <div className="panel-toggles">
+          <button
+            className={`chrome-toggle ${props.leftOpen ? "active" : ""}`}
+            title="折叠/展开左侧导览栏 (快捷键 [)"
+            aria-label="切换左侧导览栏"
+            onClick={props.onToggleLeft}
+          >
+            <svg width="15" height="15" viewBox="0 0 15 15" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="12" height="10" rx="1.8" stroke="currentColor" strokeWidth="1.3" />
+              {props.leftOpen && <rect x="2.2" y="3.2" width="3.2" height="8.6" rx="0.8" fill="currentColor" fillOpacity="0.24" />}
+              <line x1="5.7" y1="2.5" x2="5.7" y2="12.5" stroke="currentColor" strokeWidth="1.3" />
+            </svg>
+          </button>
+          <button
+            className={`chrome-toggle ${props.rightOpen ? "active" : ""}`}
+            title="展开/收起右侧源码检视器 (快捷键 ])"
+            aria-label="切换右侧检视器"
+            onClick={props.onToggleRight}
+          >
+            <svg width="15" height="15" viewBox="0 0 15 15" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="12" height="10" rx="1.8" stroke="currentColor" strokeWidth="1.3" />
+              {props.rightOpen && <rect x="9.6" y="3.2" width="3.2" height="8.6" rx="0.8" fill="currentColor" fillOpacity="0.24" />}
+              <line x1="9.3" y1="2.5" x2="9.3" y2="12.5" stroke="currentColor" strokeWidth="1.3" />
+            </svg>
+          </button>
+        </div>
+      </header>
+      {menu && (
+        <>
+          <div
+            className="nav-menu-backdrop"
+            aria-hidden="true"
+            onClick={() => closeMenu(true)}
+          />
+          <CategoryMenu
+            category={menu.category}
+            current={recipe.view}
+            top={menu.top}
+            left={menu.left}
+            onPick={(view) => {
+              closeMenu(true);
+              props.onView(view);
+            }}
+            onClose={() => closeMenu(true)}
+          />
+        </>
       )}
-      <div className="overlay-toggles">
-        <button className={recipe.audit ? "active audit" : ""} onClick={props.onAudit}>Audit</button>
-        <button
-          className={recipe.impact ? "active impact" : ""}
-          title="影响面分析 (Blast Radius)"
-          onClick={props.onImpact}
-        >Blast</button>
-      </div>
-      <button
-        className="command-button"
-        title="搜索符号 (Ctrl+K / ⌘K)"
-        aria-label="搜索符号"
-        onClick={props.onSearch}
-      ><kbd>Ctrl K</kbd></button>
-      <div className="recipe-actions">
-        <button title="复制含 ViewRecipe 的 URL" onClick={props.onCopyRecipe}>复制</button>
-        <button title="导入 URL 或 hash 配方" onClick={props.onImportRecipe}>导入</button>
-      </div>
-      <button
-        className="theme-toggle"
-        title={props.theme === "dark" ? "当前暗色主题，点击切换为亮色" : "当前亮色主题，点击切换为暗色"}
-        aria-label="切换主题"
-        onClick={props.onToggleTheme}
-      >{props.theme === "dark" ? "☀ 亮色" : "☾ 暗色"}</button>
-      <div className="panel-toggles">
-        <button
-          className={`chrome-toggle ${props.leftOpen ? "active" : ""}`}
-          title="折叠/展开左侧导览栏 (快捷键 [)"
-          aria-label="切换左侧导览栏"
-          onClick={props.onToggleLeft}
-        >
-          <svg width="15" height="15" viewBox="0 0 15 15" fill="none" aria-hidden="true">
-            <rect x="1.5" y="2.5" width="12" height="10" rx="1.8" stroke="currentColor" strokeWidth="1.3" />
-            {props.leftOpen && <rect x="2.2" y="3.2" width="3.2" height="8.6" rx="0.8" fill="currentColor" fillOpacity="0.24" />}
-            <line x1="5.7" y1="2.5" x2="5.7" y2="12.5" stroke="currentColor" strokeWidth="1.3" />
-          </svg>
-        </button>
-        <button
-          className={`chrome-toggle ${props.rightOpen ? "active" : ""}`}
-          title="展开/收起右侧源码检视器 (快捷键 ])"
-          aria-label="切换右侧检视器"
-          onClick={props.onToggleRight}
-        >
-          <svg width="15" height="15" viewBox="0 0 15 15" fill="none" aria-hidden="true">
-            <rect x="1.5" y="2.5" width="12" height="10" rx="1.8" stroke="currentColor" strokeWidth="1.3" />
-            {props.rightOpen && <rect x="9.6" y="3.2" width="3.2" height="8.6" rx="0.8" fill="currentColor" fillOpacity="0.24" />}
-            <line x1="9.3" y1="2.5" x2="9.3" y2="12.5" stroke="currentColor" strokeWidth="1.3" />
-          </svg>
-        </button>
-      </div>
-    </header>
+    </>
   );
 }

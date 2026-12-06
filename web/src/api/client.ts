@@ -5,7 +5,11 @@ import type {
   ButterflyParams,
   ButterflyView,
   ClientCapabilities,
+  ContractParams,
+  ContractsView,
   DataClient,
+  DataModelParams,
+  DataModelView,
   DomainModelView,
   DomainParams,
   DsmParams,
@@ -30,9 +34,92 @@ function queryString(values: object): string {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(values) as [string, QueryValue][]) {
     if (value === undefined || value === null || value === "") continue;
+    // 空数组表示「全部/未设置」；写成 `key=` 只会让 URL 变脏，Bridge 语义完全相同。
+    if (Array.isArray(value) && value.length === 0) continue;
     query.set(key, Array.isArray(value) ? value.join(",") : String(value));
   }
   return query.toString();
+}
+
+/**
+ * Bridge 查询串口径。
+ *
+ * 核心 `ContractOptions` 是 `{ filters, protocols, health, scope, path_prefix, limit }`；
+ * HTTP Bridge 把 `filters` 摊平成顶层同名参数，因此这里显式列出全部字段，
+ * 既不把空过滤值塞进 URL，也不漏掉 `false` 这类有效值。
+ */
+export function contractQuery(params: ContractParams): Record<string, QueryValue> {
+  return {
+    protocols: params.protocols,
+    health: params.health,
+    scope: params.scope,
+    path_prefix: params.path_prefix,
+    limit: params.limit,
+    hide_tests: params.hide_tests,
+    extracted_only: params.extracted_only,
+    relations: params.relations,
+  };
+}
+
+/** WASM 侧口径：组装完整的 core `ContractOptions` JSON。 */
+export function contractOptions(params: ContractParams): {
+  filters: ViewFilters;
+  protocols: ContractParams["protocols"];
+  health: ContractParams["health"];
+  scope: string | null;
+  path_prefix: string | null;
+  limit: number;
+} {
+  return {
+    filters: { ...filtersOf(params), relations: [...params.relations] },
+    protocols: [...params.protocols],
+    health: [...params.health],
+    scope: params.scope,
+    path_prefix: params.path_prefix,
+    limit: params.limit,
+  };
+}
+
+/**
+ * 数据模型视图查询参数（Bridge `GET /api/view/data`）。
+ *
+ * core `DataModelOptions` 是 `{ filters, mode, focus_table, scope, shared_writes_only,
+ * erd_hops, limit }`；Bridge 把 `filters` 摊平成顶层同名参数，因此这里显式列出全部字段，
+ * 不把空过滤值塞进 URL，也不漏掉 `false`/`0` 之外的有效值。
+ */
+export function dataModelQuery(params: DataModelParams): Record<string, QueryValue> {
+  return {
+    mode: params.mode,
+    focus_table: params.focus_table,
+    scope: params.scope,
+    shared_writes_only: params.shared_writes_only,
+    erd_hops: params.erd_hops,
+    limit: params.limit,
+    hide_tests: params.hide_tests,
+    extracted_only: params.extracted_only,
+    relations: params.relations,
+  };
+}
+
+/** WASM 侧口径：组装完整的 core `DataModelOptions` JSON。 */
+export function dataModelOptions(params: DataModelParams): {
+  filters: ViewFilters;
+  mode: DataModelParams["mode"];
+  focus_table: string | null;
+  scope: string | null;
+  shared_writes_only: boolean;
+  erd_hops: number;
+  limit: number;
+} {
+  return {
+    filters: { ...filtersOf(params), relations: [...params.relations] },
+    mode: params.mode,
+    focus_table: params.focus_table,
+    scope: params.scope,
+    shared_writes_only: params.shared_writes_only,
+    erd_hops: params.erd_hops,
+    limit: params.limit,
+  };
 }
 
 async function errorOf(response: Response): Promise<Error> {
@@ -84,6 +171,20 @@ export class HttpBridgeClient implements DataClient {
 
   domain(params: DomainParams): Promise<DomainModelView> {
     return this.request(`/api/view/domain?${queryString(params)}`);
+  }
+
+  contracts(params: ContractParams): Promise<ContractsView> {
+    return this.request(`/api/view/contracts?${queryString(contractQuery(params))}`);
+  }
+
+  /**
+   * 数据模型视图（所有权 / 局部 ERD）。
+   *
+   * 走 Bridge `GET /api/view/data`，返回 core `DataModelView` 原样投影：
+   * 不做本地补边、不猜表名、不在前端重新排序。
+   */
+  dataModel(params: DataModelParams): Promise<DataModelView> {
+    return this.request(`/api/view/data?${queryString(dataModelQuery(params))}`);
   }
 
   contributing(src: string, dst: string, limit: number): Promise<{ links: import("./types").PathEdge[] }> {
@@ -141,6 +242,22 @@ export class HttpBridgeClient implements DataClient {
   }
 }
 
+/** WASM 引擎的最小数据模型口子（wasm-bindgen 导出名就是 `data_model`）。 */
+export interface DataModelEngine {
+  data_model(options: string): string;
+}
+
+/**
+ * WASM 侧数据模型投影。
+ *
+ * 参数结构与 core `DataModelOptions` 一致（`{ filters, mode, focus_table, scope,
+ * shared_writes_only, erd_hops, limit }`），返回值就是 core `DataModelView` 的原样 JSON。
+ * 单独抽成纯函数，便于用假引擎锁定「调用的是 `data_model` 而不是 camelCase」。
+ */
+export function dataModelFromWasm(engine: DataModelEngine, params: DataModelParams): DataModelView {
+  return parse<DataModelView>(engine.data_model(JSON.stringify(dataModelOptions(params))));
+}
+
 interface WasmEngine {
   status(): string;
   search(query: string, kind: string | undefined, limit: number): string;
@@ -152,6 +269,9 @@ interface WasmEngine {
   path(from: string, to: string, depth: number, limit: number, relations: string): string;
   dsm(options: string): string;
   treemap(options: string): string;
+  contracts(options: string): string;
+  /** wasm-bindgen 按 Rust 方法名导出：`VizEngine::data_model`。 */
+  data_model(options: string): string;
   audit(): string;
   impact(targets: string, depth: number, limit: number): string;
   free?(): void;
@@ -274,6 +394,14 @@ export class WasmClient implements DataClient {
 
   treemap(params: ViewFilters): Promise<TreemapView> {
     return Promise.resolve(parse(this.engine.treemap(JSON.stringify({ filters: params }))));
+  }
+
+  contracts(params: ContractParams): Promise<ContractsView> {
+    return Promise.resolve(parse(this.engine.contracts(JSON.stringify(contractOptions(params)))));
+  }
+
+  dataModel(params: DataModelParams): Promise<DataModelView> {
+    return Promise.resolve(dataModelFromWasm(this.engine, params));
   }
 
   audit(): Promise<AuditOverlay> {
