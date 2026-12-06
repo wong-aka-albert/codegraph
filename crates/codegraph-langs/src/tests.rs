@@ -21,6 +21,18 @@ fn ids(fragment: &codegraph_core::FileFragment) -> Vec<String> {
     ids
 }
 
+fn has_edge(
+    fragment: &codegraph_core::FileFragment,
+    src: &str,
+    relation: Relation,
+    dst: &str,
+) -> bool {
+    fragment
+        .edges
+        .iter()
+        .any(|edge| edge.src == src && edge.relation == relation && edge.dst == dst)
+}
+
 #[test]
 fn javascript_items_and_calls() {
     let source = r#"
@@ -397,5 +409,164 @@ function Badge() {
             .any(|reference| reference.name == "div" || reference.name == "span"),
         "小写 HTML 标签不应记为组件调用: {:?}",
         fragment.unresolved
+    );
+}
+
+#[test]
+fn typescript_fields_and_parameter_properties_are_has_field() {
+    let source = r#"
+interface Item {}
+interface User {}
+interface Store {}
+interface Ignored {}
+class Order {
+  items: ReadonlyArray<Item>;
+  owner?: Promise<User>;
+  constructor(private readonly store: Store, plain: Ignored) {}
+}
+interface OrderView { order: Order }
+"#;
+    let fragment = fragment(Language::TypeScript, "web/model.ts", source);
+    for (src, dst) in [
+        ("web/model.ts::Order", "web/model.ts::Item"),
+        ("web/model.ts::Order", "web/model.ts::User"),
+        ("web/model.ts::Order", "web/model.ts::Store"),
+        ("web/model.ts::OrderView", "web/model.ts::Order"),
+    ] {
+        assert!(
+            has_edge(&fragment, src, Relation::HasField, dst),
+            "{src} -> {dst}"
+        );
+        assert!(!has_edge(&fragment, src, Relation::References, dst));
+    }
+    assert!(!has_edge(
+        &fragment,
+        "web/model.ts::Order",
+        Relation::HasField,
+        "web/model.ts::Ignored"
+    ));
+    assert!(
+        fragment
+            .unresolved
+            .iter()
+            .all(|reference| { !matches!(reference.name.as_str(), "ReadonlyArray" | "Promise") })
+    );
+}
+
+#[test]
+fn go_struct_fields_and_embedded_types_are_has_field() {
+    let source = r#"
+package model
+type Item struct{}
+type User struct{}
+type Order struct {
+    Items []Item
+    Owner *User
+    Item
+    Count int
+}
+"#;
+    let fragment = fragment(Language::Go, "pkg/model.go", source);
+    for target in ["Item", "User"] {
+        let dst = format!("pkg/model.go::model::{target}");
+        assert!(has_edge(
+            &fragment,
+            "pkg/model.go::model::Order",
+            Relation::HasField,
+            &dst
+        ));
+    }
+    assert!(
+        fragment
+            .unresolved
+            .iter()
+            .all(|reference| reference.name != "int")
+    );
+}
+
+#[test]
+fn java_class_and_record_fields_are_has_field() {
+    let source = r#"
+class Item {}
+class User {}
+class Order { List<Item> items; User owner; }
+record Pair(User user, Item item) {}
+"#;
+    let fragment = fragment(Language::Java, "src/Model.java", source);
+    for (src, dst) in [
+        ("src/Model.java::Order", "src/Model.java::Item"),
+        ("src/Model.java::Order", "src/Model.java::User"),
+        ("src/Model.java::Pair", "src/Model.java::Item"),
+        ("src/Model.java::Pair", "src/Model.java::User"),
+    ] {
+        assert!(
+            has_edge(&fragment, src, Relation::HasField, dst),
+            "{src} -> {dst}"
+        );
+    }
+    assert!(
+        fragment
+            .unresolved
+            .iter()
+            .all(|reference| reference.name != "List")
+    );
+}
+
+#[test]
+fn cpp_field_templates_and_pointers_are_unwrapped() {
+    let source = r#"
+class Item {};
+class User {};
+class Order { std::vector<Item> items; User* owner; };
+"#;
+    let fragment = fragment(Language::Cpp, "src/model.cpp", source);
+    for target in ["src/model.cpp::Item", "src/model.cpp::User"] {
+        assert!(has_edge(
+            &fragment,
+            "src/model.cpp::Order",
+            Relation::HasField,
+            target
+        ));
+    }
+    assert!(
+        fragment
+            .unresolved
+            .iter()
+            .all(|reference| !reference.name.starts_with("vector"))
+    );
+}
+
+#[test]
+fn python_annotated_class_and_init_fields_are_has_field() {
+    let source = r#"
+class Item: pass
+class User: pass
+class Store: pass
+class Order:
+    items: list[Item]
+    def __init__(self, user: User):
+        self.owner: User = user
+        self.store = Store()
+"#;
+    let fragment = fragment(Language::Python, "pkg/model.py", source);
+    for target in ["pkg/model.py::Item", "pkg/model.py::User"] {
+        assert!(
+            has_edge(&fragment, "pkg/model.py::Order", Relation::HasField, target),
+            "缺少 {target}: edges={:?}, unresolved={:?}",
+            fragment.edges,
+            fragment.unresolved
+        );
+    }
+    assert!(!has_edge(
+        &fragment,
+        "pkg/model.py::Order",
+        Relation::HasField,
+        "pkg/model.py::Store"
+    ));
+    assert!(
+        fragment
+            .unresolved
+            .iter()
+            .all(|reference| reference.name != "list")
     );
 }

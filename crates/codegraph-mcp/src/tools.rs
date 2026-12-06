@@ -12,9 +12,10 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use codegraph_core::{
-    ArchOptions, ContextSide, DEFAULT_IMPACT_RELATIONS, FilterOptions, Graph, Node, NodeKind,
-    QueryOptions, Relation, ResolveError, SymbolQuery, architecture_view, callees, callers,
-    code_map, contributing_links_for_endpoints, impact_many, import_cycles, resolve_target, search,
+    ArchOptions, ContextSide, DEFAULT_IMPACT_RELATIONS, DomainOptions, FilterOptions,
+    FlowLaneGranularity, FlowOptions, Graph, Node, NodeKind, QueryOptions, Relation, ResolveError,
+    SymbolQuery, architecture_view, callees, callers, code_map, contributing_links_for_endpoints,
+    domain_model_view, entry_flow_view, impact_many, import_cycles, resolve_target, search,
     symbol_context, trace_paths,
 };
 use serde_json::{Value, json};
@@ -131,7 +132,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "impact",
-            "description": "评估改动一个或多个目标的波及面:沿 calls/imports/references/implements/inherits/uses/contains 反向遍历,返回受影响文件与节点。改过几个文件时把路径一次传进 targets,比逐个调用再合并更准也更快。",
+            "description": "评估改动一个或多个目标的波及面:沿 calls/imports/references/has_field/implements/inherits/uses/contains 反向遍历,返回受影响文件与节点。改过几个文件时把路径一次传进 targets,比逐个调用再合并更准也更快。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -146,7 +147,7 @@ pub fn definitions() -> Value {
                     "relations": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "可选:只走这些关系(calls/imports/references/implements/inherits/uses)"
+                        "description": "可选:只走这些关系(calls/imports/references/has_field/implements/inherits/uses)"
                     },
                     "hide_tests": {
                         "type": "boolean",
@@ -159,7 +160,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "symbol_context",
-            "description": "单次调用获取符号的定义位置、签名、作用域、双向多关系上下文(calls/references/implements/inherits)与本文件未解析盲区提示。",
+            "description": "单次调用获取符号的定义位置、签名、作用域、双向多关系上下文(calls/references/has_field/implements/inherits)与本文件未解析盲区提示。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -169,7 +170,7 @@ pub fn definitions() -> Value {
                     "relations": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "可选:过滤边关系(calls/references/implements/inherits/imports/uses)"
+                        "description": "可选:过滤边关系(calls/references/has_field/implements/inherits/imports/uses)"
                     },
                     "hide_tests": { "type": "boolean", "default": false, "description": "可选:是否隐藏测试邻域" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 40 }
@@ -231,6 +232,37 @@ pub fn definitions() -> Value {
             "name": "refresh",
             "description": "从磁盘重新加载图文件(重新 index 后调用)。",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "entry_flow",
+            "description": "沿源码调用行恢复业务入口执行顺序。无 entry 时仅返回最多 15 个确定性候选；有 entry 时返回预算化泳道、有序步骤、环回/复用与公共工具停展点。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entry": { "type": "string", "description": "可选:任意函数/方法的名字、完整 ID 或路径；缺省只列入口候选" },
+                    "lane_granularity": { "type": "string", "enum": ["group", "file"], "default": "group" },
+                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 8, "default": 4 },
+                    "max_steps": { "type": "integer", "minimum": 10, "maximum": 200, "default": 60 },
+                    "hide_tests": { "type": "boolean", "default": true },
+                    "collapse_same_lane": { "type": "boolean", "default": false, "description": "折叠不含跨泳道后代的纯同泳道包装" },
+                    "collapse_fanout_over": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 25, "description": "高入度公共工具停展阈值；0 关闭" }
+                }
+            }
+        },
+        {
+            "name": "domain_model",
+            "description": "返回预算化领域类型视图：字段组合 has_field、实现 implements、继承 inherits 与可选签名引用；支持顶层分组作用域和脚手架/孤立类型降噪，不返回整图。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "description": "可选:顶层分组路径，如 crates/codegraph-core" },
+                    "limit": { "type": "integer", "minimum": 10, "maximum": 150, "default": 50 },
+                    "hide_tests": { "type": "boolean", "default": true },
+                    "hide_isolated": { "type": "boolean", "default": true },
+                    "hide_scaffolding": { "type": "boolean", "default": true },
+                    "include_signature_refs": { "type": "boolean", "default": false, "description": "是否展示低优先级 references 签名边" }
+                }
+            }
         }
     ]);
     for tool in definitions.as_array_mut().into_iter().flatten() {
@@ -261,6 +293,8 @@ pub fn call(service: &GraphService, name: &str, args: &Value) -> Result<Value, T
         "import_cycles" => import_cycles_tool(service, args),
         "status" => status_tool(service),
         "refresh" => refresh_tool(service),
+        "entry_flow" => entry_flow_tool(service, args),
+        "domain_model" => domain_model_tool(service, args),
         _ => Err(ToolError::invalid(format!("未知工具: {name}"))),
     }
 }
@@ -908,6 +942,234 @@ fn architecture_tool(service: &GraphService, args: &Value) -> Result<Value, Tool
     Ok(json_text(result))
 }
 
+fn entry_flow_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let lane_granularity = match args
+        .get("lane_granularity")
+        .and_then(Value::as_str)
+        .unwrap_or("group")
+    {
+        "group" => FlowLaneGranularity::Group,
+        "file" => FlowLaneGranularity::File,
+        other => {
+            return Err(ToolError::invalid(format!(
+                "lane_granularity 只接受 group/file，收到 {other}"
+            )));
+        }
+    };
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let options = FlowOptions {
+        filters: FilterOptions {
+            hide_tests,
+            relations: vec![Relation::Calls],
+            ..Default::default()
+        },
+        lane_granularity,
+        max_depth: optional_usize(args, "max_depth", 4).clamp(1, 8),
+        max_steps: optional_usize(args, "max_steps", 60).clamp(10, 200),
+        max_nodes: 80,
+        max_visited: 5_000,
+        collapse_same_lane: args
+            .get("collapse_same_lane")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        collapse_fanout_over: optional_usize(args, "collapse_fanout_over", 25),
+    };
+    let graph = graph(service)?;
+    let requested = args
+        .get("entry")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let Some(requested) = requested else {
+        let view = entry_flow_view(&graph, None, &options);
+        let mut hints = hints(service, false, None);
+        hints.push("传入 candidates[].id 作为 entry 可展开执行流；也可用任意函数/方法 ID。".into());
+        return Ok(json_text(json!({
+            "candidates": view.candidates,
+            "hints": hints,
+        })));
+    };
+
+    let target = resolve(&graph, requested)?;
+    if !matches!(
+        graph.node(&target).map(|node| node.kind),
+        Some(NodeKind::Function | NodeKind::Method)
+    ) {
+        return Err(ToolError::invalid("entry_flow 只接受函数或方法作为入口"));
+    }
+    let target_lang = graph
+        .node(&target)
+        .and_then(|node| node.language.as_deref());
+    let view = entry_flow_view(&graph, Some(&target), &options);
+    let utility_stops: Vec<Value> = view
+        .nodes
+        .iter()
+        .filter(|node| node.is_utility)
+        .map(|node| {
+            json!({
+                "id": node.id,
+                "label": node.label,
+                "file": node.file,
+                "line": node.line,
+            })
+        })
+        .collect();
+    let steps: Vec<Value> = view
+        .steps
+        .iter()
+        .map(|step| {
+            json!({
+                "i": step.step_index,
+                "depth": step.depth,
+                "src": step.src,
+                "dst": step.dst,
+                "kind": step.edge_kind,
+                "conf": step.confidence,
+                "file": step.file,
+                "line": step.line,
+            })
+        })
+        .collect();
+    let no_steps = steps.is_empty();
+    let mut result = json!({
+        "entry": view.entry,
+        "lanes": view.lanes,
+        "steps": steps,
+        "utility_stops": utility_stops,
+        "truncated": view.truncated,
+        "truncate_reason": view.truncate_reason,
+        "hints": hints(service, false, target_lang),
+    });
+    if no_steps && let Some(file) = graph.node(&target).map(|node| node.file.as_str()) {
+        let unresolved = service.unresolved_in_file(file);
+        if !unresolved.is_empty()
+            && let Some(values) = result["hints"].as_array_mut()
+        {
+            values.push(json!(format!(
+                "入口文件 {file} 有 {} 条未解析/多义引用；空步骤建议用 grep/read 核实",
+                unresolved.len()
+            )));
+        }
+    }
+    Ok(json_text(result))
+}
+
+fn domain_model_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let scope = args
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let options = DomainOptions {
+        filters: FilterOptions {
+            hide_tests,
+            // references 同时服务显式签名边和旧索引 fallback；核心决定是否投影。
+            relations: vec![
+                Relation::HasField,
+                Relation::Implements,
+                Relation::Inherits,
+                Relation::References,
+            ],
+            ..Default::default()
+        },
+        scope,
+        limit: optional_usize(args, "limit", 50).clamp(10, 150),
+        hide_isolated: args
+            .get("hide_isolated")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        hide_scaffolding: args
+            .get("hide_scaffolding")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        include_signature_refs: args
+            .get("include_signature_refs")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    let graph = graph(service)?;
+    let view = domain_model_view(&graph, &options);
+    let nodes: Vec<Value> = view
+        .nodes
+        .iter()
+        .map(|node| {
+            json!({
+                "id": node.id,
+                "label": node.label,
+                "kind": node.kind,
+                "role": node.role,
+                "file": node.file,
+                "line": node.line,
+                "end_line": node.end_line,
+                "group": node.group,
+                "method_count": node.method_count,
+                "methods": node.sample_methods,
+                "field_out_count": node.field_out_count,
+                "impl_count": node.impl_count,
+                "in_degree": node.in_degree,
+                "out_degree": node.out_degree,
+                "is_external_to_scope": node.is_external_to_scope,
+            })
+        })
+        .collect();
+    let edges: Vec<Value> = view
+        .edges
+        .iter()
+        .map(|edge| {
+            let sample = edge.sample_locations.first();
+            let source = graph.node(&edge.src);
+            let sample_file = sample
+                .and_then(|site| site.file.as_deref())
+                .or_else(|| source.map(|node| node.file.as_str()));
+            let sample_line = sample
+                .map(|site| site.line)
+                .filter(|line| *line > 0)
+                .or_else(|| source.map(|node| node.line))
+                .unwrap_or(0);
+            json!({
+                "src": edge.src,
+                "dst": edge.dst,
+                "kind": edge.kind,
+                "count": edge.count,
+                "confidence": edge.confidence,
+                "sample_file": sample_file,
+                "sample_line": sample_line,
+            })
+        })
+        .collect();
+    let mut hints = hints(service, false, None);
+    if view.fallback_from_references {
+        hints.push(
+            "索引没有 has_field；本次以 references 降级。请重新 index 后再解释字段组合。".into(),
+        );
+    }
+    if view.truncated {
+        hints.push("结果已到 limit；请用 scope 缩小范围或提高 limit。".into());
+    }
+    if view.nodes.is_empty() && view.scope.is_some() {
+        hints.push("scope 未命中任何类型；请使用顶层分组路径，如 crates/codegraph-core。".into());
+    }
+    Ok(json_text(json!({
+        "scope": view.scope,
+        "total_type_count": view.total_type_count,
+        "truncated": view.truncated,
+        "fallback": view.fallback_from_references,
+        "nodes": nodes,
+        "edges": edges,
+        "isolated_count": view.isolated_types.len(),
+        "hints": hints,
+    })))
+}
+
 fn code_map_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
     let budget = optional_usize(args, "budget", 1_200);
     let graph = graph(service)?;
@@ -1092,6 +1354,40 @@ mod tests {
         GraphService::from_graph(graph, "/repo")
     }
 
+    fn business_service(field_relation: Relation) -> GraphService {
+        let service = service();
+        let mut graph = (*service.graph().unwrap()).clone();
+        graph.add_node(Node {
+            id: "src/model.rs::Order".into(),
+            label: "Order".into(),
+            kind: NodeKind::Struct,
+            file: "src/model.rs".into(),
+            line: 10,
+            end_line: 15,
+            signature: Some("struct Order".into()),
+            language: Some("rust".into()),
+        });
+        graph.add_node(Node {
+            id: "src/model.rs::Item".into(),
+            label: "Item".into(),
+            kind: NodeKind::Struct,
+            file: "src/model.rs".into(),
+            line: 20,
+            end_line: 24,
+            signature: Some("struct Item".into()),
+            language: Some("rust".into()),
+        });
+        graph.add_edge(Edge {
+            src: "src/model.rs::Order".into(),
+            dst: "src/model.rs::Item".into(),
+            relation: field_relation,
+            confidence: Confidence::Extracted,
+            file: Some("src/model.rs".into()),
+            line: 12,
+        });
+        GraphService::from_graph(graph, "/repo")
+    }
+
     fn text(result: &Value) -> String {
         result["content"][0]["text"]
             .as_str()
@@ -1114,7 +1410,9 @@ mod tests {
         assert!(names.contains(&"impact"));
         assert!(names.contains(&"symbol_context"));
         assert!(names.contains(&"architecture"));
-        assert_eq!(names.len(), 12);
+        assert!(names.contains(&"entry_flow"));
+        assert!(names.contains(&"domain_model"));
+        assert_eq!(names.len(), 14);
     }
 
     #[test]
@@ -1141,6 +1439,69 @@ mod tests {
             result["_meta"]["ui"]["resourceUri"],
             crate::resources::MICRO_VIEW_URI
         );
+    }
+
+    #[test]
+    fn entry_flow_lists_candidates_then_returns_ordered_source_steps() {
+        let service = business_service(Relation::HasField);
+        let candidates = call(&service, "entry_flow", &json!({})).unwrap();
+        assert_eq!(candidates["isError"], false);
+        assert!(!text(&candidates).contains('\n'));
+        let parsed: Value = serde_json::from_str(&text(&candidates)).unwrap();
+        assert!(
+            parsed["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| { entry["label"] == "main" && entry["entry_kind"] == "binary_main" })
+        );
+        assert!(parsed.get("steps").is_none());
+
+        let result = call(
+            &service,
+            "entry_flow",
+            &json!({"entry":"src/lib.rs::main","max_depth":2,"max_steps":10,"lane_granularity":"file"}),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["entry"]["label"], "main");
+        assert_eq!(parsed["steps"][0]["i"], 1);
+        assert_eq!(parsed["steps"][0]["kind"], "call");
+        assert_eq!(parsed["steps"][0]["file"], "src/lib.rs");
+        assert_eq!(parsed["steps"][0]["line"], 2);
+        assert!(parsed["steps"][0].get("out_degree").is_none());
+
+        let error = call(
+            &service,
+            "entry_flow",
+            &json!({"entry":"src/model.rs::Order"}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn domain_model_is_bounded_and_marks_legacy_reference_fallback() {
+        let service = business_service(Relation::HasField);
+        let result = call(&service, "domain_model", &json!({"scope":"src","limit":10})).unwrap();
+        assert!(!text(&result).contains('\n'));
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["scope"], "src");
+        assert_eq!(parsed["fallback"], false);
+        assert_eq!(parsed["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["edges"][0]["kind"], "has_field");
+        assert_eq!(parsed["edges"][0]["sample_file"], "src/model.rs");
+        assert_eq!(parsed["edges"][0]["sample_line"], 12);
+
+        let legacy = business_service(Relation::References);
+        let result = call(&legacy, "domain_model", &json!({"limit":10})).unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["fallback"], true);
+        assert_eq!(parsed["edges"][0]["kind"], "references");
+        assert!(parsed["hints"].as_array().unwrap().iter().any(|hint| {
+            hint.as_str()
+                .is_some_and(|text| text.contains("重新 index"))
+        }));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { clientFromLocation } from "./api/client";
 import { archParams } from "./api/params";
 import type { DataClient, SymbolHit, ViewFilters, ViewKind } from "./api/types";
@@ -23,6 +23,9 @@ import { initialImpactTargets } from "./views/overlayStyle";
 
 const RECIPE_STORAGE_KEY = "codegraph.view-recipe.v1";
 const THEME_STORAGE_KEY = "codegraph.theme.v2";
+
+const FlowView = lazy(() => import("./views/FlowView").then((module) => ({ default: module.FlowView })));
+const DomainView = lazy(() => import("./views/DomainView").then((module) => ({ default: module.DomainView })));
 
 function loadInitialRecipe(): ViewRecipe {
   if (window.location.hash.length > 1) return parseRecipe(window.location.hash);
@@ -161,6 +164,11 @@ function Workbench({ client }: { client: DataClient }) {
     commit({ ...recipe, view: "butterfly", focus: null });
   };
   const chooseView = (view: ViewKind) => {
+    if (view !== recipe.view) {
+      setInspector(null);
+      setSourceRequest(null);
+      setRightOpen(false);
+    }
     commit({ ...recipe, view });
   };
   const chooseNode = (node: InspectorNode) => {
@@ -258,7 +266,11 @@ function Workbench({ client }: { client: DataClient }) {
       side: "focus",
       depth: 0,
     }));
-    commit({ ...recipe, view: "butterfly", focus: hit.id });
+    if (recipe.view === "flow") {
+      commit({ ...recipe, view: "flow", focus: hit.id });
+    } else if (recipe.view !== "domain") {
+      commit({ ...recipe, view: "butterfly", focus: hit.id });
+    }
   };
 
   const startResize = (side: "left" | "right", startX: number) => {
@@ -365,7 +377,9 @@ function Workbench({ client }: { client: DataClient }) {
           <>
             <LeftSidebar
               architecture={architecture.data}
+              recipe={recipe}
               filters={recipe.filters}
+              onRecipe={commit}
               reduce={recipe.reduce}
               expandCross={recipe.expandCross}
               onFilters={(filters: ViewFilters) => commit({ ...recipe, filters })}
@@ -434,6 +448,28 @@ function Workbench({ client }: { client: DataClient }) {
                 onToggleExpand={toggleExpand}
                 onEdge={chooseArchEdge}
               />
+            )}
+            {recipe.view === "flow" && (
+              <Suspense fallback={<div className="view-message"><span className="spinner" />正在加载执行流…</div>}>
+                <FlowView
+                  client={client}
+                  recipe={recipe}
+                  onRecipe={commit}
+                  onNode={chooseNode}
+                  onEdge={chooseEdge}
+                />
+              </Suspense>
+            )}
+            {recipe.view === "domain" && (
+              <Suspense fallback={<div className="view-message"><span className="spinner" />正在加载领域模型…</div>}>
+                <DomainView
+                  client={client}
+                  recipe={recipe}
+                  onRecipe={commit}
+                  onNode={chooseNode}
+                  onEdge={chooseEdge}
+                />
+              </Suspense>
             )}
             {recipe.view === "butterfly" && (
               <ButterflyView

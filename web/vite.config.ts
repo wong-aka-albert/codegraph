@@ -8,6 +8,13 @@ export default defineConfig(({ mode }) => {
     build: {
       target: "es2022",
       sourcemap: mode === "development",
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            xyflow: ["@xyflow/react"],
+          },
+        },
+      },
     },
     worker: {
       format: "es",

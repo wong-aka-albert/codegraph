@@ -256,7 +256,7 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 - `target` / `targets` 至少给一个；
 - `depth` 默认 2，上限 4；
 - `limit` 默认 50，上限 500；
-- `relations` 可选；缺省走 `calls/imports/references/implements/inherits/uses`（不含 `contains`，避免单符号沿文件节点误波及无关导入；当目标本身是 `file:` 节点时会自动纳入文件内定义符号作为起点）；
+- `relations` 可选；缺省走 `calls/imports/references/has_field/implements/inherits/uses`（不含 `contains`，避免单符号沿文件节点误波及无关导入；当目标本身是 `file:` 节点时会自动纳入文件内定义符号作为起点）；
 - `hide_tests` 可选（默认 `false`）：过滤结果中的测试代码与测试文件；
 - 返回顺序优先排列生产代码，其次再排测试代码；若目标所在文件存在未解析/多义引用，附带 `unresolved_in_targets` 计数；
 - `truncated=true` 表示预算截断，建议缩小范围。
@@ -419,7 +419,7 @@ src — 5 files, 30 symbols
 
 ### 4.11 `symbol_context`
 
-单次调用获取目标符号的定义坐标、签名、作用域、双向多关系上下文（`calls`/`references`/`implements`/`inherits` 等）以及所在文件的未解析/多义引用盲区提示，减少串行检索轮次。
+单次调用获取目标符号的定义坐标、签名、作用域、双向多关系上下文（`calls`/`references`/`has_field`/`implements`/`inherits` 等）以及所在文件的未解析/多义引用盲区提示，减少串行检索轮次。
 
 请求：
 
@@ -505,6 +505,84 @@ src — 5 files, 30 symbols
   }
 }
 ```
+
+### 4.13 `entry_flow`
+
+按真实 `calls` 边恢复入口执行顺序。顺序是**源码调用行顺序 DFS**（多调用点按行、目标与位置稳定排序），
+不是拓扑层。入口先经与 `trace_path` 相同的 `resolve_target` 消歧；类型不能作为入口。
+
+无 `entry` 时不随机选根，只返回最多 15 个候选：
+
+```json
+{
+  "candidates": [{
+    "id": "src/main.rs::main", "label": "main", "kind": "function",
+    "entry_kind": "binary_main", "file": "src/main.rs", "line": 1,
+    "group": "src", "reachable_groups": 3, "out_degree": 4
+  }],
+  "hints": ["传入 candidates[].id 作为 entry 可展开执行流；也可用任意函数/方法 ID。"]
+}
+```
+
+指定入口：
+
+```json
+{
+  "entry": { "id": "src/main.rs::main", "label": "main", "file": "src/main.rs", "line": 1 },
+  "lanes": [{ "id": "lane:group:src", "label": "src", "path": "src", "file_count": 2, "step_count": 1 }],
+  "steps": [{
+    "i": 1, "depth": 1, "src": "src/main.rs::main", "dst": "src/run.rs::run",
+    "kind": "call", "conf": "EXTRACTED", "file": "src/main.rs", "line": 3
+  }],
+  "utility_stops": [{ "id": "src/log.rs::log", "label": "log", "file": "src/log.rs", "line": 9 }],
+  "truncated": false,
+  "truncate_reason": null,
+  "hints": []
+}
+```
+
+- 参数：`lane_granularity=group|file`（默认 `group`）、`max_depth=4`（1–8）、
+  `max_steps=60`（10–200）、`hide_tests=true`、`collapse_same_lane=false`、
+  `collapse_fanout_over=25`（0 关闭公共工具停展）。MCP 固定 `max_nodes=80`、`max_visited=5000`；
+- `steps.i` 从 1 连续编号；`kind` 为 `call/back_edge/revisit`。环回由活动栈判断，重复展开由全局
+  expanded 集判断；`utility_stops` 是达到高入度阈值的停展节点；
+- 截断时 `truncate_reason` 为 `max_depth/max_steps/max_nodes/max_visited`；不返回整图；
+- `content[0].text` 为单行紧凑 JSON。新工具不增加 MCP Apps `structuredContent`，旧客户端字段不变。
+
+### 4.14 `domain_model`
+
+返回字段组合与类型契约投影，而非底层符号全图。`has_field` 是拥有方到字段/变体类型；
+`implements`/`inherits` 保留原关系；`include_signature_refs=true` 才展示普通 `references`。
+同位置字段不会同时写 `has_field` 和 `references`。
+
+```json
+{
+  "scope": "crates/core",
+  "total_type_count": 42,
+  "truncated": true,
+  "fallback": false,
+  "nodes": [{
+    "id": "crates/core/src/order.rs::Order", "label": "Order", "kind": "struct", "role": "entity",
+    "file": "crates/core/src/order.rs", "line": 10, "end_line": 30,
+    "group": "crates/core", "method_count": 2, "methods": ["validate"],
+    "field_out_count": 1, "impl_count": 0, "in_degree": 2, "out_degree": 1,
+    "is_external_to_scope": false
+  }],
+  "edges": [{
+    "src": "crates/core/src/order.rs::Order", "dst": "crates/core/src/item.rs::Item",
+    "kind": "has_field", "count": 1, "confidence": "INFERRED",
+    "sample_file": "crates/core/src/order.rs", "sample_line": 12
+  }],
+  "isolated_count": 3,
+  "hints": []
+}
+```
+
+- `scope` 是顶层分组路径；未传表示全仓核心类型。`limit=50`，范围 10–150；
+- 默认 `hide_tests/hide_isolated/hide_scaffolding=true`，`include_signature_refs=false`；
+- 角色 `entity/port/adapter/state_enum/alias` 只是视图启发式，不写回图；
+- 旧图完全没有 `has_field` 时自动用类型间 `references` 降级，`fallback=true` 并在 `hints` 提示重索引；
+- 聚合边的 `sample_file/sample_line` 指向一条真实证据；所有节点带定义 `file:line`。
 
 ## 5. 错误示例
 

@@ -612,7 +612,7 @@ fn butterfly_dsm_treemap_and_overlays_are_complete() {
     assert!(typed.edges.iter().all(|edge| {
         matches!(
             edge.relation,
-            Relation::Implements | Relation::Inherits | Relation::References
+            Relation::Implements | Relation::Inherits | Relation::References | Relation::HasField
         )
     }));
 
@@ -705,6 +705,8 @@ fn shuffled_inputs_produce_byte_identical_view_json() {
                 ..ButterflyOptions::default()
             }),
             "path": trace_paths(graph, &"crates/dag_a/src/lib.rs::run".to_string(), &dag_target(), &[Relation::Calls], &QueryOptions { depth: 4, limit: 20, ..QueryOptions::default() }),
+            "flow": entry_flow_view(graph, Some(&"crates/dag_a/src/lib.rs::run".to_string()), &FlowOptions::default()),
+            "domain": domain_model_view(graph, &DomainOptions::default()),
             "dsm": dsm_view(graph, &DsmOptions::default()),
             "treemap": treemap_view(graph, file, &TreemapOptions::default()),
             "audit": audit_overlay(graph, file, manifest),
@@ -728,4 +730,117 @@ fn grouping_and_recipe_are_stable() {
     };
     recipe.normalize();
     assert_eq!(recipe.expanded_containers, vec!["a", "z"]);
+    assert_eq!(recipe.flow_depth, 5);
+    assert!(recipe.hide_scaffolding);
+    assert!(recipe.filters.relations.contains(&Relation::HasField));
+
+    let legacy: ViewRecipe = serde_json::from_str("{\"view\":\"domain\"}").expect("旧配方兼容");
+    assert_eq!(legacy.view, ViewKind::Domain);
+    assert_eq!(legacy.flow_granularity, FlowLaneGranularity::Group);
+    assert_eq!(legacy.flow_depth, 5);
+    assert!(legacy.hide_scaffolding);
+}
+
+#[test]
+fn entry_discovery_balances_across_kinds_without_main_helpers_crowding() {
+    let mut graph = Graph::new();
+    let add_fn = |graph: &mut Graph, file: &str, name: &str, sig: &str, line: u32| {
+        let id = format!("{file}::{name}");
+        graph.add_node(Node {
+            id: id.clone(),
+            label: name.to_string(),
+            kind: NodeKind::Function,
+            file: file.to_string(),
+            line,
+            end_line: line + 5,
+            signature: Some(sig.to_string()),
+            language: Some("rust".to_string()),
+        });
+        id
+    };
+    let leaf_a = add_fn(
+        &mut graph,
+        "crates/core/src/a.rs",
+        "leaf_a",
+        "pub fn leaf_a()",
+        1,
+    );
+    let leaf_b = add_fn(
+        &mut graph,
+        "crates/util/src/b.rs",
+        "leaf_b",
+        "pub fn leaf_b()",
+        1,
+    );
+    let main_fn = add_fn(&mut graph, "crates/cli/src/main.rs", "main", "fn main()", 1);
+    for index in 0..16 {
+        let helper = add_fn(
+            &mut graph,
+            "crates/cli/src/main.rs",
+            &format!("helper_{index}"),
+            "fn helper()",
+            10 + index,
+        );
+        graph.add_edge(Edge {
+            src: main_fn.clone(),
+            dst: helper.clone(),
+            relation: Relation::Calls,
+            confidence: Confidence::Extracted,
+            file: Some("crates/cli/src/main.rs".into()),
+            line: 2,
+        });
+        graph.add_edge(Edge {
+            src: helper,
+            dst: leaf_a.clone(),
+            relation: Relation::Calls,
+            confidence: Confidence::Inferred,
+            file: Some("crates/cli/src/main.rs".into()),
+            line: 12 + index,
+        });
+    }
+    let handler = add_fn(
+        &mut graph,
+        "crates/api/src/handlers.rs",
+        "handle_event",
+        "pub fn handle_event()",
+        1,
+    );
+    let api = add_fn(
+        &mut graph,
+        "crates/core/src/lib.rs",
+        "public_entry",
+        "pub fn public_entry()",
+        1,
+    );
+    for root in [&handler, &api] {
+        graph.add_edge(Edge {
+            src: root.clone(),
+            dst: leaf_a.clone(),
+            relation: Relation::Calls,
+            confidence: Confidence::Inferred,
+            file: Some("src/x.rs".into()),
+            line: 2,
+        });
+        graph.add_edge(Edge {
+            src: root.clone(),
+            dst: leaf_b.clone(),
+            relation: Relation::Calls,
+            confidence: Confidence::Inferred,
+            file: Some("src/x.rs".into()),
+            line: 3,
+        });
+    }
+
+    let candidates = discover_entry_points(&graph, &FlowOptions::default().filters, 15);
+    assert!(candidates.iter().any(|item| item.id == main_fn));
+    assert!(candidates.iter().any(|item| item.id == handler));
+    assert!(candidates.iter().any(|item| item.id == api));
+    assert!(
+        candidates
+            .iter()
+            .filter(|item| item.file == "crates/cli/src/main.rs" && item.label != "main")
+            .count()
+            == 0,
+        "main.rs 内部有生产调用方的私有子函数不应冒充入口"
+    );
 }

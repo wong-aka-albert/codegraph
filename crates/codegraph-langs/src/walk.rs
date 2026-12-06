@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use codegraph_core::{
-    Confidence, Edge, FileFragment, Node, NodeId, NodeKind, Relation, UnresolvedRef,
+    Confidence, Edge, FileFragment, Language, Node, NodeId, NodeKind, Relation, UnresolvedRef,
 };
 use tree_sitter::{Node as TsNode, Tree};
 
@@ -254,6 +254,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         self.push_edge(parent.clone(), id.clone(), Relation::Contains, line);
         self.note_type(&name, &id);
         self.record_heritage(&id, node);
+        self.record_fields(&id, node);
 
         let Some(body) = node.child_by_field_name("body") else {
             return;
@@ -331,6 +332,162 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         self.push_edge(parent.clone(), id.clone(), Relation::Contains, line);
         self.note_type(&name, &id);
         self.record_heritage(&id, node);
+        self.record_fields(&id, node);
+    }
+
+    /// 只从类型声明的字段位置提取组合关系，不把普通参数或局部变量混入。
+    fn record_fields(&mut self, owner: &NodeId, node: TsNode<'tree>) {
+        match self.spec.language {
+            Language::Go => {
+                if node.kind() == "type_spec"
+                    && let Some(ty) = node.child_by_field_name("type")
+                    && ty.kind() == "struct_type"
+                {
+                    self.record_field_declarations(owner, ty);
+                }
+            }
+            Language::Python => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.record_python_fields(owner, body);
+                }
+            }
+            Language::Java => {
+                if node.kind() == "record_declaration"
+                    && let Some(parameters) = node.child_by_field_name("parameters")
+                {
+                    for parameter in named_children(parameters) {
+                        if parameter.kind() == "formal_parameter"
+                            && let Some(ty) = parameter.child_by_field_name("type")
+                        {
+                            self.add_type_refs_with_relation(owner, ty, Relation::HasField);
+                        }
+                    }
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.record_field_declarations(owner, body);
+                }
+            }
+            Language::TypeScript | Language::JavaScript | Language::Cpp => {
+                if let Some(body) = node
+                    .child_by_field_name("body")
+                    .or_else(|| node.child_by_field_name("value"))
+                {
+                    self.record_field_declarations(owner, body);
+                    if matches!(
+                        self.spec.language,
+                        Language::TypeScript | Language::JavaScript
+                    ) {
+                        self.record_parameter_properties(owner, body);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 扫描字段列表；遇到方法、嵌套类型或初始化表达式就停止下钻。
+    fn record_field_declarations(&mut self, owner: &NodeId, container: TsNode<'tree>) {
+        for child in named_children(container) {
+            match child.kind() {
+                "field_declaration"
+                | "property_signature"
+                | "public_field_definition"
+                | "field_definition" => {
+                    if let Some(ty) = child.child_by_field_name("type") {
+                        self.add_type_refs_with_relation(owner, ty, Relation::HasField);
+                    }
+                }
+                "field_declaration_list"
+                | "class_body"
+                | "interface_body"
+                | "object_type"
+                | "struct_type" => self.record_field_declarations(owner, child),
+                _ => {}
+            }
+        }
+    }
+
+    /// TypeScript 构造函数参数属性也是字段，但必须有显式可访问性或 readonly 修饰。
+    fn record_parameter_properties(&mut self, owner: &NodeId, body: TsNode<'tree>) {
+        for member in named_children(body) {
+            if member.kind() != "method_definition"
+                || member
+                    .child_by_field_name("name")
+                    .map(|name| text_of(name, self.source))
+                    .as_deref()
+                    != Some("constructor")
+            {
+                continue;
+            }
+            let Some(parameters) = member.child_by_field_name("parameters") else {
+                continue;
+            };
+            for parameter in named_children(parameters) {
+                if !matches!(
+                    parameter.kind(),
+                    "required_parameter" | "optional_parameter"
+                ) {
+                    continue;
+                }
+                let is_property = named_children(parameter).into_iter().any(|child| {
+                    child.kind() == "accessibility_modifier"
+                        || text_of(child, self.source) == "readonly"
+                });
+                if is_property && let Some(ty) = parameter.child_by_field_name("type") {
+                    self.add_type_refs_with_relation(owner, ty, Relation::HasField);
+                }
+            }
+        }
+    }
+
+    fn record_python_fields(&mut self, owner: &NodeId, body: TsNode<'tree>) {
+        for statement in named_children(body) {
+            if statement.kind() == "expression_statement" {
+                for assignment in named_children(statement) {
+                    if assignment.kind() == "assignment"
+                        && assignment
+                            .child_by_field_name("left")
+                            .is_some_and(|left| left.kind() == "identifier")
+                        && let Some(ty) = assignment.child_by_field_name("type")
+                    {
+                        self.add_type_refs_with_relation(owner, ty, Relation::HasField);
+                    }
+                }
+                continue;
+            }
+            if statement.kind() == "function_definition"
+                && statement
+                    .child_by_field_name("name")
+                    .map(|name| text_of(name, self.source))
+                    .as_deref()
+                    == Some("__init__")
+                && let Some(init_body) = statement.child_by_field_name("body")
+            {
+                self.record_python_init_fields(owner, init_body);
+            }
+        }
+    }
+
+    fn record_python_init_fields(&mut self, owner: &NodeId, node: TsNode<'tree>) {
+        for child in named_children(node) {
+            if matches!(child.kind(), "function_definition" | "class_definition") {
+                continue;
+            }
+            if child.kind() == "assignment"
+                && child.child_by_field_name("left").is_some_and(|left| {
+                    left.kind() == "attribute"
+                        && left
+                            .child_by_field_name("object")
+                            .map(|object| text_of(object, self.source))
+                            .as_deref()
+                            == Some("self")
+                })
+                && let Some(ty) = child.child_by_field_name("type")
+            {
+                self.add_type_refs_with_relation(owner, ty, Relation::HasField);
+            }
+            self.record_python_init_fields(owner, child);
+        }
     }
 
     fn visit_import(&mut self, node: TsNode<'tree>) {
@@ -786,10 +943,17 @@ impl<'a, 'tree> Walker<'a, 'tree> {
                 NodeKind::Struct | NodeKind::Enum | NodeKind::Trait | NodeKind::TypeAlias
             ),
         };
+        let known_accepts = |id: &str| {
+            self.known.contains(id)
+                && self
+                    .items
+                    .iter()
+                    .any(|item| item.id == id && accepts(item.kind))
+        };
         if qualifier.is_empty() {
             for depth in (0..=scope.len()).rev() {
                 let id = make_id(self.file, &scope[..depth], name);
-                if self.known.contains(&id) {
+                if known_accepts(&id) {
                     return Some(id);
                 }
             }
@@ -816,13 +980,13 @@ impl<'a, 'tree> Walker<'a, 'tree> {
             let mut full = scope.to_vec();
             full.extend(segments[..depth].iter().cloned());
             let id = make_id(self.file, &full, name);
-            if self.known.contains(&id) {
+            if known_accepts(&id) {
                 return Some(id);
             }
         }
         if let Some(last) = segments.last() {
             let id = make_id(self.file, std::slice::from_ref(last), name);
-            if self.known.contains(&id) {
+            if known_accepts(&id) {
                 return Some(id);
             }
         }
@@ -831,14 +995,41 @@ impl<'a, 'tree> Walker<'a, 'tree> {
 
     // ---- 引用 ---------------------------------------------------------------
 
-    /// 类型位置上的引用:唯一命中落 `references` 边,否则交给链接阶段。
+    /// 普通类型位置上的引用:唯一命中落 `references` 边,否则交给链接阶段。
     fn add_type_refs(&mut self, owner: &NodeId, node: TsNode<'tree>) {
+        self.add_type_refs_with_relation(owner, node, Relation::References);
+    }
+
+    /// 递归解包泛型/指针/切片等容器，只对内层用户类型发射指定关系。
+    fn add_type_refs_with_relation(
+        &mut self,
+        owner: &NodeId,
+        node: TsNode<'tree>,
+        relation: Relation,
+    ) {
         // 参数/字段节点只认它的 `type` 子节点:Go 的 `(a, b, c string)` 会把名字拆成
-        // 若干节点,递归下去会把 `b`/`c` 当成类型引用(实测连到了同名包节点上)。
-        if node.kind().contains("parameter") {
+        // 若干节点,递归下去会把 `b`/`c` 当成类型引用。
+        if matches!(
+            node.kind(),
+            "parameter"
+                | "parameter_declaration"
+                | "formal_parameter"
+                | "required_parameter"
+                | "optional_parameter"
+                | "typed_parameter"
+                | "typed_default_parameter"
+        ) {
             if let Some(ty) = node.child_by_field_name("type") {
-                self.add_type_refs(owner, ty);
+                self.add_type_refs_with_relation(owner, ty, relation);
             }
+            return;
+        }
+        // C++ 的 `std::vector<Item>` 外层是 qualified_identifier，名字字段是 template_type。
+        // 只处理名字与其实参，忽略命名空间，避免把 `vector<Item>` 整段当成类型名。
+        if node.kind() == "qualified_identifier"
+            && let Some(name) = node.child_by_field_name("name")
+        {
+            self.add_type_refs_with_relation(owner, name, relation);
             return;
         }
         match node.kind() {
@@ -850,25 +1041,23 @@ impl<'a, 'tree> Walker<'a, 'tree> {
                 let Some((qualifier, name)) = self.name_parts(node) else {
                     return;
                 };
-                self.push_reference(owner, &name, &qualifier, line_of(node));
+                self.push_type_relation(owner, &name, &qualifier, relation, line_of(node));
             }
             "predefined_type" | "primitive_type" | "string" | "comment" | "number" => {}
             _ => {
-                // 只递归"类型"位置:参数/字段/变量的 `name` 子节点是名字不是类型,
-                // 带进去会把 `func(options *Options)` 里的参数名 `options` 当成类型引用。
-                let name_child = node.child_by_field_name("name");
+                // 只递归"类型"位置:字段/变量的 `name` 子节点是名字不是类型。
+                // generic_type 自身的 name 例外，否则 Array<Item> 连 Item 也会一起丢掉。
+                let name_child = (node.kind() != "generic_type" && node.kind() != "template_type")
+                    .then(|| node.child_by_field_name("name"))
+                    .flatten();
                 for child in named_children(node) {
                     if Some(child) == name_child {
                         continue;
                     }
-                    self.add_type_refs(owner, child);
+                    self.add_type_refs_with_relation(owner, child, relation);
                 }
             }
         }
-    }
-
-    fn push_reference(&mut self, owner: &NodeId, name: &str, qualifier: &str, line: u32) {
-        self.push_type_relation(owner, name, qualifier, Relation::References, line);
     }
 
     fn record_heritage(&mut self, owner: &NodeId, node: TsNode<'tree>) {

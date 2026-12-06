@@ -44,6 +44,7 @@ impl Default for AuditOptions {
             relations: vec![
                 Relation::Calls,
                 Relation::References,
+                Relation::HasField,
                 Relation::Implements,
                 Relation::Inherits,
             ],
@@ -666,5 +667,36 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(audit(&graph, dir.path(), &options).checked, 1);
+    }
+
+    #[test]
+    fn has_field_is_audited_with_type_identity_rules() {
+        let dir = workspace();
+        fs::write(
+            dir.path().join("src/model.rs"),
+            "struct Order {\n    items: Vec<Item>,\n}\nstruct Item;\n",
+        )
+        .unwrap();
+        let graph = Graph::from_parts(
+            vec![
+                Node::file("src/model.rs"),
+                node("src/model.rs::Order", NodeKind::Struct, "src/model.rs", 1),
+                node("src/model.rs::Item", NodeKind::Struct, "src/model.rs", 4),
+            ],
+            vec![Edge {
+                src: "src/model.rs::Order".into(),
+                dst: "src/model.rs::Item".into(),
+                relation: Relation::HasField,
+                confidence: Confidence::Inferred,
+                file: Some("src/model.rs".into()),
+                line: 2,
+            }],
+        );
+        let report = audit(&graph, dir.path(), &AuditOptions::default());
+        assert_eq!(report.checked, 1);
+        assert_eq!(report.located, 1);
+        assert_eq!(report.explained, 1);
+        assert_eq!(report.by_evidence.get("unique_name"), Some(&1));
+        assert_eq!(report.by_relation["has_field"].checked, 1);
     }
 }

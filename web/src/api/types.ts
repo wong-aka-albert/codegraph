@@ -2,6 +2,7 @@ export type Relation =
   | "contains"
   | "calls"
   | "references"
+  | "has_field"
   | "imports"
   | "implements"
   | "inherits"
@@ -9,7 +10,7 @@ export type Relation =
   | "defines";
 
 export type Confidence = "EXTRACTED" | "INFERRED";
-export type ViewKind = "architecture" | "butterfly" | "path" | "dsm" | "treemap";
+export type ViewKind = "architecture" | "flow" | "domain" | "butterfly" | "path" | "dsm" | "treemap";
 export type ContextSide = "inbound" | "focus" | "outbound";
 
 export interface GraphNode {
@@ -140,6 +141,140 @@ export interface PathSubgraph {
   nodes: GraphNode[];
   edges: PathEdge[];
   truncated: boolean;
+}
+
+export type FlowLaneGranularity = "group" | "file";
+export type FlowEdgeKind = "call" | "back_edge" | "revisit";
+export type EntryKind = "binary_main" | "handler_pattern" | "public_api_root";
+
+export interface FlowParams extends ViewFilters {
+  entry: string | null;
+  granularity: FlowLaneGranularity;
+  max_depth: number;
+  max_steps: number;
+  max_nodes: number;
+  max_visited: number;
+  collapse_same_lane: boolean;
+  collapse_fanout_over: number;
+}
+
+export interface EntryCandidate {
+  id: string;
+  label: string;
+  kind: string;
+  entry_kind: EntryKind;
+  file: string;
+  line: number;
+  group: string;
+  signature?: string;
+  reachable_groups: number;
+  out_degree: number;
+}
+
+export interface FlowLane {
+  id: string;
+  label: string;
+  path: string;
+  file_count: number;
+  step_count: number;
+}
+
+export interface FlowNode {
+  id: string;
+  label: string;
+  kind: string;
+  lane_id: string;
+  file: string;
+  line: number;
+  end_line: number;
+  signature?: string;
+  depth: number;
+  is_test: boolean;
+  is_utility: boolean;
+  expanded_children: boolean;
+}
+
+export interface FlowStep {
+  step_index: number;
+  call_order: string;
+  depth: number;
+  src: string;
+  dst: string;
+  src_lane: string;
+  dst_lane: string;
+  cross_lane: boolean;
+  edge_kind: FlowEdgeKind;
+  confidence: Confidence;
+  file: string;
+  line: number;
+}
+
+export interface EntryFlowView {
+  entry: EntryCandidate | null;
+  candidates: EntryCandidate[];
+  lanes: FlowLane[];
+  nodes: FlowNode[];
+  steps: FlowStep[];
+  truncated: boolean;
+  truncate_reason: string | null;
+}
+
+export type DomainRole = "port" | "adapter" | "state_enum" | "alias" | "entity";
+export type DomainEdgeKind = "has_field" | "implements" | "inherits" | "references";
+
+export interface DomainParams extends ViewFilters {
+  scope: string | null;
+  limit: number;
+  hide_isolated: boolean;
+  hide_scaffolding: boolean;
+  include_signature_refs: boolean;
+}
+
+export interface DomainContainer {
+  id: string;
+  label: string;
+  path: string;
+  type_count: number;
+}
+
+export interface DomainTypeNode {
+  id: string;
+  label: string;
+  kind: string;
+  role: DomainRole;
+  container_id: string;
+  file: string;
+  line: number;
+  end_line: number;
+  signature?: string;
+  group: string;
+  method_count: number;
+  sample_methods: string[];
+  field_out_count: number;
+  impl_count: number;
+  in_degree: number;
+  out_degree: number;
+  is_external_to_scope: boolean;
+}
+
+export interface DomainEdge {
+  src: string;
+  dst: string;
+  kind: DomainEdgeKind;
+  count: number;
+  confidence: Confidence;
+  sample_locations: PathEdge[];
+}
+
+export interface DomainModelView {
+  scope: string | null;
+  containers: DomainContainer[];
+  nodes: DomainTypeNode[];
+  edges: DomainEdge[];
+  isolated_types: AuditSymbol[];
+  truncated: boolean;
+  total_type_count: number;
+  fallback_from_references: boolean;
 }
 
 export interface DsmParams extends ViewFilters {
@@ -293,6 +428,8 @@ export interface DataClient {
   status(): Promise<IndexStatus>;
   search(query: string, kind?: string, limit?: number): Promise<{ hits: SymbolHit[] }>;
   arch(params: ArchParams): Promise<ArchitectureView>;
+  flow(params: FlowParams): Promise<EntryFlowView>;
+  domain(params: DomainParams): Promise<DomainModelView>;
   contributing(src: string, dst: string, limit: number): Promise<{ links: PathEdge[] }>;
   butterfly(params: ButterflyParams): Promise<ButterflyView>;
   path(params: PathParams): Promise<PathSubgraph>;

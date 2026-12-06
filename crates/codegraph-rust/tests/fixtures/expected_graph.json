@@ -23,8 +23,8 @@
     "src/agent.rs::Agent|contains|src/agent.rs::Agent::measure|EXTRACTED|23",
     "src/agent.rs::Agent|contains|src/agent.rs::Agent::new|EXTRACTED|13",
     "src/agent.rs::Agent|contains|src/agent.rs::Agent::weight|EXTRACTED|17",
+    "src/agent.rs::Agent|has_field|src/store.rs::Store|INFERRED|4",
     "src/agent.rs::Agent|implements|src/agent.rs::Measurable|EXTRACTED|22",
-    "src/agent.rs::Agent|references|src/store.rs::Store|INFERRED|4",
     "src/agent.rs::Measurable|contains|src/agent.rs::Measurable::measure|EXTRACTED|9",
     "src/lib.rs::boot|calls|src/agent.rs::Agent::new|INFERRED|13",
     "src/lib.rs::boot|calls|src/store.rs::Store::new|INFERRED|12",
@@ -61,7 +61,7 @@
   ],
   "references": [
     "src/agent.rs::Agent::new|references|Store||13",
-    "src/agent.rs::Agent|references|Store||4",
+    "src/agent.rs::Agent|has_field|Store||4",
     "src/lib.rs::boot|calls|new|Agent|13",
     "src/lib.rs::boot|calls|new|Store|12",
     "src/lib.rs::boot|references|Agent||11",

@@ -6,9 +6,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use codegraph_core::{
-    ArchOptions, ButterflyOptions, DsmOptions, GraphFile, IndexManifest, QueryOptions, Relation,
-    TreemapOptions, architecture_view, audit_overlay, butterfly_view, dsm_view, impact_overlay,
-    trace_paths, treemap_view,
+    ArchOptions, ButterflyOptions, DomainOptions, DsmOptions, FlowOptions, GraphFile,
+    IndexManifest, QueryOptions, Relation, TreemapOptions, architecture_view, audit_overlay,
+    butterfly_view, domain_model_view, dsm_view, entry_flow_view, impact_overlay, trace_paths,
+    treemap_view,
 };
 
 fn check_time(name: &str, started: Instant) {
@@ -47,6 +48,16 @@ fn self_repository_views_are_non_empty_and_bounded() {
     let view = butterfly_view(&graph, Some(&call.src), &ButterflyOptions::default());
     check_time("butterfly", started);
     assert!(!view.nodes.is_empty());
+
+    let started = Instant::now();
+    let view = entry_flow_view(&graph, Some(&call.src), &FlowOptions::default());
+    check_time("entry_flow", started);
+    assert!(!view.nodes.is_empty() && !view.steps.is_empty());
+
+    let started = Instant::now();
+    let view = domain_model_view(&graph, &DomainOptions::default());
+    check_time("domain_model", started);
+    assert!(!view.nodes.is_empty() && !view.edges.is_empty());
 
     let started = Instant::now();
     let view = trace_paths(

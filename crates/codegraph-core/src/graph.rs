@@ -111,8 +111,10 @@ pub enum Relation {
     Contains,
     /// 调用:函数→被调用函数/方法。
     Calls,
-    /// 引用:类型/路径/字段等非调用引用。
+    /// 引用:类型/路径等非调用引用。
     References,
+    /// 字段组合:类型→字段或枚举变体中包含的用户类型。
+    HasField,
     /// 导入:文件→被导入文件。
     Imports,
     /// 实现:trait 实现。
@@ -132,6 +134,7 @@ impl Relation {
             Self::Contains => "contains",
             Self::Calls => "calls",
             Self::References => "references",
+            Self::HasField => "has_field",
             Self::Imports => "imports",
             Self::Implements => "implements",
             Self::Inherits => "inherits",
@@ -146,6 +149,7 @@ impl Relation {
             "contains" | "contains_file" => Self::Contains,
             "calls" | "call" | "invokes" => Self::Calls,
             "references" | "reference" | "ref" => Self::References,
+            "has_field" | "field" | "aggregates" => Self::HasField,
             "imports" | "import" | "imports_from" | "import_from" => Self::Imports,
             "implements" | "impl" => Self::Implements,
             "inherits" | "inherit" | "extends" => Self::Inherits,
@@ -597,6 +601,14 @@ mod tests {
         assert_eq!(NodeKind::from_token("code"), NodeKind::File);
         assert_eq!(Relation::from_token("imports_from"), Relation::Imports);
         assert_eq!(Relation::from_token("extends"), Relation::Inherits);
+        for token in ["has_field", "field", "aggregates"] {
+            assert_eq!(Relation::from_token(token), Relation::HasField);
+        }
+        assert_eq!(Relation::HasField.as_str(), "has_field");
+        assert_eq!(
+            serde_json::to_string(&Relation::HasField).expect("关系序列化"),
+            "\"has_field\""
+        );
         assert_eq!(Relation::from_token("nope"), Relation::References);
     }
 

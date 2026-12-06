@@ -478,10 +478,16 @@ fn supertrait_becomes_inherits_edge() {
 }
 
 #[test]
-fn field_and_signature_types_become_references() {
+fn field_types_are_has_field_and_signature_types_stay_references() {
     let source = "struct Config;\nstruct Service {\n    config: Config,\n}\nfn build(config: Config) -> Config {\n    config\n}\n";
     let fragment = fragment("src/lib.rs", source);
     assert!(has_edge(
+        &fragment,
+        "src/lib.rs::Service",
+        Relation::HasField,
+        "src/lib.rs::Config"
+    ));
+    assert!(!has_edge(
         &fragment,
         "src/lib.rs::Service",
         Relation::References,
@@ -549,15 +555,43 @@ fn signature_is_one_line_and_positions_are_one_based() {
 }
 
 #[test]
-fn enum_variant_field_types_become_references() {
+fn enum_variant_field_types_become_has_field() {
     let source = "struct Config;\nenum Mode {\n    Fast,\n    Custom(Config),\n    Named { config: Config },\n}\n";
     let fragment = fragment("src/lib.rs", source);
     let count = fragment
         .edges
         .iter()
-        .filter(|edge| edge.src == "src/lib.rs::Mode" && edge.relation == Relation::References)
+        .filter(|edge| edge.src == "src/lib.rs::Mode" && edge.relation == Relation::HasField)
         .count();
-    assert_eq!(count, 2, "元组字段与命名字段都要有引用边");
+    assert_eq!(count, 2, "元组字段与命名字段都要有字段组合边");
+    assert!(
+        fragment
+            .edges
+            .iter()
+            .filter(|edge| edge.src == "src/lib.rs::Mode")
+            .all(|edge| edge.relation != Relation::References)
+    );
+}
+
+#[test]
+fn field_generics_are_unwrapped_without_container_noise() {
+    let fragment = fragment(
+        "src/lib.rs",
+        "struct Item;\nstruct User;\nstruct Order {\n    items: Vec<Arc<Item>>,\n    owner: Option<RwLock<User>>,\n    marker: PhantomData<Item>,\n}\n",
+    );
+    for target in ["src/lib.rs::Item", "src/lib.rs::User"] {
+        assert!(has_edge(
+            &fragment,
+            "src/lib.rs::Order",
+            Relation::HasField,
+            target
+        ));
+    }
+    assert!(unresolved(&fragment, "Vec").is_empty());
+    assert!(unresolved(&fragment, "Arc").is_empty());
+    assert!(unresolved(&fragment, "Option").is_empty());
+    assert!(unresolved(&fragment, "RwLock").is_empty());
+    assert!(unresolved(&fragment, "PhantomData").is_empty());
 }
 
 #[test]

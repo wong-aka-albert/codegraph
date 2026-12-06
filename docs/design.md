@@ -38,7 +38,7 @@ AI coding agent 每天都在做三类定位：
 ### 2.2 非目标
 
 - 不做 LLM 语义抽取（文档/PDF/图片/视频）；
-- 不做 PR 看板、可视化 HTML、云服务、多人协作；
+- 不做 PR 看板、云服务、多人协作；本地只读 Web 工作台与离线 MCP 微视图属于交付面；
 - 不在服务端执行被索引仓库的代码，不跑构建脚本；
 - 不追求 100% 名字解析精度；宁可漏边，不可造边；
 - 不把整张图塞进模型上下文。
@@ -132,7 +132,9 @@ AI coding agent 每天都在做三类定位：
 }
 ```
 
-关系：`contains/calls/references/imports/implements/inherits/uses/defines`。
+关系：`contains/calls/references/has_field/imports/implements/inherits/uses/defines`。
+`has_field` 只表达字段/枚举变体的拥有关系（拥有方 → 字段类型）；函数签名、类型别名与常量位置仍用
+`references`，同位置不双写。字段类型会递归解包 `Vec<Arc<Item>>` 等容器，并过滤语言内建类型。
 置信度：`EXTRACTED/INFERRED`。
 
 ### 5.3 图文件
@@ -187,7 +189,7 @@ pub struct FileFragment {
 
 pub struct UnresolvedRef {
     pub src: NodeId,        // 引用方节点
-    pub relation: Relation, // calls/references/implements/inherits
+    pub relation: Relation, // calls/references/has_field/implements/inherits
     pub name: String,       // 目标短名
     pub qualifier: String,  // 限定路径（可空）
     pub file: String,
@@ -216,7 +218,8 @@ pub struct UnresolvedRef {
 | `calls` | `ExprCall`/`ExprMethodCall`，同文件按词法作用域解析 | EXTRACTED |
 | `calls` | 跨文件：名字全局唯一 / 限定路径 / 导入收窄（§7.1） | INFERRED |
 | `imports` | `use` 与 `mod x;` 路径→候选模块文件 | EXTRACTED |
-| `references` | 类型注解、路径、字段类型、泛型实参 | EXTRACTED（目标唯一时） |
+| `references` | 函数签名、类型别名、常量与其它非字段类型路径 | EXTRACTED（目标唯一时） |
+| `has_field` | 字段/枚举变体类型；递归解包泛型容器 | EXTRACTED（同文件）/ INFERRED（跨文件唯一链接） |
 | `implements` | `impl Trait for Type` | EXTRACTED |
 
 实现口径补充：
@@ -263,8 +266,11 @@ pub struct UnresolvedRef {
 
 - 方法调用只在 receiver 是 `self`/`this`(或限定的 `Foo::bar()`)时解析,其它一律丢;
 - 调用边的 `line` 指向被调用的名字所在行;
-- 类型位置(TS 注解/`implements`、Python 注解与基类、C++ 参数与字段类型)产生
-  `references`,内建名过滤;
+- 非字段类型位置(TS 注解/`implements`、Python 基类、C++ 参数等)产生 `references`；
+  类/结构体字段产生 `has_field`。覆盖 JS 类字段、TS interface/type/object 与带访问性或 readonly 的
+  参数属性、Go 命名/嵌入字段、Java 字段与 record component、C++ 字段声明，以及 Python 类顶层
+  显式注解和 `__init__` 中 `self.attr: Type`。函数内局部注解、无类型 `self.attr = x` 不猜；
+  字段容器泛型统一解包，内建名过滤；
 - 非 UTF-8 源码(GBK 注释等)按替换字符解码后继续解析,不整文件跳过——跳过会把
   "没抽到"变成假否定。
 
@@ -323,7 +329,8 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
 
 跨文件阶段（`link`，落 `INFERRED` 边）：
 
-5. 名字全局唯一且目标种类相容（`calls` 只认 function/method，`references` 只认类型类）；
+5. 名字全局唯一且目标种类相容（`calls` 只认 function/method，`references`/`has_field` 只认类型类；
+   `has_field` 仅允许 struct/enum/trait/type_alias，且多义字段链接一律丢弃）；
 6. 仍多义 → 用限定路径的最后一段收窄候选的作用域；
 7. 仍多义 → 用调用方文件的 `imports` 边收窄；
 8. 仍然多义 → **丢弃并计数**（`manifest.link.ambiguous`），绝不猜。
@@ -573,7 +580,7 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
 ### 9.4 `impact`
 
 - 反向 BFS，默认关系集：
-  `calls/imports/references/implements/inherits/uses/contains`；
+  `calls/imports/references/has_field/implements/inherits/uses/contains`；
 - 默认深度 2，上限 4；默认 50 条，上限 500；
 - `contains` 用于把「符号」映射到「文件」，再沿 `imports` 找到消费者；
 - 输出 `files`（按命中数排序）与 `sites`（具体节点）；
@@ -601,8 +608,9 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
 
 ### 9.8 视图投影（`codegraph-core::view`）
 
-- 视图层是同步纯数据投影，不依赖 HTTP、MCP、异步运行时或图形库；五个视图分别是
-  `architecture_view`、`butterfly_view`、`trace_paths`、`dsm_view`、`treemap_view`；
+- 视图层是同步纯数据投影，不依赖 HTTP、MCP、异步运行时或图形库；七个视图分别是
+  `architecture_view`、`entry_flow_view`、`domain_model_view`、`butterfly_view`、`trace_paths`、
+  `dsm_view`、`treemap_view`；
 - 架构图先展开 Java/Go `dir:` 包导入，再以共享 SCC 缩点拓扑计算循环边、拓扑层和
   DAG 传递冗余；孤立外围分组单独进 `isolated_groups`，展开容器按 `Dir → File` 输出
   父子关系，聚合边保留关系计数与最多 10 条 `file:line` 证据。顶层 `src/` 只作源码根，
@@ -610,6 +618,13 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   SCC，若同时存在真实调用/引用仍如实标环；
 - 跨容器边默认收敛到折叠分组边界，只有同组内部、两组均展开或显式设置
   `expand_cross_edges` 时才落到文件端点，避免展开核心分组后外部边炸成蛛网；
+- EntryFlow 无焦点按 `main`、handler/API 名称模式、public API 根三级发现最多 15 个入口；任意函数/方法
+  必须经 `resolve_target` 消歧。有焦点时按调用点行号、目标和位置稳定排序做顺序 DFS，`active_stack`
+  产生 `BackEdge`，全局 `expanded` 产生 `Revisit`；每个节点最多展开一次。高入度工具停展，
+  深度/步骤/节点/访问预算分别报告截断原因。同泳道折叠先一次反向可达性预计算，保留有跨泳道后代的包装；
+- DomainModel 只取 Struct/Enum/Trait/TypeAlias，容器按顶层分组或文件组织，类型卡片带方法采样和角色
+  启发式（不写回图）。字段聚合与签名引用严格分离；完全没有 `has_field` 的旧图才启用带标记的
+  `references` 降级。全仓中心度 TopN 先给各组代表名额，作用域模式先保核心再保直接外部邻居；
 - 蝴蝶流无焦点只给 `code_map` Top 10 推荐；有焦点时输出三栏富节点、双向预算化边和
   Type/Trait 镜头；DSM 按 SCC 分块并反向拓扑排序，使非环依赖落在左下三角；
 - Treemap 按文件路径建树并压缩单子目录，文件叶子带 LOC、符号数、跨组耦合、未解析数
@@ -617,8 +632,9 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   Blast Radius 复用 `impact_many` 输出 d=0/1/2/3 节点和受影响文件；
 - 所有视图使用显式稳定排序；综合夹具断言乱序输入的 JSON 逐字节一致，真实本仓
   `.codegraph` 的 release 集成测试对每次投影执行 100ms 预算；
-- `ViewRecipe` 只序列化视图、焦点、路径端点、展开容器、跨容器细线、过滤和叠加层开关，
-  不保存坐标；Web 默认开启传递约简；
+- `ViewRecipe` 只序列化视图、焦点、路径端点、展开容器、跨容器细线、过滤、叠加层开关，以及
+  EntryFlow 的泳道/深度/折叠预算和 DomainModel 的作用域/降噪参数；不保存坐标，旧 JSON 缺字段取默认值。
+  Web 默认开启传递约简；
 
 ## 10. MCP 接口
 
@@ -652,6 +668,10 @@ client → tools/call {name, arguments}
 | `callees` | 同上 | JSON `{target,sites}` |
 | `trace_path` | `from`、`to`、`depth?`、`limit?`、`relations?` | JSON 路径子图 `{paths,nodes,edges,truncated}` |
 | `impact` | `target`、`depth?`、`relations?`、`limit?` | JSON `{target,files,sites,truncated}` |
+| `symbol_context` | `symbol`、`hops_in/out?`、`relations?` | JSON 双向符号邻域 |
+| `architecture` | `expanded?`、`src/dst?`、`reduce?` | JSON 分组拓扑或模块间证据 |
+| `entry_flow` | `entry?`、泳道、深度/步骤、折叠 | JSON `{candidates}` 或 `{entry,lanes,steps,utility_stops,truncated}` |
+| `domain_model` | `scope?`、`limit?`、降噪、签名引用 | JSON `{nodes,edges,total_type_count,fallback,hints}` |
 | `code_map` | `budget?` | 文本 |
 | `graph_stats` | — | JSON |
 | `import_cycles` | `max?` | JSON `{cycles}` |
@@ -680,7 +700,7 @@ client → tools/call {name, arguments}
 - `codegraph viz` 默认通过 `codegraph-viz-server` 启动同步只读服务，仅绑定
   `127.0.0.1`；`--port 0` 自动选端口，`--no-open` 禁止打开浏览器，`--dev-ui <dir>`
   指定只读静态资源目录；没有原生窗口或遗留渲染分支；
-- HTTP API 为 `/api/status`、`/api/search`、`/api/view/{arch,contributing,butterfly,path,dsm,treemap}`、
+- HTTP API 为 `/api/status`、`/api/search`、`/api/view/{arch,flow,domain,contributing,butterfly,path,dsm,treemap}`、
   `/api/overlay/audit`、`POST /api/overlay/impact`、`/api/git-diff`、`/api/source`；
   参数、过滤与预算直接适配 `codegraph-core` 查询，不在服务层实现图算法；
 - `/api/source` 拒绝绝对路径、任何 `..` 与盘符前缀，并对候选路径执行 `canonicalize`
@@ -690,20 +710,24 @@ client → tools/call {name, arguments}
   类型仍可序列化，但索引、磁盘加载和源码精度审计不编译；`ignore` 是 `fs` 可选依赖；
 - `VizEngine` 接收 `graph.json` 与可选清单，输出查询/视图 JSON 字符串。`npm run build:wasm`
   使用 nightly `build-std=std,panic_abort` + `optimize_for_size`、wasm-bindgen 和 Binaryen
-  `-Oz --converge`，实测原始 `codegraph_viz_web_bg.wasm` 为 406,930 字节（397.4 KiB）；
+  `-Oz --converge`，新增 EntryFlow/DomainModel 后实测原始 `codegraph_viz_web_bg.wasm` 为
+  459,061 字节（448.3 KiB）；
   脚本对 500 KiB 原始体积设硬门禁，不以 gzip 大小替代；
 - `web/` 是严格 TypeScript + React 四区工作台。`DataClient` 同时由 `HttpBridgeClient`
   与 `WasmClient` 实现，不使用 mock 数据；顶部提供视图/导航/Cmd+K，左栏提供大纲、过滤
   与孤立目录，中栏使用 React Flow 富卡片，右栏显示定义、签名、边证据、200 行源码与
-  `vscode://file` 链接；
+  `vscode://file` 链接；七个视图共享 Recipe、历史、搜索与右侧 Inspector，新视图不使用 mock；
+- EntryFlow 默认渲染确定性泳道时序 SVG：行序严格对应核心步序，跨泳道/同泳道折返/环回/复用分别编码，
+  点击步骤打开真实调用位置；只有垂直切片拓扑使用 ELK。DomainModel 使用复合容器类图，活跃节点超过
+  250 时阻止渲染并要求缩小 scope。两者边端点用独立几何绘制实心/空心三角与菱形，线身止于符号边界；
 - ELK 计算全部在 Worker 中。由于 `elk.bundled` 的伪 Worker 与真实 Worker 语义冲突，
   `elk.worker.ts` 只运行官方 API，`elk-engine.worker.ts` 运行算法；两层 requestId 闸门
   丢弃旧结果。架构图使用 DOWN 分层，蝴蝶流使用 RIGHT 三栏，边带对数权重和精确证据；
-- 三种图均使用 ELK `ORTHOGONAL` 走廊。架构边挂到源/目标的最低共同祖先容器，Worker
+- 各 React Flow 图均使用 ELK `ORTHOGONAL` 走廊（EntryFlow 默认时间轴除外）。架构边挂到源/目标的最低共同祖先容器，Worker
   同时保留节点父相对坐标和每条 `section` 的拐点，并按 `edge.container` 的祖先原点转换为
   画布绝对坐标；`ElkOrthogonalEdge` 绘制圆角折线、固定尺寸实心箭头和弧长中点标签。
   不得退回丢失拐点的默认贝塞尔直连；节点拖动时才回退动态 SmoothStep；
-- `useInteractiveGraph` 统一三视图的拖动/复位与聚焦：边聚焦保留两端并淡化其余元素，
+- `useInteractiveGraph` 统一各拓扑视图的拖动/复位与聚焦：边聚焦保留两端并淡化其余元素，
   节点聚焦以橙色表示出边、青绿色表示入边、红色表示循环；选中边沿流向显示虚线动画。
   展开容器空白区不拦截内部边，标题栏仍可拖动；布局或展开变化后重新 `fitView`，MiniMap
   容器使用半透明填充；
@@ -731,7 +755,8 @@ client → tools/call {name, arguments}
   显式符号未找到仍是协议错误。两个面板都只读，诊断行可直接定位右栏源码；
 - DSM 提供分组/文件粒度与 25–200 上限，行列同时虚拟化，sticky 标题、SCC 块、反馈环、
   上三角标记与单元格证据都来自核心投影；视口只挂载附近单元格，不构造全量矩阵 DOM；
-- 蝴蝶流可切换 Type/Trait 镜头，无焦点推荐也过滤为类型节点。`ViewRecipe` 的全部语义
+- 蝴蝶流可切换 Type/Trait 镜头，无焦点推荐也过滤为类型节点。EntryFlow 的 focus 兼作入口，
+  Flow/Domain 默认各自隐藏测试而不污染旧五视图的共享过滤。`ViewRecipe` 的全部语义
   字段（不含布局坐标）规范化后写入 URL hash 与 `localStorage`，刷新、复制 URL 和
   hashchange 均可恢复；Blast 激活状态会从持久化焦点或 diff 自动重算。
 
@@ -791,6 +816,8 @@ max_file_bytes = 1048576
 | 查询条数 | 20–50 | 200–500 |
 | MCP 单行 | — | 8 MiB |
 | code_map 预算 | 1200 | 8000 |
+| EntryFlow 深度 / 步骤 / 节点 / 访问 | 5 / 120 / 80 / 5000（MCP 为 4 / 60 / 80 / 5000） | 8 / 400（MCP 200）/ 200 / 20000 |
+| DomainModel 类型（MCP 默认 50） | 80 | 200（MCP 150） |
 
 ## 12. 性能
 
@@ -826,7 +853,8 @@ max_file_bytes = 1048576
 
 ### 14.1 测试层（当前实现）
 
-- **单测**：图模型、查询排序、解析歧义、增量、并发、存储往返、审计；
+- **单测**：图模型、查询排序、解析歧义、增量、并发、存储往返、审计；EntryFlow 验证顺序、环回、
+  复用、工具停展与预算，DomainModel 验证字段、作用域、角色、降噪和旧图降级，综合夹具比较七视图 JSON；
 - **解析器夹具**：`codegraph-rust/src/tests.rs` 与 `codegraph-langs/src/tests.rs`，
   逐条断言节点 ID / 边 / 未解析引用；
 - **端到端平台**：`codegraph-rust/tests/cross_file.rs`、`codegraph-langs/tests/cross_file.rs`
@@ -847,8 +875,9 @@ max_file_bytes = 1048576
   源码核对的独立真值，能抓出解析器的行号/目标错配。
 - **身份可解释率**：`INFERRED` 边必须能用「名字全图唯一 / 调用点写了限定路径 /
   调用方 import 了目标文件」之一解释；解释不了说明链接阶段越权猜了。
-- 本仓当前实测：1023 条边，位置精度 100%，身份可解释率 100%
-  （证据分布：extracted 684 / unique_name 270 / qualified 46 / imported 23）。
+- 本仓业务视图完成后实测：2967 条受审边，位置精度 100%，身份可解释率 100%；其中
+  `calls` 1814/1814、`has_field` 320/320、`implements` 10/10、`inherits` 8/8、
+  `references` 815/815（证据：extracted 1890 / unique_name 991 / qualified 83 / imported 3）。
 
 > 这两项是**可解释性**指标，不是"与外部工具对比的绝对正确率"。P1 出口条件里的
 > "call 边 precision ≥ 90%"按此口径判定；真正的外部对比见 §14.3。

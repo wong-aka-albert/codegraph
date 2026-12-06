@@ -96,6 +96,7 @@ pub fn butterfly_view(
             Relation::Implements,
             Relation::Inherits,
             Relation::References,
+            Relation::HasField,
         ];
     }
     let limit = options.limit.clamp(1, 500);

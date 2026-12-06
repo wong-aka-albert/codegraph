@@ -1,10 +1,12 @@
 import { useState } from "react";
 import type { ArchNode, ArchitectureView, Relation, ViewFilters } from "../api/types";
-import { ALL_RELATIONS } from "../state/recipe";
+import { ALL_RELATIONS, type ViewRecipe } from "../state/recipe";
 
 interface Props {
   architecture: ArchitectureView | null;
+  recipe: ViewRecipe;
   filters: ViewFilters;
+  onRecipe(recipe: ViewRecipe): void;
   reduce: boolean;
   expandCross: boolean;
   onFilters(filters: ViewFilters): void;
@@ -19,6 +21,8 @@ export function LeftSidebar(props: Props) {
   const [isolatedOpen, setIsolatedOpen] = useState(true);
   const nodes = props.architecture?.nodes ?? [];
   const isolated = props.architecture?.isolated_groups ?? [];
+  const isBusiness = props.recipe.view === "flow" || props.recipe.view === "domain";
+  const groupPaths = nodes.filter((node) => node.kind === "group").map((node) => node.path);
   const roots = nodes.filter((node) => !node.parent);
   const childrenOf = (id: string) => nodes.filter((node) => node.parent === id);
 
@@ -93,13 +97,68 @@ export function LeftSidebar(props: Props) {
           </div>
         )}
       </div>
+      {props.recipe.view === "flow" && (
+        <div className="filter-section business-controls">
+          <div className="section-title">执行流切片</div>
+          {props.recipe.focus && <button className="summary-pill" onClick={() => props.onRecipe({ ...props.recipe, focus: null })}>清除当前入口</button>}
+          <label className="business-control">泳道粒度
+            <select value={props.recipe.flowGranularity} onChange={(event) => props.onRecipe({ ...props.recipe, flowGranularity: event.target.value === "file" ? "file" : "group" })}>
+              <option value="group">顶层分组</option><option value="file">文件</option>
+            </select>
+          </label>
+          <label className="business-control">调用深度 <span className="tabular">{props.recipe.flowDepth}</span>
+            <input type="range" min="1" max="8" value={props.recipe.flowDepth} onChange={(event) => props.onRecipe({ ...props.recipe, flowDepth: Number(event.target.value) })} />
+          </label>
+          <div className="business-control-pair">
+            <label className="business-control">最大步骤
+              <input type="number" min="10" max="400" value={props.recipe.flowSteps} onChange={(event) => props.onRecipe({ ...props.recipe, flowSteps: Number(event.target.value) })} />
+            </label>
+            <label className="business-control">最大节点
+              <input type="number" min="10" max="200" value={props.recipe.flowNodes} onChange={(event) => props.onRecipe({ ...props.recipe, flowNodes: Number(event.target.value) })} />
+            </label>
+          </div>
+          <label className="toggle-row"><input type="checkbox" checked={props.recipe.collapseSameLane} onChange={(event) => props.onRecipe({ ...props.recipe, collapseSameLane: event.target.checked })} />折叠纯同泳道分支</label>
+          <label className="business-control">公共工具入度停展（0 关闭）
+            <input type="number" min="0" max="10000" value={props.recipe.collapseFanoutOver} onChange={(event) => props.onRecipe({ ...props.recipe, collapseFanoutOver: Number(event.target.value) })} />
+          </label>
+        </div>
+      )}
+      {props.recipe.view === "domain" && (
+        <div className="filter-section business-controls">
+          <div className="section-title">领域模型范围</div>
+          <label className="business-control">作用域
+            <select value={props.recipe.domainScope ?? ""} onChange={(event) => props.onRecipe({ ...props.recipe, domainScope: event.target.value || null })}>
+              <option value="">全仓核心</option>
+              {groupPaths.map((path) => <option key={path} value={path}>{path}</option>)}
+            </select>
+          </label>
+          <label className="business-control">类型上限
+            <input type="number" min="10" max="200" value={props.recipe.domainLimit} onChange={(event) => props.onRecipe({ ...props.recipe, domainLimit: Number(event.target.value) })} />
+          </label>
+          <label className="toggle-row"><input type="checkbox" checked={props.recipe.hideIsolated} onChange={(event) => props.onRecipe({ ...props.recipe, hideIsolated: event.target.checked })} />隐藏孤立类型</label>
+          <label className="toggle-row"><input type="checkbox" checked={props.recipe.hideScaffolding} onChange={(event) => props.onRecipe({ ...props.recipe, hideScaffolding: event.target.checked })} />隐藏脚手架类型</label>
+          <label className="toggle-row"><input type="checkbox" checked={props.recipe.includeSignatureRefs} onChange={(event) => props.onRecipe({ ...props.recipe, includeSignatureRefs: event.target.checked })} />展示签名引用</label>
+        </div>
+      )}
       <div className="filter-section">
         <div className="section-title">降噪与投影</div>
         <label className="toggle-row">
           <input
             type="checkbox"
-            checked={props.filters.hide_tests}
-            onChange={(event) => props.onFilters({ ...props.filters, hide_tests: event.target.checked })}
+            checked={props.recipe.view === "flow"
+              ? props.recipe.flowHideTests
+              : props.recipe.view === "domain"
+                ? props.recipe.domainHideTests
+                : props.filters.hide_tests}
+            onChange={(event) => {
+              if (props.recipe.view === "flow") {
+                props.onRecipe({ ...props.recipe, flowHideTests: event.target.checked });
+              } else if (props.recipe.view === "domain") {
+                props.onRecipe({ ...props.recipe, domainHideTests: event.target.checked });
+              } else {
+                props.onFilters({ ...props.filters, hide_tests: event.target.checked });
+              }
+            }}
           />隐藏测试
         </label>
         <label className="toggle-row">
@@ -109,21 +168,25 @@ export function LeftSidebar(props: Props) {
             onChange={(event) => props.onFilters({ ...props.filters, extracted_only: event.target.checked })}
           />仅 EXTRACTED
         </label>
-        <label className="toggle-row" title="快捷键 T">
-          <input type="checkbox" checked={props.reduce} onChange={props.onReduce} />传递约简 <kbd>T</kbd>
-        </label>
-        <label className="toggle-row" title="默认把跨容器关系收敛到分组边界；开启后显示已展开一侧的文件细线">
-          <input type="checkbox" checked={props.expandCross} onChange={props.onExpandCross} />展开跨容器文件细线
-        </label>
-        <div className="relation-filter">
-          {ALL_RELATIONS.map((relation) => (
-            <button
-              key={relation}
-              className={props.filters.relations.includes(relation) ? "selected" : ""}
-              onClick={() => toggleRelation(relation)}
-            >{relation}</button>
-          ))}
-        </div>
+        {!isBusiness && (
+          <>
+            <label className="toggle-row" title="快捷键 T">
+              <input type="checkbox" checked={props.reduce} onChange={props.onReduce} />传递约简 <kbd>T</kbd>
+            </label>
+            <label className="toggle-row" title="默认把跨容器关系收敛到分组边界；开启后显示已展开一侧的文件细线">
+              <input type="checkbox" checked={props.expandCross} onChange={props.onExpandCross} />展开跨容器文件细线
+            </label>
+            <div className="relation-filter">
+              {ALL_RELATIONS.map((relation) => (
+                <button
+                  key={relation}
+                  className={props.filters.relations.includes(relation) ? "selected" : ""}
+                  onClick={() => toggleRelation(relation)}
+                >{relation}</button>
+              ))}
+            </div>
+          </>
+        )}
       </div>
     </aside>
   );

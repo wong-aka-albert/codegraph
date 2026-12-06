@@ -4,6 +4,8 @@ import { shortPath } from "./ui";
 
 const viewLabels: Record<ViewKind, string> = {
   architecture: "分层架构",
+  flow: "执行流",
+  domain: "领域模型",
   butterfly: "蝴蝶流",
   path: "路径",
   dsm: "DSM",
@@ -32,9 +34,33 @@ interface Props {
   onDismissStale(): void;
 }
 
+function breadcrumbDetail(recipe: ViewRecipe): { raw: string; display: string } | null {
+  switch (recipe.view) {
+    case "domain": {
+      const text = recipe.domainScope ?? "全仓核心";
+      return { raw: text, display: text };
+    }
+    case "flow":
+    case "butterfly":
+      return recipe.focus ? { raw: recipe.focus, display: shortPath(recipe.focus) } : null;
+    case "path": {
+      if (recipe.from && recipe.to) {
+        return {
+          raw: `${recipe.from} → ${recipe.to}`,
+          display: `${shortPath(recipe.from, 24)} → ${shortPath(recipe.to, 24)}`,
+        };
+      }
+      const single = recipe.from ?? recipe.to;
+      return single ? { raw: single, display: shortPath(single) } : null;
+    }
+    default:
+      return null;
+  }
+}
+
 export function TopBar(props: Props) {
   const { recipe } = props;
-  const focus = recipe.focus;
+  const detail = breadcrumbDetail(recipe);
   return (
     <header className="topbar">
       <div className="brand">
@@ -66,6 +92,14 @@ export function TopBar(props: Props) {
           onClick={() => props.onView("architecture")}
         >分层架构</button>
         <button
+          className={recipe.view === "flow" ? "active" : ""}
+          onClick={() => props.onView("flow")}
+        >执行流</button>
+        <button
+          className={recipe.view === "domain" ? "active" : ""}
+          onClick={() => props.onView("domain")}
+        >领域模型</button>
+        <button
           className={recipe.view === "butterfly" ? "active" : ""}
           onClick={() => props.onView("butterfly")}
         >蝴蝶流</button>
@@ -82,10 +116,10 @@ export function TopBar(props: Props) {
           onClick={() => props.onView("treemap")}
         >Treemap</button>
       </nav>
-      <div className="breadcrumbs" title={focus ?? "当前仓库"}>
+      <div className="breadcrumbs" title={detail?.raw ?? "当前仓库"}>
         <span>工作区</span><span>›</span>
         <span>{viewLabels[recipe.view]}</span>
-        {focus && <><span>›</span><strong>{shortPath(focus)}</strong></>}
+        {detail && <><span>›</span><strong>{detail.display}</strong></>}
       </div>
       {props.stale && (
         <div
@@ -107,10 +141,10 @@ export function TopBar(props: Props) {
       </div>
       <button
         className="command-button"
-        title="搜索符号 (⌘K / Ctrl+K)"
+        title="搜索符号 (Ctrl+K / ⌘K)"
         aria-label="搜索符号"
         onClick={props.onSearch}
-      ><kbd>⌘K</kbd></button>
+      ><kbd>Ctrl K</kbd></button>
       <div className="recipe-actions">
         <button title="复制含 ViewRecipe 的 URL" onClick={props.onCopyRecipe}>复制</button>
         <button title="导入 URL 或 hash 配方" onClick={props.onImportRecipe}>导入</button>

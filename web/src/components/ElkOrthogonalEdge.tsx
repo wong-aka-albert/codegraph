@@ -9,6 +9,8 @@ import {
 import type { LayoutEdgeRoute, LayoutPoint } from "../layout/types";
 import {
   arrowHeadPath,
+  diamondBack,
+  diamondHeadPath,
   makeArrowHead,
   shrinkLastSegment,
   splitArrowEnd,
@@ -21,6 +23,8 @@ export interface RoutedEdgeData extends Record<string, unknown> {
   dynamic?: boolean;
   /** 焦点蝴蝶流等横向路径视图采用三次贝塞尔曲线。 */
   curved?: boolean;
+  /** 领域语义端点；默认仍是普通实心三角。 */
+  arrow?: "filled" | "hollow" | "diamond";
 }
 
 function withoutDuplicates(points: LayoutPoint[]): LayoutPoint[] {
@@ -57,16 +61,23 @@ export function roundedOrthogonalPath(input: LayoutPoint[], radius = 8): string 
 export function ElkOrthogonalEdge(props: EdgeProps<Edge<RoutedEdgeData>>) {
   const { data, style, label, selected } = props;
   const curved = data?.curved === true;
+  const arrow = data?.arrow ?? "filled";
   const route = !curved && data?.route && !data.dynamic ? data.route : undefined;
   const strokeWidth = typeof style?.strokeWidth === "number" ? style.strokeWidth : 1.4;
   const opacity = typeof style?.opacity === "number" ? style.opacity : 1;
   const color = typeof style?.stroke === "string" ? style.stroke : "#64748b";
   const routedArrow = route ? splitArrowEnd(route.points, strokeWidth) : null;
+  if (routedArrow && arrow === "diamond") {
+    routedArrow.shaft[routedArrow.shaft.length - 1] = diamondBack(routedArrow.head);
+  }
   const dynamicArrow = route ? null : makeArrowHead(
     { x: props.targetX, y: props.targetY },
     targetDirection(props.targetPosition),
     strokeWidth,
   );
+  const dynamicEnd = dynamicArrow
+    ? arrow === "diamond" ? diamondBack(dynamicArrow) : dynamicArrow.base
+    : null;
   const head = routedArrow?.head ?? dynamicArrow;
   const fallback = route
     ? null
@@ -75,16 +86,16 @@ export function ElkOrthogonalEdge(props: EdgeProps<Edge<RoutedEdgeData>>) {
         sourceX: props.sourceX,
         sourceY: props.sourceY,
         sourcePosition: props.sourcePosition,
-        targetX: dynamicArrow?.base.x ?? props.targetX,
-        targetY: dynamicArrow?.base.y ?? props.targetY,
+        targetX: dynamicEnd?.x ?? props.targetX,
+        targetY: dynamicEnd?.y ?? props.targetY,
         targetPosition: props.targetPosition,
       })
       : getSmoothStepPath({
         sourceX: props.sourceX,
         sourceY: props.sourceY,
         sourcePosition: props.sourcePosition,
-        targetX: dynamicArrow?.base.x ?? props.targetX,
-        targetY: dynamicArrow?.base.y ?? props.targetY,
+        targetX: dynamicEnd?.x ?? props.targetX,
+        targetY: dynamicEnd?.y ?? props.targetY,
         targetPosition: props.targetPosition,
         borderRadius: 8,
       });
@@ -117,9 +128,11 @@ export function ElkOrthogonalEdge(props: EdgeProps<Edge<RoutedEdgeData>>) {
       />
       {head && (
         <path
-          className="elk-arrow-head"
-          d={arrowHeadPath(head)}
-          fill={color}
+          className={`elk-arrow-head arrow-${arrow}`}
+          d={arrow === "diamond" ? diamondHeadPath(head) : arrowHeadPath(head)}
+          fill={arrow === "hollow" ? "var(--bg-card)" : color}
+          stroke={arrow === "hollow" ? color : "none"}
+          strokeWidth={arrow === "hollow" ? 1.4 : 0}
           opacity={style?.opacity}
           pointerEvents="all"
         />

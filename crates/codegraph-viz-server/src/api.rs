@@ -6,10 +6,11 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use codegraph_core::{
-    ArchOptions, ButterflyOptions, DsmGranularity, DsmOptions, FilterOptions, IndexStatus,
-    NodeKind, QueryOptions, Relation, SymbolQuery, TreemapOptions, architecture_view,
-    audit_overlay, butterfly_view, contributing_links_for_endpoints, detect_stale, display_path,
-    dsm_view, impact_overlay, resolve_target, search, trace_paths, treemap_view,
+    ArchOptions, ButterflyOptions, DomainOptions, DsmGranularity, DsmOptions, FilterOptions,
+    FlowLaneGranularity, FlowOptions, IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery,
+    TreemapOptions, architecture_view, audit_overlay, butterfly_view,
+    contributing_links_for_endpoints, detect_stale, display_path, domain_model_view, dsm_view,
+    entry_flow_view, impact_overlay, resolve_target, search, trace_paths, treemap_view,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -120,6 +121,10 @@ impl Query {
             .is_some_and(|value| matches!(value, "1" | "true" | "yes" | "on"))
     }
 
+    fn flag_or(&self, key: &str, default: bool) -> bool {
+        self.get(key).map_or(default, |_| self.flag(key))
+    }
+
     fn relations(&self, default: Vec<Relation>) -> Vec<Relation> {
         let Some(raw) = self.get("relations") else {
             return default;
@@ -205,6 +210,68 @@ impl Bridge {
                         expanded_containers,
                         reduce: query.flag("reduce"),
                         expand_cross_edges: query.flag("expand_cross"),
+                    },
+                );
+                Ok(ApiResponse::json(200, view))
+            }
+            ("GET", "/api/view/flow") => {
+                let entry = query
+                    .get("entry")
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(|entry| self.resolve(entry))
+                    .transpose()?;
+                if let Some(entry) = &entry
+                    && self.graph.node(entry).is_some_and(|node| {
+                        !matches!(node.kind, NodeKind::Function | NodeKind::Method)
+                    })
+                {
+                    return Err(ApiError::new(400, "entry 必须是函数或方法"));
+                }
+                let granularity = match query.get("granularity").unwrap_or("group") {
+                    "group" => FlowLaneGranularity::Group,
+                    "file" => FlowLaneGranularity::File,
+                    _ => return Err(ApiError::new(400, "granularity 仅支持 group/file")),
+                };
+                let defaults = FilterOptions {
+                    hide_tests: true,
+                    relations: vec![Relation::Calls],
+                    ..FilterOptions::default()
+                };
+                let view = entry_flow_view(
+                    &self.graph,
+                    entry.as_ref(),
+                    &FlowOptions {
+                        filters: filters(&query, defaults),
+                        lane_granularity: granularity,
+                        max_depth: query.usize("max_depth", 5)?,
+                        max_steps: query.usize("max_steps", 120)?,
+                        max_nodes: query.usize("max_nodes", 80)?,
+                        max_visited: query.usize("max_visited", 5_000)?,
+                        collapse_same_lane: query.flag("collapse_same_lane"),
+                        collapse_fanout_over: query.usize("collapse_fanout_over", 25)?,
+                    },
+                );
+                Ok(ApiResponse::json(200, view))
+            }
+            ("GET", "/api/view/domain") => {
+                let defaults = FilterOptions {
+                    hide_tests: true,
+                    ..FilterOptions::default()
+                };
+                let view = domain_model_view(
+                    &self.graph,
+                    &DomainOptions {
+                        filters: filters(&query, defaults),
+                        scope: query
+                            .get("scope")
+                            .map(str::trim)
+                            .filter(|scope| !scope.is_empty())
+                            .map(str::to_string),
+                        limit: query.usize("limit", 80)?,
+                        hide_isolated: query.flag_or("hide_isolated", true),
+                        hide_scaffolding: query.flag_or("hide_scaffolding", true),
+                        include_signature_refs: query.flag("include_signature_refs"),
                     },
                 );
                 Ok(ApiResponse::json(200, view))
@@ -447,8 +514,12 @@ impl Bridge {
 }
 
 fn filters(query: &Query, mut defaults: FilterOptions) -> FilterOptions {
-    defaults.hide_tests = query.flag("hide_tests");
-    defaults.extracted_only = query.flag("extracted_only");
+    if query.get("hide_tests").is_some() {
+        defaults.hide_tests = query.flag("hide_tests");
+    }
+    if query.get("extracted_only").is_some() {
+        defaults.extracted_only = query.flag("extracted_only");
+    }
     defaults.relations = query.relations(defaults.relations);
     defaults
 }
@@ -585,6 +656,26 @@ mod tests {
             file: Some(main.into()),
             line: 2,
         });
+        for (name, line) in [("Order", 3), ("Item", 7)] {
+            graph.add_node(Node {
+                id: format!("{lib}::{name}"),
+                label: name.into(),
+                kind: NodeKind::Struct,
+                file: lib.into(),
+                line,
+                end_line: line + 2,
+                signature: Some(format!("pub struct {name}")),
+                language: Some("rust".into()),
+            });
+        }
+        graph.add_edge(Edge {
+            src: format!("{lib}::Order"),
+            dst: format!("{lib}::Item"),
+            relation: Relation::HasField,
+            confidence: Confidence::Extracted,
+            file: Some(lib.into()),
+            line: 4,
+        });
         let unresolved = UnresolvedRef {
             src: "crates/a/src/main.rs::main".into(),
             relation: Relation::Calls,
@@ -666,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn all_twelve_endpoints_serve_real_graph_data() {
+    fn all_fourteen_endpoints_serve_real_graph_data() {
         let (_dir, bridge) = fixture();
         let server = bridge.spawn(0).unwrap();
         let address = server.local_addr();
@@ -703,6 +794,8 @@ mod tests {
                 "/api/source?file=crates/a/src/main.rs&start=1&end=3000",
                 "",
             ),
+            ("GET", "/api/view/flow?granularity=group", ""),
+            ("GET", "/api/view/domain?scope=crates/b&hide_isolated=1", ""),
         ];
         let mut responses = Vec::new();
         for (method, path, body) in requests {
@@ -741,6 +834,21 @@ mod tests {
         assert_eq!(responses[10]["available"], false);
         assert_eq!(responses[11]["lines"].as_array().unwrap().len(), 2000);
         assert_eq!(responses[11]["truncated"], true);
+        assert_eq!(responses[12]["candidates"][0]["label"], "main");
+        assert_eq!(responses[12]["entry"], Value::Null);
+        assert_eq!(responses[13]["fallback_from_references"], false);
+        assert_eq!(responses[13]["edges"][0]["kind"], "has_field");
+
+        let (flow_status, flow) = request(
+            address,
+            "GET",
+            "/api/view/flow?entry=main&granularity=file&max_depth=4",
+            "",
+        );
+        assert_eq!(flow_status, 200);
+        assert_eq!(flow["entry"]["label"], "main");
+        assert_eq!(flow["steps"][0]["line"], 2);
+        assert_eq!(flow["steps"][0]["cross_lane"], true);
 
         let (tail_status, tail) = request(
             address,

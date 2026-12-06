@@ -615,20 +615,30 @@ impl<'a, 'tree> Walker<'a, 'tree> {
 
     // ---- 引用与边 -------------------------------------------------------------
 
-    /// 收集某个语法子树里的类型引用(参数表、返回类型、where 约束)。
+    /// 收集某个语法子树里的普通类型引用(参数表、返回类型、where 约束)。
     fn add_type_refs(&mut self, owner: &NodeId, node: TsNode<'tree>) {
+        self.add_type_refs_with_relation(owner, node, Relation::References);
+    }
+
+    /// 递归解包泛型与引用容器，并按调用位置发射指定关系。
+    fn add_type_refs_with_relation(
+        &mut self,
+        owner: &NodeId,
+        node: TsNode<'tree>,
+        relation: Relation,
+    ) {
         match node.kind() {
             "type_identifier" | "primitive_type" | "scoped_type_identifier" => {
                 let Some((qualifier, name)) = self.path_parts(node) else {
                     return;
                 };
                 let line = line_of(node);
-                self.push_reference(owner, Relation::References, &name, &qualifier, line);
+                self.push_reference(owner, relation, &name, &qualifier, line);
             }
             "field_identifier" | "lifetime" => {}
             _ => {
                 for child in named_children(node) {
-                    self.add_type_refs(owner, child);
+                    self.add_type_refs_with_relation(owner, child, relation);
                 }
             }
         }
@@ -639,12 +649,12 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         match node.kind() {
             "field_declaration" => {
                 if let Some(type_node) = node.child_by_field_name("type") {
-                    self.add_type_refs(owner, type_node);
+                    self.add_type_refs_with_relation(owner, type_node, Relation::HasField);
                 }
             }
             "ordered_field_declaration_list" => {
                 for child in named_children(node) {
-                    self.add_type_refs(owner, child);
+                    self.add_type_refs_with_relation(owner, child, Relation::HasField);
                 }
             }
             _ => {

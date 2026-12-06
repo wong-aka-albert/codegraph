@@ -52,9 +52,12 @@ pub use query::{
 pub use store::{GraphFile, SCHEMA_VERSION, display_path};
 pub use view::{
     ArchEdge, ArchNode, ArchNodeKind, ArchOptions, ArchitectureView, AuditOverlay, AuditSymbol,
-    ButterflyOptions, ButterflyView, DsmCell, DsmCycleBlock, DsmGranularity, DsmItem, DsmOptions,
-    DsmView, FilterOptions, ImpactNode, ImpactOverlay, TreemapNode, TreemapNodeKind,
-    TreemapOptions, TreemapView, ViewKind, ViewRecipe, architecture_view, audit_overlay,
-    butterfly_view, contributing_links, contributing_links_for_endpoints, dsm_view, group_of,
-    impact_overlay, treemap_view,
+    ButterflyOptions, ButterflyView, DomainContainer, DomainEdge, DomainEdgeKind, DomainModelView,
+    DomainOptions, DomainRole, DomainTypeNode, DsmCell, DsmCycleBlock, DsmGranularity, DsmItem,
+    DsmOptions, DsmView, EntryCandidate, EntryFlowView, EntryKind, FilterOptions, FlowEdgeKind,
+    FlowLane, FlowLaneGranularity, FlowNode, FlowOptions, FlowStep, ImpactNode, ImpactOverlay,
+    TreemapNode, TreemapNodeKind, TreemapOptions, TreemapView, ViewKind, ViewRecipe,
+    architecture_view, audit_overlay, butterfly_view, contributing_links,
+    contributing_links_for_endpoints, discover_entry_points, domain_model_view, dsm_view,
+    entry_flow_view, group_of, impact_overlay, treemap_view,
 };

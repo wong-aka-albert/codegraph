@@ -8,9 +8,10 @@
 use std::path::Path;
 
 use codegraph_core::{
-    Graph, GraphFile, IndexManifest, IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery,
-    architecture_view, audit_overlay, butterfly_view, contributing_links_for_endpoints, dsm_view,
-    impact_overlay, resolve_target, search, symbol_context, trace_paths, treemap_view,
+    DomainOptions, FlowOptions, Graph, GraphFile, IndexManifest, IndexStatus, NodeKind,
+    QueryOptions, Relation, SymbolQuery, architecture_view, audit_overlay, butterfly_view,
+    contributing_links_for_endpoints, domain_model_view, dsm_view, entry_flow_view, impact_overlay,
+    resolve_target, search, symbol_context, trace_paths, treemap_view,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
@@ -78,6 +79,32 @@ impl VizEngine {
             &self.graph,
             &parse_or_default(options_json)?,
         ))
+    }
+
+    /// 业务入口执行流；入口经统一 resolve 消歧。
+    pub fn flow(&self, entry: Option<String>, options_json: &str) -> Result<String, JsValue> {
+        let entry = entry
+            .as_deref()
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| resolve_target(&self.graph, entry).map_err(js_error))
+            .transpose()?;
+        if let Some(entry) = &entry
+            && self
+                .graph
+                .node(entry)
+                .is_some_and(|node| !matches!(node.kind, NodeKind::Function | NodeKind::Method))
+        {
+            return Err(JsValue::from_str("entry 必须是函数或方法"));
+        }
+        let options: FlowOptions = parse_or_default(options_json)?;
+        to_json(entry_flow_view(&self.graph, entry.as_ref(), &options))
+    }
+
+    /// 全局或指定作用域的领域模型。
+    pub fn domain(&self, options_json: &str) -> Result<String, JsValue> {
+        let options: DomainOptions = parse_or_default(options_json)?;
+        to_json(domain_model_view(&self.graph, &options))
     }
 
     /// 跨分组 Contributing Links。
@@ -222,5 +249,57 @@ mod tests {
         assert!(arch["nodes"].is_array());
         let status: serde_json::Value = serde_json::from_str(&engine.status().unwrap()).unwrap();
         assert_eq!(status["state"], "ready");
+    }
+
+    #[test]
+    fn engine_projects_flow_and_domain_without_host_services() {
+        use codegraph_core::{Confidence, Edge, Node};
+
+        let mut graph = Graph::new();
+        for (id, label, kind, line) in [
+            ("src/main.rs::main", "main", NodeKind::Function, 1),
+            ("src/lib.rs::run", "run", NodeKind::Function, 1),
+            ("src/lib.rs::Order", "Order", NodeKind::Struct, 3),
+            ("src/lib.rs::Item", "Item", NodeKind::Struct, 7),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind,
+                file: id.split("::").next().unwrap_or_default().into(),
+                line,
+                end_line: line + 1,
+                signature: Some(format!("pub {label}")),
+                language: Some("rust".into()),
+            });
+        }
+        for (src, dst, relation) in [
+            ("src/main.rs::main", "src/lib.rs::run", Relation::Calls),
+            ("src/lib.rs::Order", "src/lib.rs::Item", Relation::HasField),
+        ] {
+            graph.add_edge(Edge {
+                src: src.into(),
+                dst: dst.into(),
+                relation,
+                confidence: Confidence::Extracted,
+                file: Some(src.split("::").next().unwrap_or_default().into()),
+                line: 2,
+            });
+        }
+        let file = GraphFile::from_graph(&graph, "");
+        let engine = VizEngine::new(&serde_json::to_string(&file).unwrap(), None).unwrap();
+        let candidates: serde_json::Value =
+            serde_json::from_str(&engine.flow(None, "").unwrap()).unwrap();
+        assert_eq!(candidates["candidates"][0]["label"], "main");
+        let flow: serde_json::Value = serde_json::from_str(
+            &engine
+                .flow(Some("main".into()), "{\"max_depth\":4}")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(flow["steps"][0]["dst"], "src/lib.rs::run");
+        let domain: serde_json::Value = serde_json::from_str(&engine.domain("").unwrap()).unwrap();
+        assert_eq!(domain["edges"][0]["kind"], "has_field");
+        assert_eq!(domain["fallback_from_references"], false);
     }
 }

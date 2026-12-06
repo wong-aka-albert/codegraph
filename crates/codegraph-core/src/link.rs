@@ -247,6 +247,10 @@ fn accepts(relation: Relation, kind: NodeKind, qualified: bool) -> bool {
                 | NodeKind::Static
                 | NodeKind::Macro
         ),
+        Relation::HasField => matches!(
+            kind,
+            NodeKind::Struct | NodeKind::Enum | NodeKind::Trait | NodeKind::TypeAlias
+        ),
         Relation::Implements | Relation::Inherits => kind == NodeKind::Trait,
         _ => true,
     }
@@ -896,6 +900,37 @@ mod tests {
                 .next()
                 .map(|edge| edge.relation),
             Some(Relation::References)
+        );
+    }
+
+    #[test]
+    fn has_field_only_links_unique_types_and_drops_ambiguity() {
+        let mut graph = base_graph();
+        graph.add_node(symbol("src/a.rs::Order", NodeKind::Struct, "src/a.rs", 2));
+        graph.add_node(symbol("src/b.rs::Item", NodeKind::Struct, "src/b.rs", 4));
+        graph.add_node(symbol("src/c.rs::Item", NodeKind::Function, "src/c.rs", 8));
+        let reference = UnresolvedRef {
+            relation: Relation::HasField,
+            ..call("src/a.rs::Order", "Item", "", "src/a.rs")
+        };
+        let stats = link_into(&mut graph, std::slice::from_ref(&reference));
+        assert_eq!(stats.resolved, 1, "同名函数不能参与字段类型链接");
+        let edge = graph
+            .out_edges("src/a.rs::Order")
+            .find(|edge| edge.relation == Relation::HasField)
+            .expect("字段组合边");
+        assert_eq!(edge.dst, "src/b.rs::Item");
+
+        graph.add_node(symbol("src/c.rs::Item", NodeKind::Struct, "src/c.rs", 12));
+        let stats = link_into(&mut graph, &[reference]);
+        assert_eq!(stats.ambiguous, 1, "多个类型候选必须丢弃");
+        assert_eq!(
+            graph
+                .out_edges("src/a.rs::Order")
+                .filter(|edge| edge.relation == Relation::HasField)
+                .count(),
+            1,
+            "多义重试不能新增猜测边"
         );
     }
 }

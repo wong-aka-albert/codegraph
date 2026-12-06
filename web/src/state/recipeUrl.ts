@@ -1,7 +1,7 @@
 import { ALL_RELATIONS, defaultRecipe, normalizeRecipe, type ViewRecipe } from "./recipe";
 import type { Relation, ViewKind } from "../api/types";
 
-const views = new Set<ViewKind>(["architecture", "butterfly", "path", "dsm", "treemap"]);
+const views = new Set<ViewKind>(["architecture", "flow", "domain", "butterfly", "path", "dsm", "treemap"]);
 
 function boolValue(value: string | null, fallback: boolean): boolean {
   if (value === "1" || value === "true") return true;
@@ -34,6 +34,20 @@ export function serializeRecipe(recipe: ViewRecipe): string {
   params.set("type", normalized.typeOnly ? "1" : "0");
   params.set("audit", normalized.audit ? "1" : "0");
   params.set("impact", normalized.impact ? "1" : "0");
+  params.set("lane", normalized.flowGranularity);
+  params.set("flow_depth", String(normalized.flowDepth));
+  params.set("max_steps", String(normalized.flowSteps));
+  params.set("max_nodes", String(normalized.flowNodes));
+  params.set("flow_hide_tests", normalized.flowHideTests ? "1" : "0");
+  params.set("collapse_same_lane", normalized.collapseSameLane ? "1" : "0");
+  params.set("collapse_fanout_over", String(normalized.collapseFanoutOver));
+  params.set("flow_mode", normalized.flowMode);
+  if (normalized.domainScope) params.set("domain_scope", normalized.domainScope);
+  params.set("domain_limit", String(normalized.domainLimit));
+  params.set("domain_hide_tests", normalized.domainHideTests ? "1" : "0");
+  params.set("hide_isolated", normalized.hideIsolated ? "1" : "0");
+  params.set("hide_scaffolding", normalized.hideScaffolding ? "1" : "0");
+  params.set("signature_refs", normalized.includeSignatureRefs ? "1" : "0");
   return params.toString();
 }
 
@@ -65,5 +79,19 @@ export function parseRecipe(hash: string): ViewRecipe {
     hopsIn: numberValue(params.get("in"), defaults.hopsIn),
     hopsOut: numberValue(params.get("out"), defaults.hopsOut),
     pathDepth: numberValue(params.get("depth"), defaults.pathDepth),
+    flowGranularity: params.get("lane") === "file" ? "file" : "group",
+    flowDepth: numberValue(params.get("flow_depth"), defaults.flowDepth),
+    flowSteps: numberValue(params.get("max_steps"), defaults.flowSteps),
+    flowNodes: numberValue(params.get("max_nodes"), defaults.flowNodes),
+    flowHideTests: boolValue(params.get("flow_hide_tests"), defaults.flowHideTests),
+    collapseSameLane: boolValue(params.get("collapse_same_lane"), defaults.collapseSameLane),
+    collapseFanoutOver: numberValue(params.get("collapse_fanout_over"), defaults.collapseFanoutOver),
+    flowMode: params.get("flow_mode") === "topology" ? "topology" : "timeline",
+    domainScope: params.get("domain_scope") || null,
+    domainLimit: numberValue(params.get("domain_limit"), defaults.domainLimit),
+    domainHideTests: boolValue(params.get("domain_hide_tests"), defaults.domainHideTests),
+    hideIsolated: boolValue(params.get("hide_isolated"), defaults.hideIsolated),
+    hideScaffolding: boolValue(params.get("hide_scaffolding"), defaults.hideScaffolding),
+    includeSignatureRefs: boolValue(params.get("signature_refs"), defaults.includeSignatureRefs),
   });
 }

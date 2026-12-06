@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { archParams, butterflyParams } from "./params";
+import { archParams, butterflyParams, domainParams, flowParams } from "./params";
 import { defaultRecipe } from "../state/recipe";
 
 describe("DataClient 参数投影", () => {
@@ -37,7 +37,37 @@ describe("DataClient 参数投影", () => {
       type_only: false,
     });
     recipe.typeOnly = true;
-    expect(butterflyParams(recipe).relations).toEqual(["implements", "inherits", "references"]);
+    expect(butterflyParams(recipe).relations).toEqual(["implements", "inherits", "references", "has_field"]);
     expect(butterflyParams(recipe).type_only).toBe(true);
+  });
+
+  it("执行流和领域视图保留独立默认值与全部预算", () => {
+    const recipe = defaultRecipe();
+    recipe.focus = "src/lib.rs::main";
+    expect(flowParams(recipe)).toEqual({
+      hide_tests: true,
+      extracted_only: false,
+      relations: ["calls"],
+      entry: "src/lib.rs::main",
+      granularity: "group",
+      max_depth: 5,
+      max_steps: 120,
+      max_nodes: 80,
+      max_visited: 5_000,
+      collapse_same_lane: false,
+      collapse_fanout_over: 25,
+    });
+    expect(domainParams(recipe)).toEqual({
+      hide_tests: true,
+      extracted_only: false,
+      relations: ["has_field", "implements", "inherits", "references"],
+      scope: null,
+      limit: 36,
+      hide_isolated: true,
+      hide_scaffolding: true,
+      include_signature_refs: false,
+    });
+    recipe.includeSignatureRefs = true;
+    expect(domainParams(recipe).include_signature_refs).toBe(true);
   });
 });

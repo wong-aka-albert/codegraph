@@ -13,7 +13,7 @@ use crate::graph::Graph;
 use crate::store::{SCHEMA_VERSION, display_path, now_ms};
 
 /// 解析器语义版本；抽取规则变化时递增。
-pub const EXTRACTOR_VERSION: u32 = 6;
+pub const EXTRACTOR_VERSION: u32 = 7;
 
 /// 单文件戳：增量判断与真实 LOC 的最小持久化单元。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

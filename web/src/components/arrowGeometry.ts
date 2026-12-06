@@ -113,3 +113,16 @@ export function targetDirection(position: Position): LayoutPoint {
 export function arrowHeadPath(head: ArrowHead): string {
   return `M ${head.tip.x},${head.tip.y} L ${head.left.x},${head.left.y} L ${head.right.x},${head.right.y} Z`;
 }
+
+/** 菱形的远端顶点；线身必须止于这里，而不是穿到菱形中心。 */
+export function diamondBack(head: ArrowHead): LayoutPoint {
+  return {
+    x: head.base.x * 2 - head.tip.x,
+    y: head.base.y * 2 - head.tip.y,
+  };
+}
+
+export function diamondHeadPath(head: ArrowHead): string {
+  const back = diamondBack(head);
+  return `M ${head.tip.x},${head.tip.y} L ${head.left.x},${head.left.y} L ${back.x},${back.y} L ${head.right.x},${head.right.y} Z`;
+}

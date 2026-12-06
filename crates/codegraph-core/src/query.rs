@@ -378,6 +378,7 @@ pub const DEFAULT_IMPACT_RELATIONS: &[Relation] = &[
     Relation::Calls,
     Relation::Imports,
     Relation::References,
+    Relation::HasField,
     Relation::Implements,
     Relation::Inherits,
     Relation::Uses,
@@ -584,8 +585,8 @@ pub fn callees(graph: &Graph, target: &NodeId, options: &QueryOptions) -> Vec<Ca
     walk_calls(graph, target, options, Direction::Forward)
 }
 
-/// 反向影响面:沿 `calls`/`imports`/`references`/`implements`/`inherits`/`uses`/
-/// `contains` 反走,回答"改这里会波及谁"。
+/// 反向影响面:沿 `calls`/`imports`/`references`/`has_field`/`implements`/`inherits`/`uses`/
+/// 反走,回答"改这里会波及谁"。
 pub fn impact(
     graph: &Graph,
     target: &NodeId,
@@ -2015,5 +2016,41 @@ mod tests {
         );
         assert_eq!(hits[0].id, "src/query.rs::resolve");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn impact_walks_from_field_type_to_aggregate() {
+        let mut graph = Graph::new();
+        graph.add_node(node(
+            "src/lib.rs::Order",
+            "Order",
+            NodeKind::Struct,
+            "src/lib.rs",
+            1,
+        ));
+        graph.add_node(node(
+            "src/lib.rs::Item",
+            "Item",
+            NodeKind::Struct,
+            "src/lib.rs",
+            5,
+        ));
+        graph.add_edge(edge(
+            "src/lib.rs::Order",
+            "src/lib.rs::Item",
+            Relation::HasField,
+            2,
+        ));
+        let result = impact(
+            &graph,
+            &"src/lib.rs::Item".to_string(),
+            DEFAULT_IMPACT_RELATIONS,
+            &QueryOptions::default(),
+        );
+        assert!(
+            result.sites.iter().any(|site| {
+                site.id == "src/lib.rs::Order" && site.relation == Relation::HasField
+            })
+        );
     }
 }

@@ -19,6 +19,20 @@ describe("View Recipe URL 持久化", () => {
     recipe.hopsIn = 3;
     recipe.hopsOut = 2;
     recipe.pathDepth = 2;
+    recipe.flowGranularity = "file";
+    recipe.flowDepth = 7;
+    recipe.flowSteps = 200;
+    recipe.flowNodes = 100;
+    recipe.flowHideTests = false;
+    recipe.collapseSameLane = true;
+    recipe.collapseFanoutOver = 12;
+    recipe.flowMode = "topology";
+    recipe.domainScope = "crates/codegraph-core";
+    recipe.domainLimit = 120;
+    recipe.domainHideTests = false;
+    recipe.hideIsolated = false;
+    recipe.hideScaffolding = false;
+    recipe.includeSignatureRefs = true;
     const encoded = serializeRecipe(recipe);
     const decoded = parseRecipe(`#${encoded}`);
     expect(decoded).toEqual({
@@ -38,6 +52,12 @@ describe("View Recipe URL 持久化", () => {
     expect(decoded.hopsOut).toBe(3);
     expect(decoded.pathDepth).toBe(4);
     expect(decoded.filters.relations).toEqual(["calls"]);
+    expect(decoded.flowDepth).toBe(5);
+    expect(decoded.flowHideTests).toBe(true);
+    expect(decoded.domainLimit).toBe(36);
+    expect(decoded.hideScaffolding).toBe(true);
     expect(parseRecipe("").view).toBe("architecture");
+    expect(parseRecipe("v=flow").flowGranularity).toBe("group");
+    expect(parseRecipe("v=domain").domainScope).toBeNull();
   });
 });

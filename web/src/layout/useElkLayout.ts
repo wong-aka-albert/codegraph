@@ -3,7 +3,14 @@ import type { ElkNode } from "elkjs/lib/elk-api";
 import { LatestRequest } from "./race";
 import type { LayoutEdgeRoute, LayoutFailure, LayoutPosition, LayoutSuccess } from "./types";
 
+interface LayoutInput {
+  graph: ElkNode | null;
+  options: Record<string, string>;
+}
+
 interface LayoutState {
+  /** 结果对应的精确输入身份；新数据尚未完成布局时不能复用旧坐标。 */
+  input: LayoutInput | null;
   positions: Record<string, LayoutPosition>;
   edges: Record<string, LayoutEdgeRoute>;
   loading: boolean;
@@ -13,10 +20,12 @@ interface LayoutState {
 export function useElkLayout(
   graph: ElkNode | null,
   options: Record<string, string>,
-): LayoutState {
+): Omit<LayoutState, "input"> {
   const workerRef = useRef<Worker | null>(null);
   const latestRef = useRef(new LatestRequest());
+  const activeInputRef = useRef<LayoutInput | null>(null);
   const [state, setState] = useState<LayoutState>({
+    input: null,
     positions: {},
     edges: {},
     loading: graph !== null,
@@ -30,14 +39,26 @@ export function useElkLayout(
       const response = event.data;
       if (!latestRef.current.isLatest(response.requestId)) return;
       if ("error" in response) {
-        setState({ positions: {}, edges: {}, loading: false, error: response.error });
+        setState({ input: activeInputRef.current, positions: {}, edges: {}, loading: false, error: response.error });
       } else {
-        setState({ positions: response.positions, edges: response.edges, loading: false, error: null });
+        setState({
+          input: activeInputRef.current,
+          positions: response.positions,
+          edges: response.edges,
+          loading: false,
+          error: null,
+        });
       }
     };
     worker.onerror = (event) => {
       latestRef.current.invalidate();
-      setState({ positions: {}, edges: {}, loading: false, error: event.message });
+      setState({
+        input: activeInputRef.current,
+        positions: {},
+        edges: {},
+        loading: false,
+        error: event.message,
+      });
     };
     return () => {
       latestRef.current.invalidate();
@@ -47,14 +68,24 @@ export function useElkLayout(
   }, []);
 
   useEffect(() => {
+    const input = { graph, options };
+    activeInputRef.current = input;
     const requestId = latestRef.current.begin();
     if (!graph) {
-      setState({ positions: {}, edges: {}, loading: false, error: null });
+      setState({ input, positions: {}, edges: {}, loading: false, error: null });
       return;
     }
-    setState((previous) => ({ ...previous, loading: true, error: null }));
+    setState({ input: null, positions: {}, edges: {}, loading: true, error: null });
     workerRef.current?.postMessage({ requestId, graph, options });
   }, [graph, options]);
 
-  return state;
+  if (state.input?.graph === graph && state.input.options === options) {
+    return {
+      positions: state.positions,
+      edges: state.edges,
+      loading: state.loading,
+      error: state.error,
+    };
+  }
+  return { positions: {}, edges: {}, loading: graph !== null, error: null };
 }

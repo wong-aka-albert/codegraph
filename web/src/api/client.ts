@@ -6,8 +6,12 @@ import type {
   ButterflyView,
   ClientCapabilities,
   DataClient,
+  DomainModelView,
+  DomainParams,
   DsmParams,
   DsmView,
+  EntryFlowView,
+  FlowParams,
   GitDiff,
   ImpactOverlay,
   IndexStatus,
@@ -74,6 +78,14 @@ export class HttpBridgeClient implements DataClient {
     );
   }
 
+  flow(params: FlowParams): Promise<EntryFlowView> {
+    return this.request(`/api/view/flow?${queryString(params)}`);
+  }
+
+  domain(params: DomainParams): Promise<DomainModelView> {
+    return this.request(`/api/view/domain?${queryString(params)}`);
+  }
+
   contributing(src: string, dst: string, limit: number): Promise<{ links: import("./types").PathEdge[] }> {
     return this.request(`/api/view/contributing?${queryString({ src, dst, limit })}`);
   }
@@ -133,6 +145,8 @@ interface WasmEngine {
   status(): string;
   search(query: string, kind: string | undefined, limit: number): string;
   arch(options: string): string;
+  flow(entry: string | undefined, options: string): string;
+  domain(options: string): string;
   contributing(src: string, dst: string, limit: number): string;
   butterfly(target: string | undefined, options: string): string;
   path(from: string, to: string, depth: number, limit: number, relations: string): string;
@@ -199,6 +213,30 @@ export class WasmClient implements DataClient {
       expanded_containers: params.expanded,
       reduce: params.reduce,
       expand_cross_edges: params.expand_cross,
+    }))));
+  }
+
+  flow(params: FlowParams): Promise<EntryFlowView> {
+    return Promise.resolve(parse(this.engine.flow(params.entry ?? undefined, JSON.stringify({
+      filters: filtersOf(params),
+      lane_granularity: params.granularity,
+      max_depth: params.max_depth,
+      max_steps: params.max_steps,
+      max_nodes: params.max_nodes,
+      max_visited: params.max_visited,
+      collapse_same_lane: params.collapse_same_lane,
+      collapse_fanout_over: params.collapse_fanout_over,
+    }))));
+  }
+
+  domain(params: DomainParams): Promise<DomainModelView> {
+    return Promise.resolve(parse(this.engine.domain(JSON.stringify({
+      filters: filtersOf(params),
+      scope: params.scope,
+      limit: params.limit,
+      hide_isolated: params.hide_isolated,
+      hide_scaffolding: params.hide_scaffolding,
+      include_signature_refs: params.include_signature_refs,
     }))));
   }
 
@@ -289,6 +327,7 @@ export async function clientFromLocation(): Promise<DataClient> {
 export const DEFAULT_RELATIONS: Relation[] = [
   "calls",
   "references",
+  "has_field",
   "imports",
   "implements",
   "inherits",

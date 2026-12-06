@@ -1,0 +1,54 @@
+import { describe, expect, it } from "vitest";
+import type { DomainModelView, FlowStep } from "../api/types";
+import { domainActiveNodeCount } from "./DomainView";
+import {
+  SEQUENCE_ROW_HEIGHT,
+  SEQUENCE_SELF_LOOP_HEIGHT,
+  firstExpansionSteps,
+  flowStepLink,
+  sequenceLaneX,
+  sequenceRowY,
+  sequenceSelfSourceY,
+  sequenceWidth,
+} from "./flowShared";
+
+function step(step_index: number, edge_kind: FlowStep["edge_kind"] = "call"): FlowStep {
+  return {
+    step_index, call_order: String(step_index), depth: 1,
+    src: "src/a.rs::a", dst: "src/b.rs::b", src_lane: "group:a", dst_lane: "group:b",
+    cross_lane: true, edge_kind, confidence: "INFERRED", file: "src/a.rs", line: 17,
+  };
+}
+
+describe("执行流确定性布局与源码证据", () => {
+  it("步序严格映射到等距行，泳道位置不依赖 ELK", () => {
+    expect(sequenceRowY(0)).toBe(28);
+    expect(sequenceRowY(399) - sequenceRowY(398)).toBe(SEQUENCE_ROW_HEIGHT);
+    expect(sequenceLaneX(1)).toBeGreaterThan(sequenceLaneX(0));
+    expect(sequenceWidth(20)).toBeGreaterThan(sequenceWidth(1));
+  });
+
+  it("同泳道回环、源码信息和下一条标题各占独立空间", () => {
+    const loopBottom = sequenceRowY(0) + SEQUENCE_SELF_LOOP_HEIGHT;
+    const sourceBaseline = sequenceSelfSourceY(0);
+    const nextLabelBaseline = sequenceRowY(1) - 10;
+    expect(sourceBaseline - loopBottom).toBeGreaterThanOrEqual(20);
+    expect(nextLabelBaseline - sourceBaseline).toBeGreaterThanOrEqual(24);
+  });
+
+  it("Revisit 指向首次展开步骤，点击证据保留真实调用位置", () => {
+    const steps = [step(1), step(2, "revisit")];
+    expect(firstExpansionSteps(steps).get("src/b.rs::b")).toBe(1);
+    expect(flowStepLink(steps[1]!)).toMatchObject({
+      relation: "calls", confidence: "INFERRED", file: "src/a.rs", line: 17,
+    });
+  });
+
+  it("领域护栏同时计算类型卡片与复合容器", () => {
+    const data: Pick<DomainModelView, "nodes" | "containers"> = {
+      nodes: Array.from({ length: 200 }, (_, index) => ({ id: String(index) })) as DomainModelView["nodes"],
+      containers: Array.from({ length: 51 }, (_, index) => ({ id: String(index) })) as DomainModelView["containers"],
+    };
+    expect(domainActiveNodeCount(data)).toBe(251);
+  });
+});

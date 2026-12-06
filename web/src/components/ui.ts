@@ -156,6 +156,7 @@ export function relationPresentation(relation: PathEdge["relation"]): {
     case "calls": return { action: "调用", sourceRole: "调用方", targetRole: "被调用方" };
     case "imports": return { action: "导入", sourceRole: "导入方", targetRole: "被导入模块" };
     case "references": return { action: "引用", sourceRole: "引用方", targetRole: "被引用符号" };
+    case "has_field": return { action: "字段组合", sourceRole: "拥有方", targetRole: "字段类型" };
     case "implements": return { action: "实现", sourceRole: "实现方", targetRole: "被实现接口" };
     case "inherits": return { action: "继承", sourceRole: "继承方", targetRole: "被继承类型" };
     case "contains": return { action: "包含", sourceRole: "容器", targetRole: "包含项" };

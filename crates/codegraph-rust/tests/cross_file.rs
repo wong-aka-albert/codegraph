@@ -148,6 +148,29 @@ fn cross_file_type_reference_is_inferred() {
 }
 
 #[test]
+fn cross_file_field_type_is_inferred_as_has_field() {
+    let (graph, _) = index(&[
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/a.rs", "pub struct Item;\n"),
+        (
+            "src/b.rs",
+            "use crate::a::Item;\npub struct Order { pub items: Vec<Arc<Item>> }\n",
+        ),
+    ]);
+    let fields: Vec<String> = graph
+        .out_edges("src/b.rs::Order")
+        .filter(|edge| edge.relation == Relation::HasField)
+        .map(|edge| edge.dst.clone())
+        .collect();
+    assert_eq!(fields, ["src/a.rs::Item"]);
+    assert!(
+        graph
+            .out_edges("src/b.rs::Order")
+            .all(|edge| edge.relation != Relation::References)
+    );
+}
+
+#[test]
 fn method_calls_are_not_inferred_across_files() {
     let (graph, _) = index(&[
         ("src/lib.rs", "pub mod a;\npub mod b;\n"),

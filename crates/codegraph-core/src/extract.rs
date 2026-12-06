@@ -173,7 +173,7 @@ pub struct FileFragment {
 pub struct UnresolvedRef {
     /// 引用方节点 ID(调用者/引用者/实现者);必须是图中已有的节点。
     pub src: NodeId,
-    /// 关系种类;链接阶段只会输出 `calls`/`references`/`implements`/`inherits`。
+    /// 关系种类;链接阶段只会输出 `calls`/`references`/`has_field`/`implements`/`inherits`。
     pub relation: Relation,
     /// 目标名字(路径最后一段),例如 `run`。
     pub name: String,

@@ -10,7 +10,9 @@ use crate::graph::{Confidence, Edge, Graph, Node, Relation};
 
 mod arch;
 mod butterfly;
+mod domain;
 mod dsm;
+mod flow;
 mod overlay;
 mod topology;
 mod treemap;
@@ -20,7 +22,15 @@ pub use arch::{
     contributing_links, contributing_links_for_endpoints,
 };
 pub use butterfly::{ButterflyOptions, ButterflyView, butterfly_view};
+pub use domain::{
+    DomainContainer, DomainEdge, DomainEdgeKind, DomainModelView, DomainOptions, DomainRole,
+    DomainTypeNode, domain_model_view,
+};
 pub use dsm::{DsmCell, DsmCycleBlock, DsmGranularity, DsmItem, DsmOptions, DsmView, dsm_view};
+pub use flow::{
+    EntryCandidate, EntryFlowView, EntryKind, FlowEdgeKind, FlowLane, FlowLaneGranularity,
+    FlowNode, FlowOptions, FlowStep, discover_entry_points, entry_flow_view,
+};
 pub use overlay::{
     AuditOverlay, AuditSymbol, ImpactNode, ImpactOverlay, audit_overlay, impact_overlay,
 };
@@ -46,6 +56,7 @@ impl Default for FilterOptions {
             relations: vec![
                 Relation::Calls,
                 Relation::References,
+                Relation::HasField,
                 Relation::Imports,
                 Relation::Implements,
                 Relation::Inherits,
@@ -74,6 +85,10 @@ pub enum ViewKind {
     /// 分层架构。
     #[default]
     Architecture,
+    /// 业务入口执行流。
+    Flow,
+    /// 全局领域类型与关系。
+    Domain,
     /// 焦点蝴蝶流。
     Butterfly,
     /// 两点路径。
@@ -85,7 +100,7 @@ pub enum ViewKind {
 }
 
 /// 可复制到 URL 或 MCP Apps 的语义视图配方。
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewRecipe {
     /// 当前视图。
@@ -104,12 +119,45 @@ pub struct ViewRecipe {
     pub reduce: bool,
     /// 是否展开跨容器文件级细线。
     pub expand_cross_edges: bool,
+    /// 执行流泳道粒度。
+    pub flow_granularity: FlowLaneGranularity,
+    /// 执行流最大调用深度。
+    pub flow_depth: usize,
+    /// 是否折叠同泳道内部辅助调用。
+    pub collapse_same_lane: bool,
+    /// 领域模型作用域。
+    pub domain_scope: Option<String>,
+    /// 是否隐藏领域脚手架类型。
+    pub hide_scaffolding: bool,
     /// 是否只显示类型/trait 模型。
     pub type_model_only: bool,
     /// Audit Lens 开关。
     pub audit: bool,
     /// Blast Radius 开关。
     pub impact: bool,
+}
+
+impl Default for ViewRecipe {
+    fn default() -> Self {
+        Self {
+            view: ViewKind::Architecture,
+            focus: None,
+            from: None,
+            to: None,
+            expanded_containers: Vec::new(),
+            filters: FilterOptions::default(),
+            reduce: false,
+            expand_cross_edges: false,
+            flow_granularity: FlowLaneGranularity::Group,
+            flow_depth: 5,
+            collapse_same_lane: false,
+            domain_scope: None,
+            hide_scaffolding: true,
+            type_model_only: false,
+            audit: false,
+            impact: false,
+        }
+    }
 }
 
 impl ViewRecipe {

@@ -1,0 +1,243 @@
+import { useMemo } from "react";
+import { Background, Controls, Handle, Position, ReactFlow, type Edge, type Node, type NodeProps } from "@xyflow/react";
+import { domainParams } from "../api/params";
+import type {
+  DataClient,
+  DomainContainer,
+  DomainEdge,
+  DomainEdgeKind,
+  DomainModelView,
+  DomainRole,
+  DomainTypeNode,
+  PathEdge,
+} from "../api/types";
+import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
+import type { InspectorNode } from "../components/ui";
+import { kindIcon, shortPath } from "../components/ui";
+import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
+import { useData } from "../hooks/useData";
+import { BUSINESS_LAYOUT_OPTIONS, domainLayoutGraph, isCompactDomainOverview } from "../layout/businessGraph";
+import { useElkLayout } from "../layout/useElkLayout";
+import type { ViewRecipe } from "../state/recipe";
+
+const DOMAIN_NODE_BUDGET = 250;
+
+type ContainerNode = Node<{ container: DomainContainer } & Record<string, unknown>, "domainContainer">;
+type TypeCardNode = Node<{ domain: DomainTypeNode; compact?: boolean } & Record<string, unknown>, "domainType">;
+type GraphNode = Node<Record<string, unknown>>;
+type DomainFlowEdge = Edge<RoutedEdgeData>;
+
+export function domainRoleLabel(role: DomainRole): string {
+  switch (role) {
+    case "port": return "PORT";
+    case "adapter": return "ADAPTER";
+    case "state_enum": return "STATE ENUM";
+    case "alias": return "ALIAS";
+    case "entity": return "ENTITY";
+  }
+}
+
+export function domainActiveNodeCount(data: Pick<DomainModelView, "nodes" | "containers">): number {
+  return data.nodes.length + data.containers.length;
+}
+
+function ContainerCard({ data }: NodeProps<ContainerNode>) {
+  return (
+    <div className="business-container domain-container-card">
+      <strong>{data.container.label}</strong>
+      <span>{data.container.type_count} 类型</span>
+      <small title={data.container.path}>{shortPath(data.container.path, 38)}</small>
+    </div>
+  );
+}
+
+function TypeCard({ data, selected }: NodeProps<TypeCardNode>) {
+  const node = data.domain;
+  return (
+    <div className={`symbol-card domain-type-card role-${node.role} ${node.is_external_to_scope ? "external-scope" : ""} ${selected ? "selected" : ""}`}>
+      <Handle type="target" position={Position.Left} />
+      <div className="card-kicker"><span>{kindIcon(node.kind)} {node.kind}</span><span className={`domain-role role-${node.role}`}>{domainRoleLabel(node.role)}</span></div>
+      <div className="symbol-title"><strong title={node.label}>{node.label}</strong>{node.is_external_to_scope && <span className="kind-badge">外部</span>}</div>
+      <div className="card-path" title={`${node.file}:${node.line}`}>{shortPath(node.file, 38)}:{node.line}</div>
+      <div className="card-metrics tabular"><span>字段 {node.field_out_count}</span><span>实现 {node.impl_count}</span><span>方法 {node.method_count}</span><span>↓{node.in_degree} ↑{node.out_degree}</span></div>
+      {!data.compact && node.sample_methods.length > 0 && (
+        <ul className="domain-methods">
+          {node.sample_methods.map((method, index) => <li key={`${index}-${method}`} title={method}>{method}</li>)}
+        </ul>
+      )}
+      <Handle type="source" position={Position.Right} />
+    </div>
+  );
+}
+
+const nodeTypes = { domainContainer: ContainerCard, domainType: TypeCard };
+const edgeTypes = { elk: ElkOrthogonalEdge };
+
+function edgeVisual(kind: DomainEdgeKind): {
+  stroke: string;
+  strokeDasharray?: string;
+  arrow: "filled" | "hollow" | "diamond";
+} {
+  switch (kind) {
+    case "has_field": return { stroke: "#2563eb", arrow: "diamond" };
+    case "implements": return { stroke: "#7c3aed", strokeDasharray: "7 5", arrow: "hollow" };
+    case "inherits": return { stroke: "#4f46e5", arrow: "hollow" };
+    case "references": return { stroke: "#94a3b8", strokeDasharray: "2 5", arrow: "filled" };
+  }
+}
+
+function inspectorFromDomain(node: DomainTypeNode): InspectorNode {
+  return {
+    id: node.id,
+    label: node.label,
+    kind: node.kind,
+    file: node.file,
+    line: node.line,
+    end_line: node.end_line,
+    ...(node.signature ? { signature: node.signature } : {}),
+    in_degree: node.in_degree,
+    out_degree: node.out_degree,
+  };
+}
+
+interface Props {
+  client: DataClient;
+  recipe: ViewRecipe;
+  onRecipe(recipe: ViewRecipe): void;
+  onNode(node: InspectorNode): void;
+  onEdge(title: string, links: PathEdge[]): void;
+}
+
+export function DomainView({ client, recipe, onRecipe, onNode, onEdge }: Props) {
+  const params = useMemo(() => domainParams(recipe), [recipe]);
+  const query = useData(() => client.domain(params), [client, params]);
+  const data = query.data;
+  const overBudget = data ? domainActiveNodeCount(data) > DOMAIN_NODE_BUDGET : false;
+  const graph = useMemo(
+    () => data && !overBudget && data.nodes.length > 0 ? domainLayoutGraph(data) : null,
+    [data, overBudget],
+  );
+  const layout = useElkLayout(graph, BUSINESS_LAYOUT_OPTIONS);
+
+  const compact = data ? isCompactDomainOverview(data) : false;
+  const baseNodes = useMemo<GraphNode[]>(() => {
+    if (!data || overBudget) return [];
+    const result: GraphNode[] = [];
+    for (const container of data.containers) {
+      const position = layout.positions[container.id];
+      if (!position) continue;
+      result.push({
+        id: container.id,
+        type: "domainContainer",
+        position: { x: position.x, y: position.y },
+        width: position.width,
+        height: position.height,
+        zIndex: 0,
+        data: { container },
+      });
+    }
+    for (const domain of data.nodes) {
+      const position = layout.positions[domain.id];
+      if (!position) continue;
+      result.push({
+        id: domain.id,
+        type: "domainType",
+        position: { x: position.x, y: position.y },
+        width: position.width,
+        height: position.height,
+        parentId: domain.container_id,
+        extent: "parent",
+        zIndex: 1,
+        data: { domain, compact },
+      });
+    }
+    return result;
+  }, [compact, data, layout.positions, overBudget]);
+  const baseEdges = useMemo<DomainFlowEdge[]>(() => {
+    if (!data || overBudget) return [];
+    return data.edges.map((domain, index) => {
+      const id = `e${index}`;
+      const route = layout.edges[id];
+      const { arrow, ...visual } = edgeVisual(domain.kind);
+      return {
+        id,
+        type: "elk",
+        source: domain.src,
+        target: domain.dst,
+        data: { ...domain, ...(route ? { route } : {}), arrow },
+        label: `${domain.kind} ×${domain.count}`,
+        className: `domain-edge domain-${domain.kind}`,
+        style: {
+          ...visual,
+          strokeWidth: domain.kind === "references" ? 1 : Math.min(3.6, 1.4 + domain.count * 0.2),
+          opacity: domain.confidence === "INFERRED" ? 0.72 : 1,
+        },
+      };
+    });
+  }, [data, layout.edges, overBudget]);
+  const interaction = useInteractiveGraph(baseNodes, baseEdges);
+
+  if (query.error) return <div className="view-message error">领域模型查询失败：{query.error}</div>;
+  if (!data || query.loading) return <div className="view-message"><span className="spinner" />正在聚合领域类型与结构关系…</div>;
+
+  return (
+    <div className="domain-view">
+      <div className="business-toolbar domain-toolbar">
+        <div className="business-focus"><span>DOMAIN MODEL</span><strong>{data.scope ?? "全仓核心"}</strong></div>
+        <span className="tabular">{data.nodes.length}/{data.total_type_count} 类型 · {data.edges.length} 关系</span>
+        {data.isolated_types.length > 0 && <button className="type-lens-toggle" onClick={() => onRecipe({ ...recipe, hideIsolated: false })}>恢复 {data.isolated_types.length} 孤立</button>}
+        <button className={`type-lens-toggle ${recipe.includeSignatureRefs ? "active" : ""}`} onClick={() => onRecipe({ ...recipe, includeSignatureRefs: !recipe.includeSignatureRefs })}>签名引用</button>
+        <button className="layout-reset" disabled={!interaction.canReset} onClick={interaction.resetLayout}>重置</button>
+        {data.truncated && <span className="warning" title="按领域中心度截取前 N 个类型">Top {recipe.domainLimit}</span>}
+      </div>
+      {data.fallback_from_references && (
+        <div className="domain-fallback" role="status">当前索引未包含 has_field，正在以类型间 references 降级展示。请重新索引以区分字段组合与签名引用。</div>
+      )}
+      <div className="domain-legend"><span className="has-field">◆ has_field 组合</span><span className="implements">△ implements 实现</span><span className="inherits">△ inherits 继承</span><span className="references">⋯ references 签名引用</span></div>
+      <div className="domain-canvas">
+        {overBudget ? (
+          <div className="view-message error">活跃节点 {domainActiveNodeCount(data)} 超过 {DOMAIN_NODE_BUDGET} 护栏；请缩小 scope 或保持降噪。</div>
+        ) : data.nodes.length === 0 ? (
+          <div className="view-message">当前作用域与过滤条件下没有领域类型；可在左侧恢复孤立类型或关闭脚手架过滤。</div>
+        ) : layout.loading ? (
+          <div className="view-message"><span className="spinner" />正在布局领域复合容器…</div>
+        ) : layout.error ? (
+          <div className="view-message error">ELK 布局失败：{layout.error}</div>
+        ) : (
+          <ReactFlow
+            nodes={interaction.nodes}
+            edges={interaction.edges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            onNodesChange={interaction.onNodesChange}
+            elevateNodesOnSelect={false}
+            fitView
+            fitViewOptions={{ padding: 0.08, minZoom: 0.22, maxZoom: 1 }}
+            minZoom={0.08}
+            maxZoom={1.8}
+            nodesDraggable
+            nodesConnectable={false}
+            onPaneClick={interaction.clearSelection}
+            onNodeClick={(_, node) => {
+              interaction.selectNode(node.id);
+              const domain = (node.data as { domain?: DomainTypeNode }).domain;
+              if (domain) onNode(inspectorFromDomain(domain));
+            }}
+            onNodeMouseEnter={(_, node) => interaction.hoverNode(node.id)}
+            onNodeMouseLeave={() => interaction.hoverNode(null)}
+            onEdgeMouseEnter={(_, edge) => interaction.hoverEdge(edge.id)}
+            onEdgeMouseLeave={() => interaction.hoverEdge(null)}
+            onEdgeClick={(_, edge) => {
+              interaction.selectEdge(edge.id);
+              const domain = edge.data as (DomainEdge & RoutedEdgeData) | undefined;
+              if (domain) onEdge(`领域关系 · ${domain.kind} · ${domain.src} → ${domain.dst}`, domain.sample_locations);
+            }}
+          >
+            <Background gap={24} size={1} color="var(--grid-dot)" />
+            <Controls showInteractive={false} />
+          </ReactFlow>
+        )}
+      </div>
+    </div>
+  );
+}
