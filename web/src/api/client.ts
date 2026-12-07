@@ -32,6 +32,7 @@ import type {
   PathSubgraph,
   ReflexionParams,
   ReflexionResponse,
+  ReflexionView,
   Relation,
   SourceResponse,
   SymbolHit,
@@ -416,6 +417,15 @@ export function dataModelFromWasm(engine: DataModelEngine, params: DataModelPara
   return parse<DataModelView>(engine.data_model(JSON.stringify(dataModelOptions(params))));
 }
 
+/** 离线反射：把宿主给的 ArchSpec JSON 与参数交给引擎，返回 `ReflexionView`。 */
+export function reflexionFromWasm(
+  engine: WasmEngine,
+  specJson: string,
+  params: ReflexionParams,
+): ReflexionView {
+  return parse<ReflexionView>(engine.reflexion(specJson, JSON.stringify(reflexionOptions(params))));
+}
+
 /** 离线导出：把 `ExportParams` 原样交给引擎，再解析回 `ExportDocument`。 */
 export function exportFromWasm(engine: WasmEngine, params: ExportParams): ExportDocument {
   return parse<ExportDocument>(engine.export_diagram(JSON.stringify(params)));
@@ -458,6 +468,8 @@ export interface WasmLoadOptions {
   manifestUrl?: string | undefined;
   wasmJsUrl?: string | undefined;
   wasmUrl?: string | undefined;
+  /** 宿主解析好的 `ArchSpec` JSON（离线反射用）；缺省表示没有规则文件。 */
+  archSpec?: string | null;
 }
 
 function parse<T>(text: string): T {
@@ -468,7 +480,11 @@ export class WasmClient implements DataClient {
   readonly mode = "wasm" as const;
   readonly capabilities: ClientCapabilities = { source: false, gitDiff: false };
 
-  private constructor(private readonly engine: WasmEngine) {}
+  private constructor(
+    private readonly engine: WasmEngine,
+    /** 宿主提供的 `ArchSpec` JSON；null 表示离线模式没有规则文件。 */
+    private readonly archSpec: string | null = null,
+  ) {}
 
   static async load(options: WasmLoadOptions = {}): Promise<WasmClient> {
     const graphUrl = options.graphUrl ?? "/graph.json";
@@ -487,7 +503,7 @@ export class WasmClient implements DataClient {
     const engine = manifest === undefined
       ? new module.VizEngine(graph)
       : new module.VizEngine(graph, manifest);
-    return new WasmClient(engine);
+    return new WasmClient(engine, options.archSpec ?? null);
   }
 
   status(): Promise<IndexStatus> {
@@ -583,16 +599,27 @@ export class WasmClient implements DataClient {
    * 离线 WASM 模式没有工作区文件访问，也没有 `toml` 依赖：
    * 这里返回明确状态而不是伪造/空视图，UI 据此提示改用 Bridge 模式。
    */
-  reflexion(_params: ReflexionParams): Promise<ReflexionResponse> {
-    return Promise.resolve({
-      configured: false,
-      config_path: "codegraph.arch.toml",
-      view: null,
+  async reflexion(params: ReflexionParams, specJson?: string): Promise<ReflexionResponse> {
+    const spec = specJson ?? this.archSpec;
+    if (spec === null) {
+      return {
+        configured: false,
+        config_path: "codegraph.arch.toml",
+        view: null,
+        error: null,
+        hints: [
+          "离线模式没有工作区文件：把 ArchSpec 传进来（?archspec=<url> 或在上方粘贴 codegraph.arch.toml）后即可反射。",
+        ],
+      };
+    }
+    // 引擎抛错要变成 rejected promise:`useData` 才能落到错误分支,而不是把渲染打崩。
+    return {
+      configured: true,
+      config_path: specJson === undefined ? "archspec.json" : "粘贴的 codegraph.arch.toml",
+      view: reflexionFromWasm(this.engine, spec, params),
       error: null,
-      hints: [
-        "离线 WASM 模式不读取工作区文件，也不内置 TOML 解析；逻辑反射请在 Bridge 模式（codegraph viz）下使用。",
-      ],
-    });
+      hints: [],
+    };
   }
 
   events(params: EventsParams): Promise<EventsView> {
@@ -603,8 +630,8 @@ export class WasmClient implements DataClient {
    * 离线导出：纯内存算完直接返回 DSL 文本，不需要 Bridge。
    * 唯一缺口是 `reflexion`——它要宿主解析好的 `codegraph.arch.toml`，WASM 里没有 TOML 解析。
    */
-  exportDiagram(params: ExportParams): Promise<ExportDocument> {
-    return Promise.resolve(exportFromWasm(this.engine, params));
+  async exportDiagram(params: ExportParams): Promise<ExportDocument> {
+    return exportFromWasm(this.engine, params);
   }
 
   archDraft(_params: ClusterParams): Promise<ArchDraft> {
@@ -653,9 +680,18 @@ function filtersOf(params: ViewFilters): ViewFilters {
 export async function clientFromLocation(): Promise<DataClient> {
   const params = new URLSearchParams(window.location.search);
   if (params.get("mode") !== "wasm") return new HttpBridgeClient();
+  // `?archspec=<url>`:宿主用 `codegraph arch spec --out archspec.json` 导出的 ArchSpec JSON。
+  const archSpecUrl = params.get("archspec");
+  let archSpec: string | null = null;
+  if (archSpecUrl) {
+    const response = await fetch(archSpecUrl);
+    if (!response.ok) throw new Error(`读取 ArchSpec 失败:${archSpecUrl} (${response.status})`);
+    archSpec = await response.text();
+  }
   return WasmClient.load({
     graphUrl: params.get("graph") ?? undefined,
     manifestUrl: params.get("manifest") ?? undefined,
+    archSpec,
   });
 }
 

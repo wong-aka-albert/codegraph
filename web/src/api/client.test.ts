@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ContractParams, ContractsView, DataModelParams, DataModelView } from "./types";
+import type {
+  ContractParams,
+  ContractsView,
+  DataModelParams,
+  DataModelView,
+  ReflexionParams,
+} from "./types";
 import {
   HttpBridgeClient,
   contractOptions,
@@ -9,6 +15,8 @@ import {
   dataModelQuery,
   exportFromWasm,
   exportQuery,
+  reflexionFromWasm,
+  reflexionOptions,
 } from "./client";
 
 const view: ContractsView = {
@@ -429,5 +437,39 @@ describe("导出参数与离线导出", () => {
     } as unknown as Parameters<typeof exportFromWasm>[0];
     expect(() => exportFromWasm(engine, { view: "reflexion", format: "mermaid" }))
       .toThrow(/arch\.toml/);
+  });
+});
+
+describe("离线逻辑反射", () => {
+  const params: ReflexionParams = {
+    hide_tests: true,
+    extracted_only: false,
+    relations: ["imports", "calls"],
+    scope: "core",
+    violations_only: true,
+    limit: 120,
+  };
+
+  it("ArchSpec JSON 与选项原样交给引擎", () => {
+    const calls: Array<{ spec: string; options: string }> = [];
+    const engine = {
+      reflexion(spec: string, options: string) {
+        calls.push({ spec, options });
+        return JSON.stringify({ modules: [], edges: [], absent_rules: [], unmapped_files: [], summary: {}, warnings: [], truncated: false });
+      },
+    } as unknown as Parameters<typeof reflexionFromWasm>[0];
+    const spec = JSON.stringify({ version: 1, mode: "allowlist", modules: [], allow: [], forbid: [] });
+    const view = reflexionFromWasm(engine, spec, params);
+    expect(view.modules).toEqual([]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.spec).toBe(spec);
+    expect(JSON.parse(calls[0]!.options)).toEqual(reflexionOptions(params));
+    // 选项结构逐字段对齐 core ReflexionOptions。
+    expect(Object.keys(JSON.parse(calls[0]!.options) as object).sort()).toEqual([
+      "filters",
+      "limit",
+      "scope",
+      "violations_only",
+    ]);
   });
 });

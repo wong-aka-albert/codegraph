@@ -987,8 +987,11 @@ export interface DataClient {
   dataModel(params: DataModelParams): Promise<DataModelView>;
   /** 业务域聚类（确定性 Leiden）；HTTP 与 WASM 同口径。 */
   cluster(params: ClusterParams): Promise<ClusterView>;
-  /** 四态逻辑反射；规则文件由宿主读取，缺配置返回 `configured: false`。 */
-  reflexion(params: ReflexionParams): Promise<ReflexionResponse>;
+  /**
+   * 四态逻辑反射。Bridge 读工作区根的 `codegraph.arch.toml`；离线 WASM 没有文件系统，
+   * 由宿主/页面把 `ArchSpec` JSON（`specJson`）传进来，缺省才返回 `configured: false`。
+   */
+  reflexion(params: ReflexionParams, specJson?: string): Promise<ReflexionResponse>;
   /** `codegraph.arch.toml` 草案（只读，不写磁盘）。 */
   archDraft(params: ClusterParams): Promise<ArchDraft>;
   /** 异步事件流：发布方 → 通道 → 消费方三段投影；HTTP 与 WASM 同口径。 */

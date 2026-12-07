@@ -379,6 +379,85 @@ enum ArchCommand {
         #[arg(long)]
         stdout: bool,
     },
+    /// 把规则文件解析成 ArchSpec JSON(离线 WASM 工作台用 `?archspec=` 加载)。
+    Spec {
+        /// 规则文件(缺省在工作区根查找 codegraph.arch.toml)。
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+        /// 查找规则文件的工作区根。
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// 输出文件(缺省打印到 stdout)。
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+/// 解析规则文件并输出 ArchSpec JSON。
+///
+/// TOML 只在宿主层解析;离线 WASM 工作台拿这份 JSON 调 `VizEngine::reflexion`。
+fn arch_spec(
+    config: &Option<PathBuf>,
+    root: &std::path::Path,
+    out: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = match config {
+        Some(path) => path.clone(),
+        None => find_arch_spec(root).ok_or_else(|| {
+            format!(
+                "没找到 {ARCH_SPEC_FILE}(在 {} 下);用 --config <file> 指定",
+                display_path(root)
+            )
+        })?,
+    };
+    let spec = load_arch_spec(&path)?;
+    // `ArchSpec` 只实现 Deserialize(输入型),这里按 WASM 绑定需要的字段显式序列化。
+    let modules: Vec<serde_json::Value> = spec
+        .modules
+        .iter()
+        .map(|module| {
+            serde_json::json!({
+                "id": module.id,
+                "label": module.label,
+                "include": module.include,
+                "exclude": module.exclude,
+            })
+        })
+        .collect();
+    let rules = |rules: &[codegraph_core::ArchRule]| -> Vec<serde_json::Value> {
+        rules
+            .iter()
+            .map(|rule| {
+                serde_json::json!({
+                    "from": rule.from,
+                    "to": rule.to,
+                    "relations": rule.relations,
+                    "reason": rule.reason,
+                })
+            })
+            .collect()
+    };
+    let json = serde_json::to_string_pretty(&serde_json::json!({
+        "version": spec.version,
+        "mode": if matches!(spec.mode, codegraph_core::ArchMode::Denylist) { "denylist" } else { "allowlist" },
+        "modules": modules,
+        "allow": rules(&spec.allow),
+        "forbid": rules(&spec.forbid),
+    }))?;
+    match out {
+        Some(path) => {
+            std::fs::write(path, json.as_bytes())?;
+            println!(
+                "已写出 ArchSpec JSON → {}({} 模块 / {} allow / {} forbid)",
+                display_path(path),
+                spec.modules.len(),
+                spec.allow.len(),
+                spec.forbid.len()
+            );
+        }
+        None => println!("{json}"),
+    }
+    Ok(())
 }
 
 /// `codegraph arch` 入口。
@@ -390,6 +469,7 @@ fn arch(command: ArchCommand) -> Result<(), Box<dyn std::error::Error>> {
             fail_on_unmapped,
             json,
         } => arch_check(&graph, config.as_deref(), fail_on_unmapped, json),
+        ArchCommand::Spec { config, root, out } => arch_spec(&config, &root, out.as_deref()),
         ArchCommand::Init {
             graph,
             out,

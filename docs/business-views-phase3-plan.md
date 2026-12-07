@@ -161,7 +161,7 @@ reason = "codegraph-core 不得依赖任何宿主、语言解析器或制品提�
   - `codegraph arch init [--out codegraph.arch.toml] [--resolution 1.0]`：导出推荐规则草案。
 - **Bridge / WASM / MCP**：
   - Bridge：`GET /api/view/cluster?resolution=1.0&hide_isolated=1`、`GET /api/view/reflexion`（由 `codegraph-viz-server` 在工作区根读取 `codegraph.arch.toml` 传入 core，只读且若无文件返回明确状态而非 500）；
-  - WASM：`VizEngine::cluster(options_json)`、`VizEngine::reflexion(spec_json, options_json)`（WASM 无磁盘访问，由宿主或前端粘贴 `codegraph.arch.toml` 文本）；
+  - WASM：`VizEngine::cluster(options_json)`、`VizEngine::reflexion(spec_json, options_json)`（WASM 无磁盘访问，由宿主 `codegraph arch spec --out archspec.json` 提供 JSON，或前端粘贴 `codegraph.arch.toml` 文本后由 TS 侧子集解析转成 JSON）；
   - MCP **#17 `query_architecture_check`**：支持 `mode: "cluster" | "reflexion"`、`resolution`、`violations_only`、`limit`，返回汇总统计、违规边明细（含 `file:line`、`reason`）及错位文件清单。
 
 ---

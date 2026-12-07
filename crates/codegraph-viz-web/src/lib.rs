@@ -13,12 +13,13 @@
 use std::path::Path;
 
 use codegraph_core::{
-    ClusterOptions, ContractOptions, DataModelOptions, DomainOptions, EventsOptions, ExportFormat,
-    ExportRequest, ExportView, ExportViewOptions, FlowOptions, Graph, GraphFile, IndexManifest,
-    IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery, architecture_view, audit_overlay,
-    butterfly_view, cluster_view, contracts_view, contributing_links_for_endpoints,
-    data_model_view, domain_model_view, dsm_view, entry_flow_view, events_view, export_view,
-    impact_overlay, resolve_target, search, symbol_context, trace_paths, treemap_view,
+    ArchSpec, ClusterOptions, ContractOptions, DataModelOptions, DomainOptions, EventsOptions,
+    ExportFormat, ExportRequest, ExportView, ExportViewOptions, FlowOptions, Graph, GraphFile,
+    IndexManifest, IndexStatus, NodeKind, QueryOptions, ReflexionOptions, Relation, SymbolQuery,
+    architecture_view, audit_overlay, butterfly_view, cluster_view, contracts_view,
+    contributing_links_for_endpoints, data_model_view, domain_model_view, dsm_view,
+    entry_flow_view, events_view, export_view, impact_overlay, reflexion_view, resolve_target,
+    search, symbol_context, trace_paths, treemap_view,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
@@ -202,6 +203,13 @@ impl VizEngine {
             &self.graph_file,
             &parse_or_default(options_json)?,
         ))
+    }
+
+    /// 四态逻辑反射:第一个参数是宿主解析好的 `ArchSpec` JSON(TOML 解析留在宿主层)。
+    pub fn reflexion(&self, spec_json: &str, options_json: &str) -> Result<String, JsValue> {
+        let spec: ArchSpec = serde_json::from_str(spec_json).map_err(js_error)?;
+        let options: ReflexionOptions = parse_or_default(options_json)?;
+        to_json(reflexion_view(&self.graph, &spec, &options))
     }
 
     /// 导出:Mermaid / D2 / LikeC4。
@@ -715,6 +723,53 @@ mod tests {
             engine.data_model(options).unwrap(),
             serde_json::to_string(&direct).unwrap()
         );
+    }
+
+    #[test]
+    fn reflexion_takes_host_parsed_spec_and_reports_four_states() {
+        use codegraph_core::{Confidence, Edge, Node};
+
+        let mut graph = Graph::new();
+        for (id, file, line) in [
+            ("a/src/lib.rs::run", "a/src/lib.rs", 3),
+            ("b/src/lib.rs::call", "b/src/lib.rs", 7),
+        ] {
+            graph.add_node(Node::file(file));
+            graph.add_node(Node {
+                id: id.into(),
+                label: id.rsplit("::").next().unwrap_or(id).into(),
+                kind: NodeKind::Function,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: None,
+                language: Some("rust".into()),
+            });
+        }
+        graph.add_edge(Edge {
+            src: "a/src/lib.rs::run".into(),
+            dst: "b/src/lib.rs::call".into(),
+            relation: Relation::Calls,
+            confidence: Confidence::Extracted,
+            file: Some("a/src/lib.rs".into()),
+            line: 4,
+        });
+        let file = GraphFile::from_graph(&graph, "");
+        let engine = VizEngine::new(&serde_json::to_string(&file).unwrap(), None).unwrap();
+
+        // 宿主给的 ArchSpec:allowlist 下 a → b 没被允许,应判违规。
+        let spec = r#"{"version":1,"mode":"allowlist","modules":[
+            {"id":"a","label":"A","include":["a/**"],"exclude":[]},
+            {"id":"b","label":"B","include":["b/**"],"exclude":[]}
+        ],"allow":[],"forbid":[]}"#;
+        let view: serde_json::Value =
+            serde_json::from_str(&engine.reflexion(spec, "").unwrap()).unwrap();
+        assert_eq!(view["summary"]["divergent_count"], 1);
+        assert_eq!(view["edges"][0]["state"], "divergent");
+        assert_eq!(view["modules"].as_array().map(Vec::len), Some(2));
+
+        // 非法 spec JSON 是错误,不静默当成空规则。
+        assert!(serde_json::from_str::<serde_json::Value>("{").is_err());
     }
 
     #[test]

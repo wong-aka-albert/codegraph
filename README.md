@@ -26,6 +26,7 @@ codegraph impact <target> --depth 2
 codegraph verify
 codegraph arch check                               # codegraph.arch.toml 四态校验(违规非零退出)
 codegraph arch init --stdout                       # 聚类草案
+codegraph arch spec --out archspec.json            # ArchSpec JSON(离线 WASM 反射用)
 codegraph export --view architecture --format mermaid
 codegraph export --sync docs/design.md --check     # CI 文档防过期门禁
 codegraph viz --port 5173
@@ -34,6 +35,7 @@ codegraph mcp --watch 2
 # Web 工作台与离线 MCP 微视图
 cd web && pnpm install && npm run build
 # 可选：重建纯计算 WASM（需 nightly rust-src；体积只打印，不设门禁）
+# 离线工作台：?mode=wasm&archspec=archspec.json（或直接在反射视图里粘贴 arch.toml）
 npm run build:wasm
 ```
 

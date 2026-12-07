@@ -871,6 +871,12 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
 - **逻辑反射**（视图 10 的 `reflexion_view`）：
   - `ArchSpec` 是纯结构体，`codegraph.arch.toml` 的 TOML 解析只在 `fs` 特性/宿主 crate
     （`toml` 0.9，MIT/Apache-2.0）；WASM 依赖树里没有 TOML；
+  - WASM 侧因此用 `VizEngine::reflexion(spec_json, options_json)`：`ArchSpec` 由宿主给。
+    离线工作台两条入口都实到这一层——`codegraph arch spec --out archspec.json` 后用
+    `?mode=wasm&archspec=archspec.json` 打开，或在反射视图的离线空态里**粘贴
+    `codegraph.arch.toml` 原文**（`web/src/state/archSpec.ts` 里一份只认
+    `version`/`mode`/`[[modules]]`/`[[allow]]`/`[[forbid]]` 的 TOML 子集解析，带行号报错；
+    它属于 TypeScript 层，`toml` crate 依旧不进 `viz-web`）；
   - 无依赖段级 glob：`**` 跨零或多级目录、`*` 段内任意串、`?` 单字符；
   - 模块归属按 `[[modules]]` 声明顺序最先匹配（先 `exclude` 再 `include`），多模块命中记
     `warnings`；跨模块依赖按（禁止规则 → allowlist 声明）归入 `Convergent` / `Divergent`，
@@ -937,11 +943,11 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   `<!-- codegraph:start view=… format=… -->` 围栏，重新生成同一个视图并原子替换围栏内的代码块
   （保留手工正文，`//` 头注释在 Markdown 里剥掉）；`--check` 只比对不写盘，任何过期围栏都以
   非 0 退出。围栏属性未知、重复含 `..`、嵌套/未闭合一律报错并给行号，绝不静默改坏文档；
-- **WASM 面**：`viz-web` 同样暴露 `export_diagram(request_json)`，离线工作台点「导出 ▾」
+- **WASM 面**：`viz-web` 暴露 `export_diagram(request_json)`，离线工作台点「导出 ▾」
   走的还是同一份 `export_view`（只是 `GraphFile` 来自内存），三种 DSL 都能离线产出；
-  唯一缺口是 `reflexion` 视图——它需要宿主解析好的 `ArchSpec`，而 TOML 解析只在 `fs`
-  特性里，所以 WASM 下导出该视图返回明确错误，不返回空图。包体大小只作观测指标
-  （当前 543.7 KiB），不再设门禁：导出器与 11 个视图映射该编进去就编进去；
+  导出 `reflexion` 视图需要宿主解析好的 `ArchSpec`（见 §9.8 的离线反射入口），
+  没给规则时返回明确错误，不返回空图。包体大小只作观测指标（当前 588.6 KiB），
+  不再设门禁：导出器与 11 个视图映射该编进去就编进去；
 
 ## 10. MCP 接口
 
@@ -1024,8 +1030,9 @@ client → tools/call {name, arguments}
 - `codegraph-core` 默认特性为 `fs`。`viz-web` 使用 `default-features=false`，清单与状态
   类型仍可序列化，但索引、磁盘加载和源码精度审计不编译；`ignore` 是 `fs` 可选依赖；
 - `VizEngine` 接收 `graph.json` 与可选清单，输出查询/视图 JSON 字符串，含 `contracts()`、
-  `data_model()`、`events()`、`cluster()` 与 `export_diagram()`（与桥接端共用同一份
-  `ContractOptions`/`DataModelOptions`/`EventsOptions`/`ExportRequest` 口径）。
+  `data_model()`、`events()`、`cluster()`、`reflexion(spec_json, options_json)` 与
+  `export_diagram()`（与桥接端共用同一份 `ContractOptions`/`DataModelOptions`/
+  `EventsOptions`/`ReflexionOptions`/`ExportRequest` 口径）。
   `npm run build:wasm` 使用 nightly `build-std=std,panic_abort` + `optimize_for_size`、wasm-bindgen
   和 Binaryen `-Oz --converge`；体积只打印、不设门禁（压体积不是目标，功能完整性优先）；
 - WASM 包体优化不改变公开 API：视图内部用 `crate::ordered::{OrderedMap, OrderedSet}`（见 §9.8），

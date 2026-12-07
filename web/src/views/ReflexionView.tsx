@@ -50,6 +50,7 @@ import {
   type ReflexionLink,
 } from "../layout/reflexionLayout";
 import { useElkLayout } from "../layout/useElkLayout";
+import { parseArchSpec } from "../state/archSpec";
 import type { ViewRecipe } from "../state/recipe";
 import { ReflexionToolbar } from "./ReflexionToolbar";
 import {
@@ -265,9 +266,15 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
     () => (mode === "cluster" ? client.cluster(clusterQueryParams) : Promise.resolve(null)),
     [client, mode, clusterKey],
   );
+  // 离线模式可以粘贴规则文件:解析成 ArchSpec JSON 后交给 WASM 引擎算四态。
+  const [specDraft, setSpecDraft] = useState("");
+  const [specError, setSpecError] = useState<string | null>(null);
+  const [pastedSpec, setPastedSpec] = useState<string | null>(null);
   const reflexionQuery = useData(
-    () => (mode === "reflect" ? client.reflexion(reflectQueryParams) : Promise.resolve(null)),
-    [client, mode, reflectKey],
+    () => (mode === "reflect"
+      ? client.reflexion(reflectQueryParams, pastedSpec ?? undefined)
+      : Promise.resolve(null)),
+    [client, mode, reflectKey, pastedSpec],
   );
   const cluster = clusterQuery.data;
   const reflexion: ReflexionResponse | null = reflexionQuery.data;
@@ -472,7 +479,46 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
       <div className="view-message reflexion-empty">
         <strong>逻辑反射需要工作区根的 codegraph.arch.toml</strong>
         <span>{reflexion.hints[0] ?? "先运行 `codegraph arch init` 生成草案。"}</span>
-        <span className="muted">没有配置文件时用「业务域聚类」模式即可开箱使用。</span>
+        {client.mode === "wasm" ? (
+          <div className="reflexion-spec-input">
+            <textarea
+              value={specDraft}
+              spellCheck={false}
+              placeholder={[
+                "# 粘贴 codegraph.arch.toml",
+                "version = 1",
+                "mode = \"allowlist\"",
+                "",
+                "[[modules]]",
+                "id = \"core\"",
+                "include = [\"crates/core/**\"]",
+              ].join("\n")}
+              onChange={(event) => {
+                setSpecDraft(event.target.value);
+                setSpecError(null);
+              }}
+            />
+            <button
+              type="button"
+              className="primary-button"
+              disabled={specDraft.trim() === ""}
+              onClick={() => {
+                try {
+                  setPastedSpec(JSON.stringify(parseArchSpec(specDraft)));
+                  setSpecError(null);
+                } catch (error) {
+                  setSpecError(error instanceof Error ? error.message : String(error));
+                }
+              }}
+            >用这份规则反射</button>
+            {specError && <span className="error">{specError}</span>}
+            <span className="muted">
+              也可以让宿主先跑 `codegraph arch spec --out archspec.json`，再用 `?archspec=archspec.json` 打开。
+            </span>
+          </div>
+        ) : (
+          <span className="muted">没有配置文件时用「业务域聚类」模式即可开箱使用。</span>
+        )}
       </div>
     );
   } else if (!projection || projection.modules.length === 0) {

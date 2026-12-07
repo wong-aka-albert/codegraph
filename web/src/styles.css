@@ -1226,3 +1226,15 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 .export-fence { width: 100%; margin-top: 2px; }
 .export-hint { margin: 2px 0 0; color: var(--text-muted); font-size: 10px; line-height: 1.5; }
 .export-status { color: var(--text-muted); font-size: 10.5px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 离线反射:粘贴 codegraph.arch.toml 的入口 */
+.reflexion-spec-input { display: flex; flex-direction: column; gap: 6px; width: min(680px, 78vw); margin-top: 4px; }
+.reflexion-spec-input textarea {
+  height: 120px; padding: 8px 10px; resize: vertical;
+  border: 1px solid var(--border-subtle); border-radius: 6px;
+  background: var(--bg-card); color: var(--text-primary);
+  font: 11px/1.55 "JetBrains Mono", "Cascadia Mono", ui-monospace, monospace;
+}
+.reflexion-spec-input textarea:focus { outline: none; border-color: var(--accent); }
+.reflexion-spec-input .primary-button { align-self: flex-start; }
+.reflexion-spec-input .error { color: var(--sem-risk); font-size: 11px; }
