@@ -336,6 +336,14 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 .elk-arrow-head { transition: fill .15s ease, opacity .15s ease; }
 .react-flow__edge.dimmed-edge .elk-edge-label { opacity: 0.08; pointer-events: none; }
 .react-flow__edge.focused-edge .elk-edge-label { border-color: var(--accent); background: var(--accent-bg); color: var(--accent); }
+/* 降噪透明度是内联 style:`!important` 是这里唯一能按主题抬高对比度的写法。
+   暗色下卡片底色本来就深,0.25 会把正文压到读不出来,抬到 0.45;边同步抬一点。 */
+[data-theme="dark"] .react-flow__node.dimmed-node { opacity: 0.45 !important; }
+[data-theme="dark"] .react-flow__edge.dimmed-edge { opacity: 0.32 !important; }
+[data-theme="dark"] .react-flow__edge.dimmed-edge .elk-edge-label { opacity: 0.35; }
+/* React Flow 自带的 attribution 在暗色下是浅色底块,和画布撞得刺眼。 */
+.react-flow__attribution { background: transparent; }
+.react-flow__attribution a { color: var(--text-muted); font-size: 10px; }
 
 /* 卡片与同心圆角、6类语义色条 */
 .arch-card, .symbol-card {
@@ -1043,7 +1051,14 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 .reflexion-view { height: 100%; display: flex; flex-direction: column; }
 .reflexion-toolbar { flex-wrap: wrap; gap: 6px; row-gap: 4px; white-space: nowrap; }
 .reflexion-toolbar > * { flex: none; }
-.reflexion-toolbar .business-focus { flex: 1 1 auto; min-width: 120px; overflow: hidden; }
+/* 1440×900 开左栏时,标题与摘要能收缩换省略号,而不是把动作按钮挤到第二行。 */
+.reflexion-toolbar .business-focus {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+}
+.reflexion-toolbar .business-focus strong { overflow: hidden; text-overflow: ellipsis; }
+.reflexion-toolbar .contract-summary {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+}
 .contract-summary .convergent { color: var(--sem-trait); }
 .contract-summary .divergent { color: var(--sem-risk); }
 .contract-summary .absent { color: var(--sem-external); }
@@ -1093,9 +1108,13 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
 .reflexion-edge-divergent .elk-edge-label { color: var(--sem-risk); }
 .reflexion-edge-absent .elk-edge-label { color: var(--sem-external); }
 
+/* 草案弹窗:遮罩 + 不透明面板。`.topbar` 的 `overflow-x: auto` 会把 absolute 子元素裁掉,
+   所以浮层类元素一律用 fixed 定位;底色/描边只引用 :root 里真实存在的变量。 */
+.draft-scrim { position: fixed; inset: 0; z-index: 59; background: var(--backdrop-scrim); }
 .draft-dialog {
   position: fixed; inset: 6vh 8vw; z-index: 60; display: flex; flex-direction: column;
-  border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-panel);
+  border: 1px solid var(--border-hi); border-radius: 10px; background: var(--bg-card);
+  color: var(--text-primary);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
 }
 .draft-dialog-head {
@@ -1209,11 +1228,13 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
   background: var(--bg-card); color: var(--text-secondary); font-size: 11px; cursor: pointer;
 }
 .export-menu > button:hover, .export-menu > button.active { border-color: var(--accent); color: var(--text-primary); }
+/* 顶栏是 `overflow-x: auto` 的滚动容器(会顺带裁切 overflow-y),所以浮层必须 fixed:
+   `top/right` 由 `ExportMenu` 按触发按钮的视口矩形内联给出。 */
 .export-dropdown {
-  position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; width: 246px;
+  position: fixed; z-index: 46; width: 246px;
   display: flex; flex-direction: column; gap: 4px; padding: 8px;
-  border: 1px solid var(--border-subtle); border-radius: 8px;
-  background: var(--bg-panel); box-shadow: var(--card-shadow);
+  border: 1px solid var(--border-hi); border-radius: 8px;
+  background: var(--bg-card); box-shadow: 0 14px 34px rgba(0, 0, 0, 0.28);
 }
 .export-row { display: flex; align-items: center; gap: 6px; }
 .export-name { flex: 1; color: var(--text-primary); font-size: 11.5px; }

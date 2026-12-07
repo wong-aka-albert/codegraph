@@ -3,10 +3,11 @@
 //! [`VizEngine`] 接收图与可选清单 JSON，不读磁盘、不启动窗口、不依赖 Bevy；
 //! 所有返回字符串都是 JSON，由 TypeScript `JSON.parse` 解码。
 //!
-//! 视图面与 Bridge 对齐：聚类、事件流、导出（`export_diagram`）都是纯内存计算，离线可用。
-//! 唯一的功能缺口是四态反射——它需要 `codegraph.arch.toml`，而 TOML 解析只在宿主的
-//! `fs` 特性里（WASM 依赖树里没有 `toml`），所以 `export_diagram` 的 `reflexion` 视图会返回
-//! 明确错误；包体大小只作为观测指标打印，不再是硬门禁（见 `web/scripts/build-wasm.mjs`）。
+//! 视图面与 Bridge 对齐:聚类、事件流、导出(`export_diagram`)与四态逻辑反射(`reflexion`)
+//! 都是纯内存计算,离线可用。反射的规则文件由宿主解析成 `ArchSpec` JSON 传进来(或前端粘贴
+//! `codegraph.arch.toml` 文本用 TypeScript 子集解析器解析):WASM 依赖树里没有 `toml`,
+//! 这里的 `export_diagram` 的 `reflexion` 视图因此仍返回明确错误(它没有 spec 入参)。
+//! 包体大小只作为观测指标打印,不再是硬门禁(见 `web/scripts/build-wasm.mjs`)。
 
 #![forbid(unsafe_code)]
 
@@ -206,8 +207,11 @@ impl VizEngine {
     }
 
     /// 四态逻辑反射:第一个参数是宿主解析好的 `ArchSpec` JSON(TOML 解析留在宿主层)。
+    ///
+    /// 与宿主侧同一口径:先 `normalize()`(关系 token 小写、去空白)再 `validate()`;
+    /// 校验失败返回明确错误,绝不让大小写不匹配静默失效或带病计算。
     pub fn reflexion(&self, spec_json: &str, options_json: &str) -> Result<String, JsValue> {
-        let spec: ArchSpec = serde_json::from_str(spec_json).map_err(js_error)?;
+        let spec = parse_arch_spec(spec_json).map_err(js_error)?;
         let options: ReflexionOptions = parse_or_default(options_json)?;
         to_json(reflexion_view(&self.graph, &spec, &options))
     }
@@ -216,7 +220,8 @@ impl VizEngine {
     ///
     /// 入参是 `{ view, format, focus?, to?, scope?, mode?, reduce?, expand?, topic_prefix?,
     /// depth?, hops_in?, hops_out?, max_nodes?, max_edges?, title? }`。`reflexion` 视图需要
-    /// 宿主解析好的 `ArchSpec`,WASM 没有 TOML,所以这里返回明确错误而不是空图。
+    /// 宿主解析好的 `ArchSpec`,这个入口没有 spec 参数,所以返回明确错误;离线反射请调
+    /// [`VizEngine::reflexion`](Self::reflexion)。
     pub fn export_diagram(&self, request_json: &str) -> Result<String, JsValue> {
         let (view, request, options) = parse_export_args(request_json).map_err(js_error)?;
         let document = export_view(
@@ -356,6 +361,22 @@ fn parse_or_default<T: DeserializeOwned + Default>(text: &str) -> Result<T, JsVa
     } else {
         serde_json::from_str(text).map_err(js_error)
     }
+}
+
+/// 宿主/前端给的 `ArchSpec` JSON:先归一化再结构校验。
+///
+/// 用纯 `String` 错误是为了能在原生 `cargo test` 里直接断言(构造 `JsValue` 只在 wasm32 可用)。
+fn parse_arch_spec(spec_json: &str) -> Result<ArchSpec, String> {
+    let mut spec: ArchSpec = serde_json::from_str(spec_json).map_err(|error| error.to_string())?;
+    spec.normalize();
+    let problems = spec.validate();
+    if !problems.is_empty() {
+        return Err(format!(
+            "codegraph.arch.toml 校验失败:\n{}",
+            problems.join("\n")
+        ));
+    }
+    Ok(spec)
 }
 
 fn to_json<T: serde::Serialize>(value: T) -> Result<String, JsValue> {
@@ -768,8 +789,24 @@ mod tests {
         assert_eq!(view["edges"][0]["state"], "divergent");
         assert_eq!(view["modules"].as_array().map(Vec::len), Some(2));
 
-        // 非法 spec JSON 是错误,不静默当成空规则。
-        assert!(serde_json::from_str::<serde_json::Value>("{").is_err());
+        // 大写关系名先归一化再判定(宿主与前端粘贴的 TOML 都可能带大小写)。
+        let allowed = r#"{"version":1,"mode":"allowlist","modules":[
+            {"id":"a","label":"A","include":["a/**"],"exclude":[]},
+            {"id":"b","label":"B","include":["b/**"],"exclude":[]}
+        ],"allow":[{"from":"a","to":"b","relations":["CALLS"]}],"forbid":[]}"#;
+        let parsed = parse_arch_spec(allowed).unwrap();
+        assert_eq!(parsed.allow[0].relations, vec!["calls".to_string()]);
+        let view: serde_json::Value =
+            serde_json::from_str(&engine.reflexion(allowed, "").unwrap()).unwrap();
+        assert_eq!(view["summary"]["divergent_count"], 0);
+
+        // 结构错误的配置在入口就被拒(未声明模块的规则),不会带病算出一张图。
+        let broken = allowed.replace("\"to\":\"b\"", "\"to\":\"missing\"");
+        let error = parse_arch_spec(&broken).expect_err("未声明模块必须报错");
+        assert!(error.contains("missing"), "{error}");
+
+        // 非法 spec JSON 也是错误,不静默当成空规则。
+        assert!(parse_arch_spec("{").is_err());
     }
 
     #[test]
@@ -840,7 +877,9 @@ mod tests {
             parsed["content"]
                 .as_str()
                 .unwrap_or_default()
-                .starts_with("// codegraph export")
+                .starts_with("%% codegraph export"),
+            "{}",
+            parsed["content"]
         );
 
         let d2 = engine

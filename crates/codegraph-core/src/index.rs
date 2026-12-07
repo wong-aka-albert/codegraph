@@ -810,7 +810,7 @@ pub fn build_index_cached_with_artifacts(
     }
     if link_stats.materialized > 0 {
         manifest.warnings.push(format!(
-            "{} 个跨端规范目标(端点/表)在仓库内没有定义,已物化为占位节点(契约漂移或隐式表)",
+            "{} 个跨端规范目标(端点/表/事件)在仓库内没有定义,已物化为占位节点(契约漂移或隐式表)",
             link_stats.materialized
         ));
     }

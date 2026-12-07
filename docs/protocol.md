@@ -995,7 +995,7 @@ src — 5 files, 30 symbols
 {
   "format": "mermaid",
   "view": "events",
-  "dsl": "// codegraph export · view=events format=mermaid title=异步事件流
+  "dsl": "%% codegraph export · view=events format=mermaid title=异步事件流
 flowchart LR
   subgraph g0[\"发布方模块\"]
  ...",
@@ -1026,8 +1026,8 @@ flowchart LR
 
 字段与口径：
 
-- `dsl` 以注释头开始（`// codegraph export · view=… format=… title=…`），可直接落盘成
-  `.mmd`/`.d2`/`.c4`；超预算时头部追加 `// TRUNCATED: showing N / M nodes, …`，同时
+- `dsl` 以注释头开始，且注释符按目标格式走（Mermaid `%%`、D2 `#`、LikeC4 `//`），可直接落盘成
+  `.mmd`/`.d2`/`.c4`；超预算时头部追加同前缀的 `TRUNCATED: showing N / M nodes, …`，同时
   `truncated=true`；
 - 节点 ID 按视图 Vec 顺序确定性分配（`n0`、`n1`…），同一图两次导出逐字节一致；
 - 标签统一转义：`"`→`'`、`<`→`‹`、`>`→`›`、`{}`→`()`、`;`→`,`、`#`→`♯`、`|`→`¦`，

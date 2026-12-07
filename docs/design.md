@@ -936,13 +936,17 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   进 `description`），任何视图都能进 C4 文档站点；
 - **出口预算**：默认 ≤300 节点 / ≤800 边（硬上限同值），超限截断并丢掉两端不在输出里的边，
   文件首行注释写 `TRUNCATED: showing N / M`；空视图照常渲染，但带一句诚实 `note:`；
+- **注释符按格式走**：注释头是 `codegraph export · view=… format=… title=…`，前缀分别是
+  Mermaid `%%`、D2 `#`、LikeC4 `//`（`ExportFormat::comment_prefix()`），CLI/Web/MCP 产出的
+  文本可以直接喂给外部渲染器；
 - `export_view` 是三种宿主（CLI / Bridge / MCP）共用的适配入口：视图参数用
   `ExportViewOptions`（focus/to/scope/mode/reduce/expand/topic_prefix/depth/hops），
   `reflexion` 的 `ArchSpec` 由宿主解析后传入——TOML 依旧不进 `viz-web`；
 - **文档同步闭环**：`codegraph export --sync doc.md` 扫描
   `<!-- codegraph:start view=… format=… -->` 围栏，重新生成同一个视图并原子替换围栏内的代码块
-  （保留手工正文，`//` 头注释在 Markdown 里剥掉）；`--check` 只比对不写盘，任何过期围栏都以
-  非 0 退出。围栏属性未知、重复含 `..`、嵌套/未闭合一律报错并给行号，绝不静默改坏文档；
+  （保留手工正文，本格式的注释头在 Markdown 里剥掉）；`--check` 只比对不写盘，任何过期围栏都以
+  非 0 退出。围栏属性未知、重复、`..` 逃逸、`spec` 绝对路径、嵌套/未闭合一律报错并给行号，
+  绝不静默改坏文档；
 - **WASM 面**：`viz-web` 暴露 `export_diagram(request_json)`，离线工作台点「导出 ▾」
   走的还是同一份 `export_view`（只是 `GraphFile` 来自内存），三种 DSL 都能离线产出；
   导出 `reflexion` 视图需要宿主解析好的 `ArchSpec`（见 §9.8 的离线反射入口），

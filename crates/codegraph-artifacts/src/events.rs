@@ -259,29 +259,40 @@ pub(crate) fn scan(file: &SourceFile<'_>, builder: &mut Builder<'_>) {
                 classify(language, call_name, &receiver, &receiver_chain, line, &args)
             {
                 // `@EventListener` 自己不带参数,事件类名写在下方方法的参数上。
-                let topic = if call_name == "EventListener" {
+                let topics: Vec<String> = if call_name == "EventListener" {
                     listener_classes
                         .get(&line_no)
                         .and_then(|class| event_class_topic(class))
+                        .into_iter()
+                        .collect()
                 } else {
-                    resolve_topic(line, &args, &constants, topic)
+                    resolve_topics(line, &args, &constants, topic)
                 };
-                let Some(topic) = topic else {
-                    continue;
-                };
-                let Some(id) = event_channel_id(broker, &topic) else {
-                    continue;
-                };
-                match direction {
-                    Direction::Publish => builder.publishes_event(&id, line_no),
-                    Direction::Subscribe => builder.subscribes_event(&id, line_no, Handler::Next),
-                    Direction::SubscribeHere => {
-                        // `.on("topic", handler)` 的具名回调就是消费者;其余落到所属函数。
-                        let handler = second_ident(line, &args).map(|name| Handler::Named {
-                            qualifier: "",
-                            name,
-                        });
-                        builder.subscribes_event(&id, line_no, handler.unwrap_or(Handler::Inline));
+                for topic in topics {
+                    // UI 回调黑名单在常量折叠之后统一判定:解析出来的名字同样不能当业务事件。
+                    if is_ui_event(&topic) {
+                        continue;
+                    }
+                    let Some(id) = event_channel_id(broker, &topic) else {
+                        continue;
+                    };
+                    match direction {
+                        Direction::Publish => builder.publishes_event(&id, line_no),
+                        Direction::Subscribe => {
+                            builder.subscribes_event(&id, line_no, Handler::Next)
+                        }
+                        Direction::SubscribeHere => {
+                            // `.on("topic", handler)` 的具名回调就是消费者;其余落到所属函数。
+                            let handler = second_ident(line, &args).map(|name| Handler::Named {
+                                qualifier: "",
+                                name,
+                            });
+                            builder.subscribes_event(
+                                &id,
+                                line_no,
+                                handler.unwrap_or(Handler::Inline),
+                            );
+                        }
                     }
                 }
             }
@@ -414,7 +425,9 @@ fn classify_js(
         return None;
     }
     let topic = arg_text?;
-    if !is_bus_event_name(topic) {
+    // 总线事件名可能是字面量,也可能是同文件常量:`UI_EVENTS` 黑名单与字面量判定统一留到
+    // `resolve_topics` 之后(见 `is_ui_event`),否则 `eventBus.emit(ORDER_EVENT)` 会被提前丢掉。
+    if topic.trim().is_empty() {
         return None;
     }
     match name {
@@ -468,7 +481,7 @@ fn classify_python(
         return None;
     }
     let topic = arg_text?;
-    if !is_bus_event_name(topic) {
+    if topic.trim().is_empty() {
         return None;
     }
     match name {
@@ -489,7 +502,14 @@ fn classify_go(
     if name == "SendMessage" && line.contains("ProducerMessage") {
         return Some(("kafka", Topic::Object, Direction::Publish));
     }
-    if matches!(name, "SubscribeTopics" | "ConsumePartition") || receiver == "consumer" {
+    // sarama 消费者:方法名必须对得上。`consumer.Close("graceful")` 之类不是订阅,
+    // 只按接收者名字判定会造出一条 `event:kafka:graceful` 的假通道。
+    let kafka_consumer = match name {
+        "SubscribeTopics" | "ConsumePartition" => true,
+        "Subscribe" | "Consume" => receiver == "consumer",
+        _ => false,
+    };
+    if kafka_consumer {
         return Some(("kafka", Topic::Array, Direction::SubscribeHere));
     }
     if name == "Publish" && receiver.contains("nats") {
@@ -514,17 +534,14 @@ fn classify_java(
     line: &str,
     args: &[(usize, usize)],
 ) -> Option<(&'static str, Topic, Direction)> {
-    let _ = args;
+    let _ = (line, args);
     if name == "send" && receiver.contains("kafka") {
         return Some(("kafka", Topic::First, Direction::Publish));
     }
-    if name == "convertAndSend" && receiver.contains("rabbit") {
-        return Some(("amqp", Topic::RoutingKey, Direction::Publish));
-    }
-    if name == "convertAndSend" && line.contains("convertAndSend") {
-        return Some(("amqp", Topic::RoutingKey, Direction::Publish));
-    }
-    if matches!(name, "convertAndSend" | "send") && receiver.contains("template") {
+    // 只认 Rabbit/AMQP 的模板:`restTemplate.send`、`jmsTemplate.convertAndSend` 与消息无关,
+    // 按 `receiver.contains("template")` 一刀切会把它们全变成 AMQP 发布。
+    let amqp = receiver.contains("rabbit") || receiver.contains("amqp");
+    if amqp && matches!(name, "convertAndSend" | "send") {
         return Some(("amqp", Topic::RoutingKey, Direction::Publish));
     }
     None
@@ -543,7 +560,7 @@ fn classify_generic(
         return None;
     }
     let topic = arg_text?;
-    if !is_bus_event_name(topic) {
+    if topic.trim().is_empty() {
         return None;
     }
     match name {
@@ -553,43 +570,67 @@ fn classify_generic(
     }
 }
 
-/// 总线事件名必须是字符串字面量且不在 UI 黑名单里。
-fn is_bus_event_name(arg: &str) -> bool {
-    let trimmed = arg.trim();
-    let literal = trimmed.starts_with(['"', '\'', '`']);
-    if !literal {
-        return false;
-    }
-    let values = text::string_literals(trimmed);
-    let Some(value) = values.first() else {
-        return false;
-    };
-    !UI_EVENTS.contains(&value.to_ascii_lowercase().as_str())
+/// UI 事件黑名单:只在 topic 解析完成之后判定(常量折叠出来的名字同样要挡)。
+fn is_ui_event(topic: &str) -> bool {
+    UI_EVENTS.contains(&topic.to_ascii_lowercase().as_str())
 }
 
-/// 把"参数/字段"解析成最终 topic 文本。
-fn resolve_topic(
+/// 把"参数/字段"解析成最终 topic 文本(一个调用可能声明多个静态 topic)。
+fn resolve_topics(
     line: &str,
     args: &[(usize, usize)],
     constants: &BTreeMap<String, String>,
     kind: Topic,
-) -> Option<String> {
-    let span = *args.first()?;
+) -> Vec<String> {
+    let Some(span) = args.first().copied() else {
+        return Vec::new();
+    };
     match kind {
-        Topic::First => argument_topic(line, span, constants),
+        Topic::First => argument_topic(line, span, constants).into_iter().collect(),
         Topic::RoutingKey => args
             .get(1)
             .and_then(|second| argument_topic(line, *second, constants))
-            .or_else(|| argument_topic(line, span, constants)),
-        Topic::Array => {
-            let raw = line.get(span.0..span.1)?;
-            text::string_literals(raw)
-                .into_iter()
-                .find_map(|literal| canonical_event_topic(&literal))
-        }
-        Topic::Object => object_topic(line, span, constants),
-        Topic::ClassName => class_name_topic(line, span),
+            .or_else(|| argument_topic(line, span, constants))
+            .into_iter()
+            .collect(),
+        Topic::Array => array_topics(line, span, constants),
+        Topic::Object => object_topic(line, span, constants).into_iter().collect(),
+        Topic::ClassName => class_name_topic(line, span).into_iter().collect(),
     }
+}
+
+/// 数组参数:`["a","b"]`、`&[ORDER_TOPIC]`、`["a", ORDER_CONST]`。
+///
+/// 逐个元素折叠(字面量直取、标识符查同文件常量),按源码顺序返回多个静态 topic;
+/// 只有动态拼接的元素会被跳过。
+fn array_topics(
+    line: &str,
+    span: (usize, usize),
+    constants: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let Some(raw) = line.get(span.0..span.1) else {
+        return Vec::new();
+    };
+    let mut topics: Vec<String> = Vec::new();
+    for piece in raw.split(',') {
+        if let Some(literal) = text::string_literals(piece).into_iter().next() {
+            if let Some(topic) = canonical_event_topic(&literal) {
+                topics.push(topic);
+            }
+            continue;
+        }
+        let ident = piece
+            .trim()
+            .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+        if let Some(topic) = constants
+            .get(ident)
+            .and_then(|value| canonical_event_topic(value))
+        {
+            topics.push(topic);
+        }
+    }
+    topics.dedup();
+    topics
 }
 
 /// 单参数:字面量直接取,标识符按同文件常量折叠。
@@ -1032,6 +1073,90 @@ mod tests {
                 4
             )]
         );
+    }
+
+    #[test]
+    fn explicit_bus_folds_constants_and_still_drops_ui_names() {
+        // 常量折叠发生在黑名单之前:`eventBus.emit(ORDER_EVENT)` 必须能进图。
+        let folded = scan_source(
+            "src/bus.ts",
+            Language::TypeScript,
+            "const ORDER_EVENT = \"order.placed\";\n\nexport function place(order: Order) {\n  eventBus.emit(ORDER_EVENT, order);\n}\n",
+        );
+        let uses = event_uses(&folded);
+        assert_eq!(uses.len(), 1, "{uses:#?}");
+        assert_eq!(uses[0].1, "event:bus:order.placed");
+
+        // 折叠出来的名字命中 UI 黑名单:仍然丢弃。
+        let ui = scan_source(
+            "web/bus.ts",
+            Language::TypeScript,
+            "const CLICK = \"click\";\n\nfunction bind(element: EventBus) {\n  element.emit(CLICK);\n}\n",
+        );
+        assert!(ui.unresolved.is_empty(), "{:#?}", ui.unresolved);
+    }
+
+    #[test]
+    fn array_subscriptions_fold_constants_and_split_topics() {
+        let fragment = scan_source(
+            "src/consumer.rs",
+            Language::Rust,
+            "const ORDER_TOPIC: &str = \"order.paid\";\n\nfn run(consumer: StreamConsumer) {\n    consumer.subscribe(&[ORDER_TOPIC, \"billing.invoice\"]);\n}\n",
+        );
+        let channels: Vec<String> = event_uses(&fragment)
+            .into_iter()
+            .map(|use_| use_.1)
+            .collect();
+        assert_eq!(
+            channels,
+            [
+                "event:kafka:billing.invoice".to_string(),
+                "event:kafka:order.paid".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn go_and_java_negative_calls_stay_out_of_the_graph() {
+        // sarama 的 `consumer.Close("graceful")` 不是订阅。
+        let closed = scan_source(
+            "go/consumer.go",
+            Language::Go,
+            "func run(consumer sarama.Consumer) {\n\tconsumer.Close(\"graceful\")\n}\n",
+        );
+        assert!(closed.unresolved.is_empty(), "{:#?}", closed.unresolved);
+        let partition = scan_source(
+            "go/consumer.go",
+            Language::Go,
+            "func run(consumer sarama.Consumer) {\n\tconsumer.ConsumePartition(\"orders\", 0, 0)\n}\n",
+        );
+        assert_eq!(
+            event_uses(&partition).len(),
+            1,
+            "{:#?}",
+            event_uses(&partition)
+        );
+
+        // restTemplate / jmsTemplate 的 send 与消息中间件无关。
+        for source in [
+            "public void call() {\n    restTemplate.convertAndSend(\"/api\", body);\n}\n",
+            "public void mail(JmsTemplate jmsTemplate) {\n    jmsTemplate.convertAndSend(\"mail\", body);\n}\n",
+        ] {
+            let java = scan_source("java/Service.java", Language::Java, source);
+            assert!(
+                java.unresolved.is_empty(),
+                "{source} => {:#?}",
+                java.unresolved
+            );
+        }
+        let rabbit = scan_source(
+            "java/Service.java",
+            Language::Java,
+            "public void send() {\n    rabbitTemplate.convertAndSend(\"orders\", \"order.paid\", body);\n}\n",
+        );
+        let uses = event_uses(&rabbit);
+        assert_eq!(uses.len(), 1, "{uses:#?}");
+        assert_eq!(uses[0].1, "event:amqp:order.paid");
     }
 
     #[test]

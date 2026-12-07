@@ -71,10 +71,8 @@ fn write_specification(out: &mut String) {
     let _ = writeln!(out, "  element database");
     let _ = writeln!(out, "  element event");
     let _ = writeln!(out, "  element actor");
-    let _ = writeln!(
-        out,
-        "  relationship -> module, service, api, database, event, actor"
-    );
+    // 不声明 relationship kind:model 里用的是裸 `->`(LikeC4 的默认关系),
+    // 声明成 `relationship -> a, b` 不是合法语法(关系种类名不能以 `->` 开头)。
     let _ = writeln!(out, "}}");
 }
 

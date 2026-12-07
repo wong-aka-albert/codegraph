@@ -231,14 +231,24 @@ impl ArchSpec {
         problems
     }
 
-    /// 不阻断加载的提醒(重复规则等)。
+    /// 不阻断加载的提醒(被前一条规则完全覆盖的重复规则)。
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
-        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-        for rule in &self.allow {
-            if !seen.insert((rule.from.clone(), rule.to.clone())) {
+        for (index, rule) in self.allow.iter().enumerate() {
+            // 同一对模块可以按关系分拆成多条 [[allow]](白名单按关系粒度判定),
+            // 只有「后一条被前一条完全覆盖」才算重复。
+            let covered = self.allow[..index].iter().any(|previous| {
+                previous.from == rule.from
+                    && previous.to == rule.to
+                    && (previous.relations.is_empty()
+                        || rule
+                            .relations
+                            .iter()
+                            .all(|relation| previous.relations.contains(relation)))
+            });
+            if covered {
                 warnings.push(format!(
-                    "重复的 [[allow]]:{} → {}(后一条被忽略)",
+                    "重复的 [[allow]]:{} → {}(后一条被前一条完全覆盖)",
                     rule.from, rule.to
                 ));
             }
@@ -308,17 +318,29 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 }
 
 fn match_segments(pattern: &[&str], path: &[&str]) -> bool {
-    let Some((first, rest)) = pattern.split_first() else {
-        return path.is_empty();
-    };
-    if *first == "**" {
-        // 零级或多级目录;从短到长尝试,命中即返回。
-        return (0..=path.len()).any(|skip| match_segments(rest, &path[skip..]));
+    // 迭代 + 单一回溯点:遇到 `**` 记下位置,失配时只让它多吃一段。
+    // 递归版本在 `**/**/**/…` 这种模式上会指数级展开。
+    let (mut p, mut s) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while s < path.len() {
+        if p < pattern.len() && pattern[p] == "**" {
+            star = Some((p, s));
+            p += 1;
+        } else if p < pattern.len() && match_segment(pattern[p], path[s]) {
+            p += 1;
+            s += 1;
+        } else if let Some((star_p, star_s)) = star {
+            p = star_p + 1;
+            s = star_s + 1;
+            star = Some((star_p, star_s + 1));
+        } else {
+            return false;
+        }
     }
-    let Some((segment, path_rest)) = path.split_first() else {
-        return false;
-    };
-    match_segment(first, segment) && match_segments(rest, path_rest)
+    // 路径已走完:剩下的模式段必须都是 `**`(可以匹配零段)。
+    pattern
+        .get(p..)
+        .is_some_and(|rest| rest.iter().all(|segment| *segment == "**"))
 }
 
 fn match_segment(pattern: &str, text: &str) -> bool {
@@ -328,27 +350,27 @@ fn match_segment(pattern: &str, text: &str) -> bool {
 }
 
 fn match_chars(pattern: &[char], text: &[char]) -> bool {
-    let Some((first, rest)) = pattern.split_first() else {
-        return text.is_empty();
-    };
-    match *first {
-        '*' => {
-            // 段内 `*`:吞掉零到任意个字符。
-            (0..=text.len()).any(|skip| match_chars(rest, &text[skip..]))
-        }
-        '?' => {
-            let Some((_, text_rest)) = text.split_first() else {
-                return false;
-            };
-            match_chars(rest, text_rest)
-        }
-        literal => {
-            let Some((candidate, text_rest)) = text.split_first() else {
-                return false;
-            };
-            literal == *candidate && match_chars(rest, text_rest)
+    // 段内同样是「迭代 + 回溯点」:`*` 只保留最后一段待扩展的位置。
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, star_t + 1));
+        } else {
+            return false;
         }
     }
+    pattern
+        .get(p..)
+        .is_some_and(|rest| rest.iter().all(|ch| *ch == '*'))
 }
 
 /// 四态反射。
@@ -613,11 +635,14 @@ pub fn reflexion_view(graph: &Graph, spec: &ArchSpec, options: &ReflexionOptions
                 ),
             )
         } else if spec.mode == ArchMode::Allowlist {
-            let allowed = spec.allow.iter().any(|rule| {
-                rule.from == src
-                    && rule.to == dst
-                    && relations.iter().any(|relation| rule.accepts(*relation))
-            });
+            // 白名单按「关系粒度」收口:这条聚合边上出现的每一种关系都必须被某条 [[allow]]
+            // 覆盖。只要求「命中任意一条」会把同方向夹带的未授权关系一起放行。
+            let allowed = !relations.is_empty()
+                && relations.iter().all(|relation| {
+                    spec.allow
+                        .iter()
+                        .any(|rule| rule.from == src && rule.to == dst && rule.accepts(*relation))
+                });
             if allowed {
                 (ReflexionState::Convergent, None)
             } else {
@@ -655,10 +680,6 @@ pub fn reflexion_view(graph: &Graph, spec: &ArchSpec, options: &ReflexionOptions
     });
 
     // Absent:规则允许但当前图里没有任何真实边。
-    let realized: BTreeSet<(String, String)> = edges
-        .iter()
-        .map(|edge| (edge.src.clone(), edge.dst.clone()))
-        .collect();
     let mut absent_rules: Vec<AbsentRule> = Vec::new();
     for rule in &spec.allow {
         if rule.from == "*" || rule.to == "*" {
@@ -667,7 +688,16 @@ pub fn reflexion_view(graph: &Graph, spec: &ArchSpec, options: &ReflexionOptions
         if spec.module(&rule.from).is_none() || spec.module(&rule.to).is_none() {
             continue;
         }
-        if realized.contains(&(rule.from.clone(), rule.to.clone())) {
+        // 按关系粒度判 Absent:同一对模块被拆成多条关系规则时,每条各自判定,
+        // 一条落地不会把另一条也当成「已实现」。
+        let realized = edges.iter().any(|edge| {
+            edge.src == rule.from
+                && edge.dst == rule.to
+                && edge.relation_counts.keys().any(|token| {
+                    relation_token(token).is_some_and(|relation| rule.accepts(relation))
+                })
+        });
+        if realized {
             continue;
         }
         absent_rules.push(AbsentRule {
@@ -682,7 +712,9 @@ pub fn reflexion_view(graph: &Graph, spec: &ArchSpec, options: &ReflexionOptions
             .cmp(&right.from)
             .then_with(|| left.to.cmp(&right.to))
     });
-    absent_rules.dedup_by(|left, right| left.from == right.from && left.to == right.to);
+    absent_rules.dedup_by(|left, right| {
+        left.from == right.from && left.to == right.to && left.relations == right.relations
+    });
 
     // 模块输出。
     let symbol_counts = super::arch::symbol_counts(graph, &options.filters);
@@ -1056,6 +1088,17 @@ mod tests {
     }
 
     #[test]
+    fn glob_matcher_stays_linear_on_pathological_patterns() {
+        // 多通配符 + 长路径:递归回溯版会指数级展开,迭代版必须瞬间返回。
+        let pattern = "**/*a*a*a*a*a*a*a*a*a*a*b";
+        let path = "x/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(!glob_match(pattern, path));
+        assert!(glob_match("**/*a*a*b", "x/aaab"));
+        assert!(glob_match("**/**/**/lib.rs", "a/b/c/lib.rs"));
+        assert!(!glob_match("**/**/**/lib.rs", "a/b/c/main.rs"));
+    }
+
+    #[test]
     fn spec_validation_reports_structural_problems() {
         let mut broken = spec(ArchMode::Allowlist);
         broken.version = 9;
@@ -1138,6 +1181,64 @@ mod tests {
             .find(|edge| edge.src == "web")
             .expect("web 边");
         assert_eq!(forbidden.state, ReflexionState::Convergent);
+    }
+
+    #[test]
+    fn allowlist_checks_every_relation_on_an_allowed_pair() {
+        let mut graph = Graph::new();
+        for path in ["web/src/client.ts", "crates/server/src/api.rs"] {
+            graph.add_node(file(path));
+        }
+        // 同一方向:一条 `[[allow]]` 声明过的 calls_endpoint,加上一条没声明的 imports。
+        graph.add_edge(link(
+            "web/src/client.ts",
+            "crates/server/src/api.rs",
+            Relation::CallsEndpoint,
+            12,
+        ));
+        graph.add_edge(link(
+            "web/src/client.ts",
+            "crates/server/src/api.rs",
+            Relation::Imports,
+            3,
+        ));
+        let view = reflexion_view(
+            &graph,
+            &spec(ArchMode::Allowlist),
+            &ReflexionOptions::default(),
+        );
+        assert_eq!(view.edges.len(), 1, "{:#?}", view.edges);
+        assert_eq!(
+            view.edges[0].state,
+            ReflexionState::Divergent,
+            "同方向夹带未授权关系也算违规:{}",
+            view.edges[0]
+                .reason
+                .clone()
+                .unwrap_or_else(|| "<无原因>".to_string())
+        );
+        assert!(view.edges[0].relation_counts.contains_key("imports"));
+
+        // 同一对模块按关系分拆成两条 [[allow]] 是合法写法:不该报重复,也不该互相掩盖 Absent。
+        let mut split = spec(ArchMode::Allowlist);
+        split.allow = vec![
+            ArchRule {
+                from: "web".into(),
+                to: "server".into(),
+                relations: vec!["calls_endpoint".into()],
+                reason: None,
+            },
+            ArchRule {
+                from: "web".into(),
+                to: "server".into(),
+                relations: vec!["imports".into()],
+                reason: None,
+            },
+        ];
+        assert!(split.warnings().is_empty(), "{:?}", split.warnings());
+        let view = reflexion_view(&graph, &split, &ReflexionOptions::default());
+        assert_eq!(view.summary.divergent_count, 0, "{:#?}", view.edges);
+        assert_eq!(view.summary.absent_count, 0, "{:#?}", view.absent_rules);
     }
 
     #[test]

@@ -291,9 +291,11 @@ fn sync_markdown(args: &ExportArgs, path: &Path) -> Result<(), Box<dyn std::erro
         let fence_args = args_from_attrs(args, &fence.attrs)?;
         let request = ExportRequest {
             format,
-            title: args.title.clone(),
-            max_nodes: args.max_nodes,
-            max_edges: args.max_edges,
+            // 围栏里声明的 title/max_nodes/max_edges 才是这一块的生效值;
+            // CLI 上的同名字段只是没写围栏时的默认。
+            title: fence_args.title.clone(),
+            max_nodes: fence_args.max_nodes,
+            max_edges: fence_args.max_edges,
         };
         let document = document_for(&graph, &graph_file, view, &request, &fence_args)?;
         let body = content_lines(&document).join("\n");
@@ -381,12 +383,14 @@ fn truthy(value: &str) -> bool {
     matches!(value, "1" | "true" | "yes" | "on")
 }
 
-/// DSL 正文:去掉 `//` 头注释,只留能被 Mermaid/D2/LikeC4 直接渲染的纯 DSL。
+/// DSL 正文:去掉本格式自己的注释头,只留能被 Mermaid/D2/LikeC4 直接渲染的纯 DSL
+/// (Mermaid 用 `%%`、D2 用 `#`、LikeC4 用 `//`,不能一律按 `//` 剥)。
 fn content_lines(document: &ExportDocument) -> Vec<&str> {
+    let prefix = document.format.comment_prefix();
     document
         .content
         .lines()
-        .filter(|line| !line.starts_with("//"))
+        .filter(|line| !line.starts_with(prefix))
         .collect()
 }
 
@@ -503,6 +507,12 @@ fn parse_attrs(line: &str) -> Result<BTreeMap<String, String>, String> {
             .ok_or_else(|| format!("属性 `{token}` 不是 key=value 形式"))?;
         if value.contains("..") {
             return Err(format!("属性 `{key}` 的值含 `..`(路径逃逸),拒绝同步"));
+        }
+        // 文档是仓库资产:规则文件只能指向仓库内相对路径,不接受绝对路径。
+        if key == "spec" && Path::new(value).is_absolute() {
+            return Err(format!(
+                "属性 `spec` 不接受绝对路径 `{value}`;请写仓库内相对路径"
+            ));
         }
         if attrs.insert(key.to_string(), value.to_string()).is_some() {
             return Err(format!("属性 `{key}` 重复"));

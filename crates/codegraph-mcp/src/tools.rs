@@ -1960,9 +1960,10 @@ fn query_architecture_check_tool(service: &GraphService, args: &Value) -> Result
     })))
 }
 
-/// `query_events`:异步事件流三段投影。
+/// `export_diagram`:把 11 个视图里的任意一个导成 Mermaid / D2 / LikeC4 文本。
 ///
-/// 事实全部来自核心投影 [`events_view`];工具只做紧凑化(去重、限量、位置平铺)。
+/// 语义全部来自核心投影与导出器 [`export_view`];工具只做参数适配与预算透传,
+/// 返回的 `dsl` 注释头按目标格式使用各自的注释符(Mermaid `%%`、D2 `#`、LikeC4 `//`)。
 fn export_diagram_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
     let raw_view = args
         .get("view")
@@ -3411,7 +3412,8 @@ mod tests {
         assert_eq!(parsed["view"], "events");
         assert_eq!(parsed["truncated"], false);
         let dsl = parsed["dsl"].as_str().unwrap_or_default();
-        assert!(dsl.starts_with("// codegraph export"), "{dsl}");
+        // Mermaid 的注释是 `%%`;用 `//` 会让外部渲染器首行就报错。
+        assert!(dsl.starts_with("%% codegraph export"), "{dsl}");
         assert!(dsl.contains("flowchart LR"), "{dsl}");
         assert!(dsl.contains("发布"), "{dsl}");
 

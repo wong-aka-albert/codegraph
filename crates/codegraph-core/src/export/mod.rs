@@ -15,7 +15,7 @@
 //! - **出口预算**:默认 ≤300 节点 / ≤800 边,超限截断并在首行注释写 `TRUNCATED`;
 //! - 纯字符串计算:不读磁盘、不写文件、不依赖 `fs` 特性(WASM 依赖树里也没有 TOML)。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,15 @@ impl ExportFormat {
     /// Markdown 代码围栏的语言标记。
     pub fn fence(self) -> &'static str {
         self.as_str()
+    }
+
+    /// 该 DSL 的单行注释前缀(三种格式各不相同,混用会让渲染器首行即报错)。
+    pub fn comment_prefix(self) -> &'static str {
+        match self {
+            Self::Mermaid => "%%",
+            Self::D2 => "#",
+            Self::Likec4 => "//",
+        }
     }
 
     /// 按 CLI/HTTP 参数解析;未知值返回 `None`。
@@ -621,14 +630,23 @@ pub fn export_view(
         ExportView::Reflexion => {
             let spec =
                 spec.ok_or("逻辑反射导出需要 codegraph.arch.toml(用 --spec 指定或先 arch init)")?;
-            let view = reflexion_view(graph, spec, &ReflexionOptions::default());
+            let view = reflexion_view(
+                graph,
+                spec,
+                &ReflexionOptions {
+                    scope: options.scope.clone(),
+                    ..ReflexionOptions::default()
+                },
+            );
             export(ViewSnapshot::Reflexion(&view), request)
         }
         ExportView::Events => {
+            // 用 `EventsOptions` 自己的默认降噪(hide_tests:true):Web 视图与导出同一口径,
+            // 不能拿 `FilterOptions::default()` 把测试文件重新放回来。
             let view = events_view(
                 graph,
                 &EventsOptions {
-                    filters,
+                    scope: options.scope.clone(),
                     topic_prefix: options.topic_prefix.clone(),
                     ..EventsOptions::default()
                 },
@@ -985,15 +1003,25 @@ fn from_contracts(view: &ContractsView) -> Diagram {
     let client = diagram.group("客户端模块");
     let bus = diagram.group("契约端点");
     let server = diagram.group("服务端模块");
+    // 同一个符号可能既是某个端点的调用方、又是另一个端点的处理方:节点 ID 必须带侧别,
+    // 否则两边 subgraph 声明同一个节点,渲染器只认最后一次归属、连线端点也无法区分。
+    let mut client_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut server_ids: BTreeSet<&str> = BTreeSet::new();
     for party in &view.parties {
+        let (group, prefix) = match party.side {
+            crate::view::ContractSide::Client => {
+                client_ids.insert(party.id.as_str());
+                (client, "client")
+            }
+            crate::view::ContractSide::Server => {
+                server_ids.insert(party.id.as_str());
+                (server, "server")
+            }
+        };
         diagram.node(DiagramNode {
-            raw_id: party.id.clone(),
+            raw_id: sided_id(prefix, &party.id),
             label: party.label.clone(),
-            group: Some(if party.side == crate::view::ContractSide::Client {
-                client
-            } else {
-                server
-            }),
+            group: Some(group),
             shape: NodeShape::Actor,
             members: Vec::new(),
             attributes: vec![format!("{}:{}", party.file, party.line)],
@@ -1013,8 +1041,16 @@ fn from_contracts(view: &ContractsView) -> Diagram {
     }
     for edge in &view.edges {
         diagram.edge(DiagramEdge {
-            src: edge.src.clone(),
-            dst: edge.dst.clone(),
+            src: sided_endpoint(
+                &[(&client_ids, "client"), (&server_ids, "server")],
+                &edge.src,
+                "client",
+            ),
+            dst: sided_endpoint(
+                &[(&client_ids, "client"), (&server_ids, "server")],
+                &edge.dst,
+                "server",
+            ),
             label: edge.relation.as_str().to_string(),
             dashed: edge.confidence == crate::graph::Confidence::Inferred,
             warning: false,
@@ -1053,9 +1089,44 @@ fn from_data_model(view: &DataModelView) -> Diagram {
             warning: table.is_shared_write || table.is_implicit,
         });
     }
+    // 读写方是 `reads_table`/`writes_table` 的一端:不加入节点,`enforce_budget` 会把
+    // 这些边整段丢掉(所有权模式最后只剩几张没有任何连线的表)。
+    let mut reader_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut writer_ids: BTreeSet<&str> = BTreeSet::new();
+    for party in &view.parties {
+        let prefix = match party.side {
+            crate::view::DataPartySide::Reader => {
+                reader_ids.insert(party.id.as_str());
+                "reader"
+            }
+            crate::view::DataPartySide::Writer => {
+                writer_ids.insert(party.id.as_str());
+                "writer"
+            }
+        };
+        diagram.node(DiagramNode {
+            raw_id: sided_id(prefix, &party.id),
+            label: party.label.clone(),
+            group: None,
+            shape: NodeShape::Actor,
+            members: Vec::new(),
+            attributes: vec![format!("{}:{}", party.file, party.line)],
+            warning: false,
+        });
+    }
     for edge in &view.edges {
+        // 读写边的起点是读写方;外键边的两端都是表,保持裸 ID。
+        let src = match edge.relation {
+            crate::graph::Relation::ReadsTable => {
+                sided_endpoint(&[(&reader_ids, "reader")], &edge.src, "reader")
+            }
+            crate::graph::Relation::WritesTable => {
+                sided_endpoint(&[(&writer_ids, "writer")], &edge.src, "writer")
+            }
+            _ => edge.src.clone(),
+        };
         diagram.edge(DiagramEdge {
-            src: edge.src.clone(),
+            src,
             dst: edge.dst.clone(),
             label: edge.relation.as_str().to_string(),
             dashed: edge.relation != crate::graph::Relation::ForeignKey,
@@ -1129,15 +1200,24 @@ fn from_events(view: &EventsView) -> Diagram {
     let publisher = diagram.group("发布方模块");
     let bus = diagram.group("事件通道");
     let consumer = diagram.group("消费方模块");
+    // 同一个函数可能既发布又订阅:节点 ID 带侧别,避免同号节点被两个 subgraph 抢归属。
+    let mut publisher_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut consumer_ids: BTreeSet<&str> = BTreeSet::new();
     for party in &view.parties {
+        let (group, prefix) = match party.side {
+            crate::view::EventSide::Publisher => {
+                publisher_ids.insert(party.id.as_str());
+                (publisher, "publisher")
+            }
+            crate::view::EventSide::Consumer => {
+                consumer_ids.insert(party.id.as_str());
+                (consumer, "consumer")
+            }
+        };
         diagram.node(DiagramNode {
-            raw_id: party.id.clone(),
+            raw_id: sided_id(prefix, &party.id),
             label: party.label.clone(),
-            group: Some(if party.side == crate::view::EventSide::Publisher {
-                publisher
-            } else {
-                consumer
-            }),
+            group: Some(group),
             shape: NodeShape::Actor,
             members: Vec::new(),
             attributes: vec![format!("{}:{}", party.file, party.line)],
@@ -1160,8 +1240,16 @@ fn from_events(view: &EventsView) -> Diagram {
     }
     for edge in &view.edges {
         diagram.edge(DiagramEdge {
-            src: edge.src.clone(),
-            dst: edge.dst.clone(),
+            src: sided_endpoint(
+                &[(&publisher_ids, "publisher"), (&consumer_ids, "consumer")],
+                &edge.src,
+                "publisher",
+            ),
+            dst: sided_endpoint(
+                &[(&publisher_ids, "publisher"), (&consumer_ids, "consumer")],
+                &edge.dst,
+                "consumer",
+            ),
             label: match edge.relation {
                 crate::graph::Relation::PublishesEvent => "发布".to_string(),
                 _ => "订阅".to_string(),
@@ -1179,6 +1267,31 @@ fn from_events(view: &EventsView) -> Diagram {
 }
 
 // ---------- 渲染共用工具 ----------
+
+/// 参与方节点 ID:带侧别前缀。同一符号可能同时是调用方与处理方、发布方与消费方、
+/// 读者与写者,裸 ID 会让两栏抢同一个节点。
+fn sided_id(prefix: &str, id: &str) -> String {
+    format!("{prefix}:{id}")
+}
+
+/// 边端点:命中参与方就换成带侧别的 ID(优先 `preferred` 那一侧),
+/// 端点/表/通道这类非参与方节点保持裸 ID。
+fn sided_endpoint(sides: &[(&BTreeSet<&str>, &str)], id: &str, preferred: &str) -> String {
+    let mut fallback: Option<&str> = None;
+    for (ids, prefix) in sides {
+        if !ids.contains(id) {
+            continue;
+        }
+        if *prefix == preferred {
+            return sided_id(prefix, id);
+        }
+        fallback.get_or_insert(prefix);
+    }
+    match fallback {
+        Some(prefix) => sided_id(prefix, id),
+        None => id.to_string(),
+    }
+}
 
 /// 确定性 ID 分配器:按第一次出现顺序给 `n0`、`n1`…。
 pub(crate) struct IdMap<'a> {
@@ -1244,12 +1357,14 @@ pub(crate) fn clean_label(raw: &str) -> String {
     }
 }
 
-/// 文件头注释:格式、视图、标题与截断说明;三种 DSL 共用。
+/// 文件头注释:格式、视图、标题与截断说明;三种 DSL 共用同一套字段,但注释前缀必须各用各的
+/// (Mermaid `%%`、D2 `#`、LikeC4 `//`)。
 pub(crate) fn header(diagram: &Diagram, view: ExportView, format: ExportFormat) -> String {
     let mut out = String::new();
+    let prefix = format.comment_prefix();
     let _ = writeln!(
         out,
-        "// codegraph export · view={} format={} title={}",
+        "{prefix} codegraph export · view={} format={} title={}",
         view.as_str(),
         format.as_str(),
         clean_label(&diagram.title)
@@ -1257,7 +1372,7 @@ pub(crate) fn header(diagram: &Diagram, view: ExportView, format: ExportFormat) 
     if diagram.truncated {
         let _ = writeln!(
             out,
-            "// TRUNCATED: showing {} / {} nodes, {} / {} edges",
+            "{prefix} TRUNCATED: showing {} / {} nodes, {} / {} edges",
             diagram.nodes.len(),
             diagram.total_nodes,
             diagram.edges.len().max(diagram.messages.len()),
@@ -1265,7 +1380,7 @@ pub(crate) fn header(diagram: &Diagram, view: ExportView, format: ExportFormat) 
         );
     }
     for hint in &diagram.hints {
-        let _ = writeln!(out, "// note: {}", clean_label(hint));
+        let _ = writeln!(out, "{prefix} note: {}", clean_label(hint));
     }
     out
 }

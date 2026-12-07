@@ -38,8 +38,9 @@ import type {
 } from "../api/types";
 import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
 import { shortPath, type InspectorNode } from "../components/ui";
-import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
+import { useInteractiveGraph, layoutSignature } from "../hooks/useInteractiveGraph";
 import { useData } from "../hooks/useData";
+import { LayoutFitController } from "./dataModelFit";
 import {
   REFLEXION_LAYOUT_OPTIONS,
   UNMAPPED_NODE_SIZE,
@@ -221,28 +222,31 @@ function DraftDialog({ draft, onClose }: { draft: ArchDraft; onClose(): void }) 
     URL.revokeObjectURL(url);
   };
   return (
-    <div className="draft-dialog" role="dialog" aria-modal="true" aria-label="codegraph.arch.toml 草案">
-      <div className="draft-dialog-head">
-        <strong>codegraph.arch.toml 草案</strong>
-        <span className="tabular">{draft.modules} 个模块</span>
-        <button type="button" onClick={onClose} aria-label="关闭">×</button>
+    <>
+      <div className="draft-scrim" aria-hidden="true" onClick={onClose} />
+      <div className="draft-dialog" role="dialog" aria-modal="true" aria-label="codegraph.arch.toml 草案">
+        <div className="draft-dialog-head">
+          <strong>codegraph.arch.toml 草案</strong>
+          <span className="tabular">{draft.modules} 个模块</span>
+          <button type="button" onClick={onClose} aria-label="关闭">×</button>
+        </div>
+        <pre className="draft-dialog-body">{draft.content}</pre>
+        <div className="draft-dialog-actions">
+          <button
+            type="button"
+            className="summary-pill"
+            onClick={() => {
+              const text = draft.content;
+              if (navigator.clipboard) {
+                void navigator.clipboard.writeText(text).then(() => setCopied(true)).catch(() => setCopied(false));
+              }
+            }}
+          >{copied ? "已复制" : "复制"}</button>
+          <button type="button" className="summary-pill" onClick={download}>下载</button>
+          <span className="muted">也可以运行 `codegraph arch init` 原子写入工作区根。</span>
+        </div>
       </div>
-      <pre className="draft-dialog-body">{draft.content}</pre>
-      <div className="draft-dialog-actions">
-        <button
-          type="button"
-          className="summary-pill"
-          onClick={() => {
-            const text = draft.content;
-            if (navigator.clipboard) {
-              void navigator.clipboard.writeText(text).then(() => setCopied(true)).catch(() => setCopied(false));
-            }
-          }}
-        >{copied ? "已复制" : "复制"}</button>
-        <button type="button" className="summary-pill" onClick={download}>下载</button>
-        <span className="muted">也可以运行 `codegraph arch init` 原子写入工作区根。</span>
-      </div>
-    </div>
+    </>
   );
 }
 
@@ -414,6 +418,13 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
 
   const error = mode === "cluster" ? clusterQuery.error : reflexionQuery.error;
   const loading = mode === "cluster" ? clusterQuery.loading : reflexionQuery.loading;
+  // 首次进入(以及切换聚类/反射模式)必须等测量完成再适配一次视口:
+  // 否则按半布局边界结算,右侧那一列卡片会被裁在画布外。
+  const [fitRequest, setFitRequest] = useState(0);
+  const fitIdentity = useMemo(
+    () => (baseNodes.length > 0 ? `${mode}::${layoutSignature(baseNodes)}` : null),
+    [baseNodes, mode],
+  );
 
   const flow = (
     <ReactFlow
@@ -447,6 +458,11 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
       }}
     >
       <Background gap={24} size={1} color="var(--grid-dot)" />
+      <LayoutFitController
+        identity={fitIdentity}
+        nodeCount={baseNodes.length}
+        request={fitRequest}
+      />
       <Controls showInteractive={false} />
     </ReactFlow>
   );
@@ -541,7 +557,10 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
         onRecipe={onRecipe}
         onDraft={loadDraft}
         onResetFilters={resetFilters}
-        onResetLayout={() => interaction.resetLayout()}
+        onResetLayout={() => {
+          interaction.resetLayout();
+          setFitRequest((previous) => previous + 1);
+        }}
         canResetLayout={interaction.canReset}
       />
       {mode === "cluster" && cluster && cluster.clusters.length > 0 && (

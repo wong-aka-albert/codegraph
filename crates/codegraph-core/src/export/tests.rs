@@ -277,9 +277,13 @@ fn every_view_renders_in_every_format_deterministically() {
                 let first = export(*snapshot, &request);
                 let second = export(*snapshot, &request);
                 assert_eq!(first.content, second.content, "{name}/{format:?} 不确定");
+                let prefix = format.comment_prefix();
                 assert!(
-                    first.content.starts_with("// codegraph export"),
-                    "{name}/{format:?}"
+                    first
+                        .content
+                        .starts_with(&format!("{prefix} codegraph export")),
+                    "{name}/{format:?} 注释头不合 {prefix:?}:\n{}",
+                    first.content
                 );
                 assert!(
                     first.content.contains(&format!("view={name}")),
@@ -289,7 +293,7 @@ fn every_view_renders_in_every_format_deterministically() {
                 let body_lines = first
                     .content
                     .lines()
-                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .filter(|line| !line.trim_start().starts_with(prefix))
                     .count();
                 assert!(
                     body_lines >= 2,
@@ -390,10 +394,48 @@ fn likec4_emits_valid_specification_model_and_views() {
             assert!(document.content.contains("specification {"), "{name}");
             assert!(document.content.contains("model {"), "{name}");
             assert!(document.content.contains("views {"), "{name}");
+            // 关系种类只能声明成 `relationship <kind>`;`relationship -> a, b` 不是合法语法。
+            assert!(!document.content.contains("relationship ->"), "{name}");
             assert!(
                 document.content.contains(&format!("view {name} {{")),
                 "{name}"
             );
+        }
+    });
+}
+
+#[test]
+fn each_format_uses_its_own_comment_prefix() {
+    let graph = fixture();
+    with_snapshots(&graph, |snapshots| {
+        let (_, snapshot) = snapshots.first().expect("snapshot");
+        for (format, prefix) in [
+            (ExportFormat::Mermaid, "%%"),
+            (ExportFormat::D2, "#"),
+            (ExportFormat::Likec4, "//"),
+        ] {
+            let document = export(
+                *snapshot,
+                &ExportRequest {
+                    format,
+                    ..ExportRequest::default()
+                },
+            );
+            assert!(
+                document.content.starts_with(&format!("{prefix} ")),
+                "{format:?} 首行不是 {prefix:?} 注释:\n{}",
+                document.content
+            );
+            // 别的格式的注释符不能出现在首行(否则外部渲染器第一行就报错)。
+            for other in ["//", "%%", "#"] {
+                if other == prefix {
+                    continue;
+                }
+                assert!(
+                    !document.content.starts_with(&format!("{other} ")),
+                    "{format:?} 首行混进了 {other:?}"
+                );
+            }
         }
     });
 }
@@ -517,7 +559,129 @@ fn empty_views_still_render_with_honest_hints() {
     assert!(document.content.contains("flowchart TB"));
     let events = EventsView::default();
     let document = export(ViewSnapshot::Events(&events), &ExportRequest::default());
-    assert!(document.content.contains("// note: 没有事件通道"));
+    assert!(
+        document.content.contains("%% note: 没有事件通道"),
+        "{}",
+        document.content
+    );
+}
+
+#[test]
+fn dual_role_party_is_rendered_once_per_side() {
+    // 同一个函数既发布又订阅:两侧各是一个节点,不能出现「同一个 ID 声明两次」。
+    let mut graph = Graph::new();
+    graph.add_node(Node::file("src/a.rs"));
+    graph.add_node(node(
+        "src/a.rs::run",
+        "run",
+        NodeKind::Function,
+        "src/a.rs",
+        10,
+    ));
+    graph.add_node(node(
+        "event:bus:order.created",
+        "bus:order.created",
+        NodeKind::EventChannel,
+        "src/a.rs",
+        1,
+    ));
+    graph.add_edge(edge(
+        "src/a.rs::run",
+        "event:bus:order.created",
+        Relation::PublishesEvent,
+        "src/a.rs",
+        12,
+    ));
+    graph.add_edge(edge(
+        "event:bus:order.created",
+        "src/a.rs::run",
+        Relation::SubscribesEvent,
+        "src/a.rs",
+        14,
+    ));
+    let view = events_view(&graph, &EventsOptions::default());
+    assert_eq!(view.parties.len(), 2, "{:?}", view.parties);
+    let document = export(
+        ViewSnapshot::Events(&view),
+        &ExportRequest {
+            format: ExportFormat::Mermaid,
+            ..ExportRequest::default()
+        },
+    );
+    let declared: Vec<&str> = document
+        .content
+        .lines()
+        .filter(|line| line.contains("(\"run\")"))
+        .map(|line| line.trim_start().split('(').next().unwrap_or(""))
+        .collect();
+    assert_eq!(declared.len(), 2, "{}", document.content);
+    assert_ne!(declared[0], declared[1], "{}", document.content);
+}
+
+#[test]
+fn d2_edges_carry_their_container_path() {
+    let graph = fixture();
+    let view = events_view(&graph, &EventsOptions::default());
+    let document = export(
+        ViewSnapshot::Events(&view),
+        &ExportRequest {
+            format: ExportFormat::D2,
+            ..ExportRequest::default()
+        },
+    );
+    // 容器里的节点:边必须写成 `g<组>.nX`,否则 D2 会在容器外新建孤立节点。
+    let edges: Vec<&str> = document
+        .content
+        .lines()
+        .filter(|line| line.contains(" -> "))
+        .collect();
+    assert!(!edges.is_empty(), "{}", document.content);
+    assert!(
+        edges.iter().all(|line| {
+            line.starts_with("g0.") || line.starts_with("g1.") || line.starts_with("g2.")
+        }),
+        "{}",
+        document.content
+    );
+    assert!(
+        edges.iter().any(|line| line.contains(" -> g1.")),
+        "缺发布方→通道边:\n{}",
+        document.content
+    );
+    assert!(
+        edges.iter().any(|line| line.contains(" -> g2.")),
+        "缺通道→消费方边:\n{}",
+        document.content
+    );
+}
+
+#[test]
+fn data_model_ownership_keeps_party_nodes_and_edges() {
+    let graph = fixture();
+    let view = data_model_view(&graph, &DataModelOptions::default());
+    assert!(!view.parties.is_empty(), "{:?}", view.parties);
+    let document = export(ViewSnapshot::DataModel(&view), &ExportRequest::default());
+    // 表 1 + 读写方 2:读写方不进节点列表,`reads_table`/`writes_table` 会被预算整段丢掉。
+    assert!(
+        document.node_count >= view.parties.len() + view.tables.len(),
+        "{}",
+        document.content
+    );
+    assert!(
+        document.edge_count >= 2,
+        "读写边被丢光了:\n{}",
+        document.content
+    );
+    assert!(
+        document.content.contains("reads_table"),
+        "{}",
+        document.content
+    );
+    assert!(
+        document.content.contains("writes_table"),
+        "{}",
+        document.content
+    );
 }
 
 #[test]

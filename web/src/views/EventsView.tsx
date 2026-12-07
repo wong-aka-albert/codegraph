@@ -36,8 +36,9 @@ import type {
 } from "../api/types";
 import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
 import { kindIcon, shortPath, type InspectorNode } from "../components/ui";
-import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
+import { useInteractiveGraph, layoutSignature } from "../hooks/useInteractiveGraph";
 import { useData } from "../hooks/useData";
+import { LayoutFitController } from "./dataModelFit";
 import {
   EVENTS_LAYOUT_OPTIONS,
   EVENT_BUS_ID,
@@ -293,6 +294,13 @@ export function EventsView({
   }, [layout.edges, links]);
 
   const interaction = useInteractiveGraph(baseNodes, baseEdges);
+  // 三段流的边缘列(尤其 Blast Radius 之后的新高亮)必须重新适配一次视口:
+  // 身份只吃布局坐标签名,hover/选中/overlay 不触发,不会抢用户的缩放。
+  const [fitRequest, setFitRequest] = useState(0);
+  const fitIdentity = useMemo(
+    () => (baseNodes.length > 0 ? `events::${layoutSignature(baseNodes)}` : null),
+    [baseNodes],
+  );
 
   if (query.error) {
     return <div className="events-view"><div className="view-message error">事件流查询失败：{query.error}</div></div>;
@@ -308,7 +316,10 @@ export function EventsView({
         data={data}
         consumer={consumer}
         onRecipe={onRecipe}
-        onResetLayout={() => interaction.resetLayout()}
+        onResetLayout={() => {
+          interaction.resetLayout();
+          setFitRequest((previous) => previous + 1);
+        }}
         canResetLayout={interaction.canReset}
       />
       {data.total_count > 0 && (
@@ -388,6 +399,12 @@ export function EventsView({
             }}
           >
             <Background gap={24} size={1} color="var(--grid-dot)" />
+            <LayoutFitController
+              identity={fitIdentity}
+              nodeCount={baseNodes.length}
+              // Blast 开关会改变高亮集合而布局不变:显式换一个 request 序号再适配一次。
+              request={fitRequest + (recipe.impact ? 1 : 0)}
+            />
             <Controls showInteractive={false} />
           </ReactFlow>
         )}

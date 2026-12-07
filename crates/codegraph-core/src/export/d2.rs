@@ -6,6 +6,7 @@
 //! 纪律:容器/节点/边顺序完全沿用中间图;ID 来自 [`IdMap`](super::IdMap),
 //! 标签统一经过 [`clean_label`](super::clean_label)。
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::{
@@ -51,8 +52,22 @@ fn render_flow(diagram: &Diagram, ids: &IdMap<'_>, out: &mut String) {
     for node in diagram.nodes.iter().filter(|node| node.group.is_none()) {
         write_node(node, ids, out, 0);
     }
+    // 节点定义在 `gN { … }` 容器里,跨容器连边必须带容器路径(`g0.n0 -> g1.n1`);
+    // 只写 `n0 -> n1` 会被 D2 当成容器外新建的孤立节点。
+    let group_of: BTreeMap<&str, usize> = diagram
+        .nodes
+        .iter()
+        .filter_map(|node| node.group.map(|group| (node.raw_id.as_str(), group)))
+        .collect();
+    let endpoint = |raw: &str| -> Option<String> {
+        let id = ids.get(raw)?;
+        match group_of.get(raw) {
+            Some(group) => Some(format!("g{group}.{id}")),
+            None => Some(id.to_string()),
+        }
+    };
     for edge in &diagram.edges {
-        let (Some(src), Some(dst)) = (ids.get(&edge.src), ids.get(&edge.dst)) else {
+        let (Some(src), Some(dst)) = (endpoint(&edge.src), endpoint(&edge.dst)) else {
             continue;
         };
         let label = clean_label(&edge.label);

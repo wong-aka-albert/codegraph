@@ -103,8 +103,11 @@ interface ControllerProps {
 /**
  * 必须渲染在 `<ReactFlow>` 内部（它要用 flow 的 store/hook）。
  * 只做一件事：测量完成后按当前布局身份适配一次；同一身份只适配一次。
+ *
+ * 数据模型、事件流、逻辑反射共用同一套口径：身份来自布局坐标签名，
+ * hover/选中/overlay/拖拽都不改身份，因此不会重置用户的缩放与平移。
  */
-export function DataModelFitController({ identity, nodeCount, request = 0 }: ControllerProps) {
+export function LayoutFitController({ identity, nodeCount, request = 0 }: ControllerProps) {
   const flow = useReactFlow();
   const nodesInitialized = useNodesInitialized();
   const containerReady = useStore((state) => state.width > 0 && state.height > 0);

@@ -14,7 +14,7 @@
  *   因此竞态下不会把新表/参与方挂到上一轮旧容器里;
  * - 复合容器保留 `sections` 转绝对坐标的既有链路，`elevateNodesOnSelect={false}`;
  * - 初始视口不用 ReactFlow 的 `fitView` prop（它在节点量完尺寸前就结算，会按半布局
- *   边界把 zoom 夹到 1 而裁掉右侧表卡），改由 [`DataModelFitController`] 在测量
+ *   边界把 zoom 夹到 1 而裁掉右侧表卡），改由 [`LayoutFitController`] 在测量
  *   完成后按当前布局身份适配一次;hover/选中/Inspector/Overlay/拖拽/面板尺寸变化
  *   都不改布局身份，因此不会重置用户的缩放与平移;
  * - 不引入 `markerEnd`：线身与箭头统一交给 `ElkOrthogonalEdge` + `arrowGeometry`，
@@ -74,7 +74,7 @@ import {
   pathEdgeFromDataEdge,
   type DataEmptyState,
 } from "./dataModelShared";
-import { DataModelFitController, DATA_MODEL_FIT_OPTIONS, dataModelFitIdentity } from "./dataModelFit";
+import { LayoutFitController, DATA_MODEL_FIT_OPTIONS, dataModelFitIdentity } from "./dataModelFit";
 import { DataModelToolbar, DATA_DEFAULTS } from "./DataModelToolbar";
 
 type ContainerNode = Node<{ container: DataContainer } & Record<string, unknown>, "dataContainer">;
@@ -604,7 +604,7 @@ export function DataModelView({
             }}
           >
             <Background gap={24} size={1} color="var(--grid-dot)" />
-            <DataModelFitController
+            <LayoutFitController
               identity={fitIdentity}
               nodeCount={baseNodes.length}
               request={fitRequest}

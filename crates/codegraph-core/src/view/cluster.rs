@@ -387,7 +387,11 @@ fn aggregate(graph: &WeightedGraph, partition: &[usize], count: usize) -> Weight
     let mut degree = vec![0.0; count];
     let mut total_weight = 0.0;
     for node in 0..graph.len() {
-        self_weight[partition[node]] += graph.self_weight[node];
+        let self_loop = graph.self_weight[node];
+        if self_loop > 0.0 {
+            self_weight[partition[node]] += self_loop;
+            total_weight += self_loop;
+        }
         for (neighbor, weight) in &graph.adjacency[node] {
             if *neighbor <= node {
                 continue;
@@ -395,8 +399,9 @@ fn aggregate(graph: &WeightedGraph, partition: &[usize], count: usize) -> Weight
             let left = partition[node];
             let right = partition[*neighbor];
             if left == right {
+                // 同社区内部边只累计到 `self_weight`;它的度(2×)与总权(1×)在下面统一汇总,
+                // 这里再算一遍就会把内部权重翻倍计进模块度。
                 self_weight[left] += *weight;
-                degree[left] += 2.0 * *weight;
             } else {
                 let key = if left < right {
                     (left, right)
@@ -422,7 +427,6 @@ fn aggregate(graph: &WeightedGraph, partition: &[usize], count: usize) -> Weight
         neighbors.sort_by_key(|(neighbor, _)| *neighbor);
     }
     for (index, weight) in self_weight.iter().enumerate() {
-        total_weight += *weight;
         degree[index] += 2.0 * *weight;
     }
     WeightedGraph {
@@ -1022,6 +1026,45 @@ mod tests {
         assert_eq!(orders.coupling, 1);
         assert_eq!(view.edges.len(), 1);
         assert_eq!(view.edges[0].ref_count, 1);
+    }
+
+    #[test]
+    fn aggregation_preserves_total_weight_and_degree_sums() {
+        // 4 节点 4 条边:前两个与后两个各成一组,再看两层折叠后的守恒量。
+        let mut edges: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+        edges.insert((0, 1), 2.0);
+        edges.insert((1, 2), 3.0);
+        edges.insert((0, 2), 1.5);
+        edges.insert((2, 3), 0.5);
+        let base = WeightedGraph::from_undirected(4, &edges);
+        assert!((base.total_weight - 7.0).abs() < 1e-9);
+
+        let first = aggregate(&base, &[0, 0, 1, 1], 2);
+        assert!(
+            (first.total_weight - base.total_weight).abs() < 1e-9,
+            "第一层总权翻了:{} vs {}",
+            first.total_weight,
+            base.total_weight
+        );
+        let degree_sum: f64 = first.degree.iter().sum();
+        assert!(
+            (degree_sum - 2.0 * first.total_weight).abs() < 1e-9,
+            "第一层度不守恒:{degree_sum} vs {}",
+            2.0 * first.total_weight
+        );
+        assert!((first.self_weight[0] - 2.0).abs() < 1e-9);
+        assert!((first.self_weight[1] - 0.5).abs() < 1e-9);
+
+        // 第二层:整体合成一个超节点,所有边都变成自权重,总权仍必须是 7.0。
+        let second = aggregate(&first, &[0, 0], 1);
+        assert!(
+            (second.total_weight - base.total_weight).abs() < 1e-9,
+            "第二层总权翻了:{} vs {}",
+            second.total_weight,
+            base.total_weight
+        );
+        assert!((second.self_weight[0] - base.total_weight).abs() < 1e-9);
+        assert!((second.degree[0] - 2.0 * base.total_weight).abs() < 1e-9);
     }
 
     #[test]
