@@ -1835,3 +1835,137 @@ fn callers_prioritizes_production_over_tests() {
         .unwrap_or_default();
     assert_eq!(labels, vec!["handler", "check"]);
 }
+
+#[test]
+fn query_architecture_check_proposed_reports_verdict_and_bridges() {
+    let directory = tempfile::tempdir().unwrap();
+    // web 只能经 bridge 访问 core;web → core 被 forbid 明确禁止。
+    std::fs::write(
+        directory.path().join("codegraph.arch.toml"),
+        r#"
+version = 1
+mode = "allowlist"
+[[modules]]
+id = "web"
+include = ["web/**"]
+[[modules]]
+id = "core"
+include = ["core/**"]
+[[modules]]
+id = "bridge"
+include = ["bridge/**"]
+[[allow]]
+from = "web"
+to = "bridge"
+[[allow]]
+from = "bridge"
+to = "core"
+[[forbid]]
+from = "web"
+to = "core"
+relations = ["calls"]
+reason = "前端不得直接调用核心"
+"#,
+    )
+    .unwrap();
+    let root = codegraph_core::display_path(&std::fs::canonicalize(directory.path()).unwrap());
+    let mut graph = Graph::new();
+    for file in ["web/src/app.ts", "core/src/lib.rs", "bridge/src/lib.rs"] {
+        graph.add_node(Node::file_with_meta(file, 10, Some("rust")));
+    }
+    // 现状:core → web 已存在,所以"拟议 web → core"会闭合成环。
+    for (id, label, file, line) in [
+        ("web/src/app.ts::caller", "caller", "web/src/app.ts", 2u32),
+        ("core/src/lib.rs::run", "run", "core/src/lib.rs", 2),
+        ("bridge/src/lib.rs::hop", "hop", "bridge/src/lib.rs", 2),
+    ] {
+        graph.add_node(Node {
+            id: id.into(),
+            label: label.into(),
+            kind: NodeKind::Function,
+            file: file.into(),
+            line,
+            end_line: line + 1,
+            signature: Some(format!("fn {label}()")),
+            language: Some("rust".into()),
+        });
+    }
+    graph.add_edge(Edge {
+        src: "core/src/lib.rs::run".into(),
+        dst: "web/src/app.ts::caller".into(),
+        relation: Relation::Calls,
+        confidence: Confidence::Extracted,
+        file: Some("core/src/lib.rs".into()),
+        line: 5,
+    });
+    let service = GraphService::from_graph(graph, root);
+
+    // 1) 合法:web → bridge。
+    let allowed = call(
+        &service,
+        "query_architecture_check",
+        &json!({ "mode": "proposed", "from": "web", "to": "bridge" }),
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&text(&allowed)).unwrap();
+    assert_eq!(parsed["mode"], "proposed");
+    assert_eq!(parsed["configured"], true);
+    assert_eq!(parsed["verdict"], "allowed", "{parsed}");
+    assert_eq!(parsed["from_module"], "web");
+    assert_eq!(parsed["to_module"], "bridge");
+    assert!(parsed["freshness"].is_object(), "视图工具也要带信封");
+
+    // 2) 被 forbid 拒绝 + 推荐合法中转 bridge。
+    let denied = call(
+        &service,
+        "query_architecture_check",
+        &json!({ "mode": "proposed", "from": "web", "to": "core", "relation": "calls" }),
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&text(&denied)).unwrap();
+    assert_eq!(parsed["verdict"], "denied_by_forbid", "{parsed}");
+    assert_eq!(parsed["reason"], "前端不得直接调用核心");
+    assert_eq!(parsed["suggested_bridges"][0], "bridge", "{parsed}");
+    // 现有 core → web 边让这条拟议成环。
+    assert_eq!(parsed["creates_module_cycle"], true, "{parsed}");
+
+    // 3) 文件路径入参同样可用;未命中模块时给出引导而不是 isError。
+    let by_file = call(
+        &service,
+        "query_architecture_check",
+        &json!({ "mode": "proposed", "from": "web/src/app.ts", "to": "nonexistent/x.rs" }),
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&text(&by_file)).unwrap();
+    assert_eq!(parsed["verdict"], "unmapped_endpoint", "{parsed}");
+    assert_eq!(by_file["isError"], false);
+
+    // 4) 未知关系名直接报参数错误。
+    let bad = call(
+        &service,
+        "query_architecture_check",
+        &json!({ "mode": "proposed", "from": "web", "to": "bridge", "relation": "teleports" }),
+    )
+    .expect_err("未知关系应报错");
+    assert_eq!(bad.code, "INVALID_ARGUMENT");
+
+    // 5) 未配置规则文件:isError=false + configured=false 引导。
+    let bare = GraphService::from_graph(Graph::new(), "/repo-without-spec");
+    let unconfigured = call(
+        &bare,
+        "query_architecture_check",
+        &json!({ "mode": "proposed", "from": "web", "to": "core" }),
+    )
+    .unwrap();
+    assert_eq!(unconfigured["isError"], false);
+    let parsed: Value = serde_json::from_str(&text(&unconfigured)).unwrap();
+    assert_eq!(parsed["configured"], false, "{parsed}");
+    assert!(
+        parsed["hints"]
+            .as_array()
+            .is_some_and(|hints| hints.iter().any(|hint| hint
+                .as_str()
+                .is_some_and(|text| text.contains("codegraph arch init")))),
+        "{parsed}"
+    );
+}

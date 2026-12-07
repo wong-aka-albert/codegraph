@@ -23,16 +23,15 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use codegraph_core::{
-    ARCH_SPEC_FILE, ArchInitOptions, AuditOptions, CallSite, ClusterOptions,
-    DEFAULT_IMPACT_RELATIONS, ExtractorRegistry, FilterOptions, Graph, GraphFile, Impact,
-    IndexCache, IndexOptions, IndexResult, QueryOptions, ReflexionOptions, SymbolQuery,
-    arch_init_draft, audit, callees, callers, display_path, find_arch_spec, impact_many,
-    import_cycles, load_arch_spec, reflexion_view, resolve_target, search,
+    AuditOptions, CallSite, DEFAULT_IMPACT_RELATIONS, ExtractorRegistry, Graph, GraphFile, Impact,
+    IndexCache, IndexOptions, IndexResult, QueryOptions, SymbolQuery, audit, callees, callers,
+    display_path, impact_many, import_cycles, resolve_target, search,
 };
 use codegraph_mcp::{GraphService, McpServer, Toolset};
 use codegraph_rust::RustExtractor;
 use codegraph_viz_server::Bridge;
 
+mod arch_cmd;
 mod export_cmd;
 mod watch;
 
@@ -222,7 +221,7 @@ enum Command {
     /// 架构治理:`codegraph.arch.toml` 四态校验与草案生成。
     Arch {
         #[command(subcommand)]
-        command: ArchCommand,
+        command: arch_cmd::ArchCommand,
     },
     /// 把视图导出成 Mermaid / D2 / LikeC4;或同步 Markdown 里的 codegraph 围栏。
     Export(Box<export_cmd::ExportCli>),
@@ -261,10 +260,31 @@ impl From<McpToolset> for Toolset {
     }
 }
 
+/// 带显式退出码的 CLI 错误(架构 Hook 用 `2` 表示"阻断",与三端宿主契约一致)。
+#[derive(Debug)]
+pub(crate) struct CliExitError {
+    /// 进程退出码。
+    pub code: u8,
+    /// 一句话摘要(打到 stderr)。
+    pub message: String,
+}
+
+impl std::fmt::Display for CliExitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliExitError {}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if let Some(exit) = error.downcast_ref::<CliExitError>() {
+                eprintln!("codegraph: {}", exit.message);
+                return ExitCode::from(exit.code);
+            }
             eprintln!("codegraph: {error}");
             ExitCode::FAILURE
         }
@@ -352,286 +372,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             no_open,
             dev_ui,
         } => viz(&graph, port, no_open, dev_ui),
-        Command::Arch { command } => arch(command),
+        Command::Arch { command } => arch_cmd::run(command),
         Command::Export(args) => export_cmd::run(args.into_args()),
     }
-}
-
-/// `arch` 子命令。
-#[derive(Debug, Subcommand)]
-enum ArchCommand {
-    /// 校验架构规则:存在 Divergent(或开启 --fail-on-unmapped 且有未归档文件)时返回非 0。
-    Check {
-        /// 图文件。
-        #[arg(long, default_value = ".codegraph/graph.json")]
-        graph: PathBuf,
-        /// 规则文件(缺省在工作区根查找 codegraph.arch.toml)。
-        #[arg(long, value_name = "FILE")]
-        config: Option<PathBuf>,
-        /// 存在未归档文件时也失败(CI 收紧口径)。
-        #[arg(long)]
-        fail_on_unmapped: bool,
-        /// 输出完整 JSON(含证据与模块明细)。
-        #[arg(long)]
-        json: bool,
-    },
-    /// 基于当前依赖图生成 codegraph.arch.toml 草案(确定性,不覆盖已有文件)。
-    Init {
-        /// 图文件。
-        #[arg(long, default_value = ".codegraph/graph.json")]
-        graph: PathBuf,
-        /// 输出文件。
-        #[arg(long, default_value = "codegraph.arch.toml")]
-        out: PathBuf,
-        /// 聚类分辨率 γ(0.4..=2.5)。
-        #[arg(long, default_value_t = 1.0)]
-        resolution: f64,
-        /// 最小域文件数。
-        #[arg(long, default_value_t = 2)]
-        min_cluster_size: usize,
-        /// 最多生成多少个模块。
-        #[arg(long, default_value_t = 40)]
-        max_modules: usize,
-        /// 最多生成多少条 [[allow]]。
-        #[arg(long, default_value_t = 400)]
-        max_rules: usize,
-        /// 覆盖已存在的文件。
-        #[arg(long)]
-        force: bool,
-        /// 打印到 stdout,不写文件。
-        #[arg(long)]
-        stdout: bool,
-    },
-    /// 把规则文件解析成 ArchSpec JSON(离线 WASM 工作台用 `?archspec=` 加载)。
-    Spec {
-        /// 规则文件(缺省在工作区根查找 codegraph.arch.toml)。
-        #[arg(long, value_name = "FILE")]
-        config: Option<PathBuf>,
-        /// 查找规则文件的工作区根。
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// 输出文件(缺省打印到 stdout)。
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-}
-
-/// 解析规则文件并输出 ArchSpec JSON。
-///
-/// TOML 只在宿主层解析;离线 WASM 工作台拿这份 JSON 调 `VizEngine::reflexion`。
-fn arch_spec(
-    config: &Option<PathBuf>,
-    root: &std::path::Path,
-    out: Option<&std::path::Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let path = match config {
-        Some(path) => path.clone(),
-        None => find_arch_spec(root).ok_or_else(|| {
-            format!(
-                "没找到 {ARCH_SPEC_FILE}(在 {} 下);用 --config <file> 指定",
-                display_path(root)
-            )
-        })?,
-    };
-    let spec = load_arch_spec(&path)?;
-    // `ArchSpec` 只实现 Deserialize(输入型),这里按 WASM 绑定需要的字段显式序列化。
-    let modules: Vec<serde_json::Value> = spec
-        .modules
-        .iter()
-        .map(|module| {
-            serde_json::json!({
-                "id": module.id,
-                "label": module.label,
-                "include": module.include,
-                "exclude": module.exclude,
-            })
-        })
-        .collect();
-    let rules = |rules: &[codegraph_core::ArchRule]| -> Vec<serde_json::Value> {
-        rules
-            .iter()
-            .map(|rule| {
-                serde_json::json!({
-                    "from": rule.from,
-                    "to": rule.to,
-                    "relations": rule.relations,
-                    "reason": rule.reason,
-                })
-            })
-            .collect()
-    };
-    let json = serde_json::to_string_pretty(&serde_json::json!({
-        "version": spec.version,
-        "mode": if matches!(spec.mode, codegraph_core::ArchMode::Denylist) { "denylist" } else { "allowlist" },
-        "modules": modules,
-        "allow": rules(&spec.allow),
-        "forbid": rules(&spec.forbid),
-    }))?;
-    match out {
-        Some(path) => {
-            std::fs::write(path, json.as_bytes())?;
-            println!(
-                "已写出 ArchSpec JSON → {}({} 模块 / {} allow / {} forbid)",
-                display_path(path),
-                spec.modules.len(),
-                spec.allow.len(),
-                spec.forbid.len()
-            );
-        }
-        None => println!("{json}"),
-    }
-    Ok(())
-}
-
-/// `codegraph arch` 入口。
-fn arch(command: ArchCommand) -> Result<(), Box<dyn std::error::Error>> {
-    match command {
-        ArchCommand::Check {
-            graph,
-            config,
-            fail_on_unmapped,
-            json,
-        } => arch_check(&graph, config.as_deref(), fail_on_unmapped, json),
-        ArchCommand::Spec { config, root, out } => arch_spec(&config, &root, out.as_deref()),
-        ArchCommand::Init {
-            graph,
-            out,
-            resolution,
-            min_cluster_size,
-            max_modules,
-            max_rules,
-            force,
-            stdout,
-        } => arch_init(
-            &graph,
-            &out,
-            ArchInitOptions {
-                cluster: ClusterOptions {
-                    filters: FilterOptions {
-                        hide_tests: true,
-                        ..FilterOptions::default()
-                    },
-                    resolution,
-                    min_cluster_size,
-                    ..ClusterOptions::default()
-                },
-                max_modules,
-                max_rules,
-            },
-            force,
-            stdout,
-        ),
-    }
-}
-
-/// 四态校验;违规时以 `Err` 结束进程(CI 红线)。
-fn arch_check(
-    graph_path: &std::path::Path,
-    config: Option<&std::path::Path>,
-    fail_on_unmapped: bool,
-    json: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let graph = GraphFile::load(graph_path)?.to_graph()?;
-    let config_path = match config {
-        Some(path) => path.to_path_buf(),
-        None => find_arch_spec(std::path::Path::new(".")).ok_or_else(|| {
-            format!("当前目录没有 {ARCH_SPEC_FILE};先运行 `codegraph arch init` 生成草案")
-        })?,
-    };
-    let spec = load_arch_spec(&config_path)?;
-    let view = reflexion_view(&graph, &spec, &ReflexionOptions::default());
-    if json {
-        println!("{}", serde_json::to_string_pretty(&view)?);
-    } else {
-        println!(
-            "架构反射 {} ({}): 模块 {} · 文件 {} · 一致 {} · 违规 {} · 缺失 {} · 未归档 {}",
-            display_path(&config_path),
-            match spec.mode {
-                codegraph_core::ArchMode::Allowlist => "allowlist",
-                codegraph_core::ArchMode::Denylist => "denylist",
-            },
-            view.summary.module_count,
-            view.summary.file_count,
-            view.summary.convergent_count,
-            view.summary.divergent_count,
-            view.summary.absent_count,
-            view.summary.unmapped_files,
-        );
-        for edge in view
-            .edges
-            .iter()
-            .filter(|edge| edge.state == codegraph_core::ReflexionState::Divergent)
-        {
-            println!(
-                "  ✗ {} → {}  [{}]  {} 条引用",
-                edge.src,
-                edge.dst,
-                edge.reason.as_deref().unwrap_or("违规"),
-                edge.ref_count
-            );
-            for sample in edge.sample_callsites.iter().take(3) {
-                println!(
-                    "      {}:{}  [{}]",
-                    sample.file.as_deref().unwrap_or("?"),
-                    sample.line,
-                    sample.relation.as_str()
-                );
-            }
-        }
-        for rule in &view.absent_rules {
-            println!("  ! 缺失规则 {} → {}(代码里没有这条边)", rule.from, rule.to);
-        }
-        for file in view.unmapped_files.iter().take(10) {
-            println!("  ! 未归档 {}  ({})", file.file, file.group);
-        }
-        for warning in &view.warnings {
-            println!("  · {warning}");
-        }
-    }
-    if view.summary.divergent_count > 0 {
-        return Err(format!(
-            "架构违规:{} 条 Divergent 跨模块依赖(见上文明细)",
-            view.summary.divergent_count
-        )
-        .into());
-    }
-    if fail_on_unmapped && view.summary.unmapped_files > 0 {
-        return Err(format!(
-            "{} 个文件未归档到任何 [[modules]]",
-            view.summary.unmapped_files
-        )
-        .into());
-    }
-    Ok(())
-}
-
-/// 生成草案;默认不覆盖已有规则文件。
-fn arch_init(
-    graph_path: &std::path::Path,
-    out: &std::path::Path,
-    options: ArchInitOptions,
-    force: bool,
-    stdout: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let graph = GraphFile::load(graph_path)?.to_graph()?;
-    let draft = arch_init_draft(&graph, &options);
-    if stdout {
-        println!("{draft}");
-        return Ok(());
-    }
-    if out.exists() && !force {
-        return Err(format!("{} 已存在;确认要覆盖时加 --force", display_path(out)).into());
-    }
-    let temporary = out.with_extension("toml.tmp");
-    std::fs::write(&temporary, draft.as_bytes())?;
-    std::fs::rename(&temporary, out)?;
-    println!(
-        "已生成 {}({} 行,{} 个模块);下一步: `codegraph arch check`",
-        display_path(out),
-        draft.lines().count(),
-        draft.matches("[[modules]]").count()
-    );
-    Ok(())
 }
 
 /// 打开只读本地 Web 工作台。

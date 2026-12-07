@@ -28,10 +28,11 @@ use codegraph_core::{
     ContractProtocol, ContractSide, DataModelEdge, DataModelOptions, DataModelView, DataPartyNode,
     DataTableNode, DataViewMode, DomainOptions, EventBroker, EventChannelHealth, EventSide,
     EventsOptions, ExportFormat, ExportRequest, ExportView, ExportViewOptions, FilterOptions,
-    FlowLaneGranularity, FlowOptions, GraphFile, NodeKind, ReflexionOptions, ReflexionState,
-    Relation, architecture_view, cluster_view, contracts_view, contributing_links_for_endpoints,
-    data_model_view, domain_model_view, entry_flow_view, events_view, export_view, find_arch_spec,
-    load_arch_spec, reflexion_view,
+    FlowLaneGranularity, FlowOptions, GraphFile, NodeKind, ProposedCheckRequest, ProposedVerdict,
+    ReflexionOptions, ReflexionState, Relation, architecture_view, check_proposed_dependency,
+    cluster_view, contracts_view, contributing_links_for_endpoints, data_model_view,
+    domain_model_view, entry_flow_view, events_view, export_view, find_arch_spec, load_arch_spec,
+    reflexion_view,
 };
 use serde_json::{Value, json};
 
@@ -39,7 +40,7 @@ use crate::service::GraphService;
 
 use super::{
     ToolError, add_notes, argument_tokens, graph, hints, json_enveloped, optional_text,
-    optional_usize, resolve, strict_text_argument,
+    optional_usize, required_str, resolve, strict_text_argument,
 };
 
 pub(super) fn architecture(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
@@ -810,8 +811,8 @@ pub(super) fn query_architecture_check(
     args: &Value,
 ) -> Result<Value, ToolError> {
     let mode = strict_text_argument(args, "mode")?.unwrap_or_else(|| "cluster".to_string());
-    if !matches!(mode.as_str(), "cluster" | "reflexion") {
-        return Err(ToolError::invalid("mode 仅支持 cluster/reflexion"));
+    if !matches!(mode.as_str(), "cluster" | "reflexion" | "proposed") {
+        return Err(ToolError::invalid("mode 仅支持 cluster/reflexion/proposed"));
     }
     let hide_tests = args
         .get("hide_tests")
@@ -909,6 +910,72 @@ pub(super) fn query_architecture_check(
     }
 
     let root = service.root();
+
+    if mode == "proposed" {
+        // 动笔前的拟议依赖预检:一次调用拿到合规判定 + 成环告警 + 合法替代。
+        let from = required_str(args, "from")?.to_string();
+        let to = required_str(args, "to")?.to_string();
+        let relation = match strict_text_argument(args, "relation")? {
+            None => None,
+            Some(token) => Some(codegraph_core::relation_token(&token).ok_or_else(|| {
+                ToolError::invalid(format!(
+                    "未知关系 {token};用 imports/calls/writes_table 等规范短名"
+                ))
+            })?),
+        };
+        let Some(path) = find_arch_spec(Path::new(&root)) else {
+            return Ok(json_enveloped(
+                service,
+                json!({
+                    "mode": "proposed",
+                    "configured": false,
+                    "config_path": "codegraph.arch.toml",
+                    "request": { "from": from, "to": to },
+                    "hints": [format!(
+                        "工作区 {root} 没有 codegraph.arch.toml;先运行 `codegraph arch init` 生成草案,或改用 mode=\"cluster\""
+                    )],
+                }),
+            ));
+        };
+        let spec = load_arch_spec(&path).map_err(|error| ToolError::invalid(error.to_string()))?;
+        let result =
+            check_proposed_dependency(&graph, &spec, &ProposedCheckRequest { from, to, relation });
+        let mut notes = hints(service, false, None);
+        match result.verdict {
+            ProposedVerdict::Allowed => {
+                notes.push("规则允许这条依赖;仍要按 result.reason 核对成环告警。".into())
+            }
+            ProposedVerdict::SameModule => {
+                notes.push("两端同模块:模块级规则不约束,但别绕开更细的分层约束。".into())
+            }
+            ProposedVerdict::DeniedByForbid | ProposedVerdict::DeniedByAllowlist => {
+                if result.suggested_bridges.is_empty() {
+                    notes.push(
+                        "这条依赖没有合法中转模块:要么改规则(codegraph.arch.toml),要么改设计。"
+                            .into(),
+                    );
+                } else {
+                    notes.push(format!(
+                        "可改成经 {} 中转的合法链路,或在规则里显式声明。",
+                        result.suggested_bridges.join(" / ")
+                    ));
+                }
+            }
+            ProposedVerdict::UnmappedEndpoint => {
+                notes.push("端点没命中模块:先 `query_architecture_check`(mode=reflexion) 看 modules 与 unmapped。".into())
+            }
+        }
+        let payload = serde_json::to_value(&result).map_err(ToolError::internal)?;
+        let mut payload = payload;
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("mode".into(), json!("proposed"));
+            object.insert("configured".into(), json!(true));
+            object.insert("config_path".into(), json!("codegraph.arch.toml"));
+            add_notes(&mut payload, &notes);
+        }
+        return Ok(json_enveloped(service, payload));
+    }
+
     let Some(path) = find_arch_spec(Path::new(&root)) else {
         return Ok(json_enveloped(
             service,
