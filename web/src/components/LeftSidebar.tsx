@@ -44,7 +44,8 @@ export function LeftSidebar(props: Props) {
   const isBusiness = props.recipe.view === "flow"
     || props.recipe.view === "domain"
     || props.recipe.view === "contracts"
-    || props.recipe.view === "data_model";
+    || props.recipe.view === "data_model"
+    || props.recipe.view === "reflexion";
   const groupPaths = nodes.filter((node) => node.kind === "group").map((node) => node.path);
   const roots = nodes.filter((node) => !node.parent);
   const childrenOf = (id: string) => nodes.filter((node) => node.parent === id);
@@ -282,6 +283,78 @@ export function LeftSidebar(props: Props) {
                 onCommit={(limit) => props.onRecipe({ ...props.recipe, dataLimit: limit })}
               />
               <p className="sidebar-hint">模式切换、汇总与 Blast Radius 在画布顶部工具栏。</p>
+            </>
+          )}
+        </div>
+      )}
+      {props.recipe.view === "reflexion" && (
+        <div className="filter-section business-controls">
+          <div className="section-title">域聚类与反射</div>
+          {props.recipe.reflexionMode === "cluster" ? (
+            <>
+              <label className="business-control">分辨率 γ
+                <span className="tabular"> {props.recipe.clusterResolution.toFixed(2)}</span>
+                <input
+                  type="range"
+                  min="0.4"
+                  max="2.5"
+                  step="0.1"
+                  value={props.recipe.clusterResolution}
+                  onChange={(event) => props.onRecipe({
+                    ...props.recipe,
+                    clusterResolution: Number(event.target.value),
+                  })}
+                />
+              </label>
+              <label className="business-control">最小域文件数
+                <input
+                  type="number"
+                  min="1"
+                  max="1000"
+                  value={props.recipe.clusterMinSize}
+                  onChange={(event) => props.onRecipe({
+                    ...props.recipe,
+                    clusterMinSize: Number(event.target.value),
+                  })}
+                />
+              </label>
+              <label className="toggle-row">
+                <input
+                  type="checkbox"
+                  checked={props.recipe.clusterHideIsolated}
+                  onChange={(event) => props.onRecipe({
+                    ...props.recipe,
+                    clusterHideIsolated: event.target.checked,
+                  })}
+                />隐藏零连边文件
+              </label>
+              <p className="sidebar-hint">
+                γ 越大越倾向细粒度子域；模块度与内聚度均由核心确定性计算，
+                「生成 arch.toml 草案」在画布顶部。
+              </p>
+            </>
+          ) : (
+            <>
+              <TextFilter
+                label="作用域"
+                value={props.recipe.reflexionScope}
+                placeholder="模块 ID 或路径前缀"
+                clearable
+                onCommit={(scope) => props.onRecipe({ ...props.recipe, reflexionScope: scope })}
+              />
+              <label className="toggle-row">
+                <input
+                  type="checkbox"
+                  checked={props.recipe.reflexionViolationsOnly}
+                  onChange={(event) => props.onRecipe({
+                    ...props.recipe,
+                    reflexionViolationsOnly: event.target.checked,
+                  })}
+                />只显示违规边
+              </label>
+              <p className="sidebar-hint">
+                规则来自工作区根的 codegraph.arch.toml；缺失时画布给出 `codegraph arch init` 提示。
+              </p>
             </>
           )}
         </div>

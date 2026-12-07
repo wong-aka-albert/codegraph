@@ -2,17 +2,22 @@
 //!
 //! [`VizEngine`] 接收图与可选清单 JSON，不读磁盘、不启动窗口、不依赖 Bevy；
 //! 所有返回字符串都是 JSON，由 TypeScript `JSON.parse` 解码。
+//!
+//! WASM 只保留聚类投影：`cluster()` 是纯内存计算，离线工作台可用；
+//! 四态反射需要工作区根的 `codegraph.arch.toml`（磁盘 + TOML），只由 Bridge/CLI/MCP 提供，
+//! 这样 WASM 包体继续守住 `< 500 KiB` 预算（见 `web/scripts/build-wasm.mjs` 的体积门禁）。
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
 use codegraph_core::{
-    ContractOptions, DataModelOptions, DomainOptions, FlowOptions, Graph, GraphFile, IndexManifest,
-    IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery, architecture_view, audit_overlay,
-    butterfly_view, contracts_view, contributing_links_for_endpoints, data_model_view,
-    domain_model_view, dsm_view, entry_flow_view, impact_overlay, resolve_target, search,
-    symbol_context, trace_paths, treemap_view,
+    ClusterOptions, ContractOptions, DataModelOptions, DomainOptions, FlowOptions, Graph,
+    GraphFile, IndexManifest, IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery,
+    architecture_view, audit_overlay, butterfly_view, cluster_view, contracts_view,
+    contributing_links_for_endpoints, data_model_view, domain_model_view, dsm_view,
+    entry_flow_view, impact_overlay, resolve_target, search, symbol_context, trace_paths,
+    treemap_view,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
@@ -175,6 +180,12 @@ impl VizEngine {
     /// DSM 矩阵。
     pub fn dsm(&self, options_json: &str) -> Result<String, JsValue> {
         to_json(dsm_view(&self.graph, &parse_or_default(options_json)?))
+    }
+
+    /// 业务域聚类:确定性加权 Leiden,纯内存、无随机源。
+    pub fn cluster(&self, options_json: &str) -> Result<String, JsValue> {
+        let options: ClusterOptions = parse_or_default(options_json)?;
+        to_json(cluster_view(&self.graph, &options))
     }
 
     /// 文件指标 Treemap。

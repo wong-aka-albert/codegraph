@@ -8,13 +8,14 @@ license.workspace = true
 
 [features]
 default = ["fs"]
-fs = ["dep:ignore"]
+fs = ["dep:ignore", "dep:toml"]
 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 ignore = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

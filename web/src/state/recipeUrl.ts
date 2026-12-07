@@ -71,6 +71,12 @@ export function serializeRecipe(recipe: ViewRecipe): string {
   params.set("erd_hops", String(normalized.dataErdHops));
   params.set("data_limit", String(normalized.dataLimit));
   params.set("data_hide_tests", normalized.dataHideTests ? "1" : "0");
+  params.set("reflexion_mode", normalized.reflexionMode);
+  params.set("cluster_resolution", String(normalized.clusterResolution));
+  params.set("cluster_hide_isolated", normalized.clusterHideIsolated ? "1" : "0");
+  params.set("cluster_min_size", String(normalized.clusterMinSize));
+  params.set("reflexion_violations", normalized.reflexionViolationsOnly ? "1" : "0");
+  if (normalized.reflexionScope) params.set("reflexion_scope", normalized.reflexionScope);
   return params.toString();
 }
 
@@ -133,5 +139,11 @@ export function parseRecipe(hash: string): ViewRecipe {
     dataErdHops: numberValue(params.get("erd_hops"), defaults.dataErdHops),
     dataLimit: numberValue(params.get("data_limit"), defaults.dataLimit),
     dataHideTests: boolValue(params.get("data_hide_tests"), defaults.dataHideTests),
+    reflexionMode: params.get("reflexion_mode") === "reflect" ? "reflect" : defaults.reflexionMode,
+    clusterResolution: numberValue(params.get("cluster_resolution"), defaults.clusterResolution),
+    clusterHideIsolated: boolValue(params.get("cluster_hide_isolated"), defaults.clusterHideIsolated),
+    clusterMinSize: numberValue(params.get("cluster_min_size"), defaults.clusterMinSize),
+    reflexionViolationsOnly: boolValue(params.get("reflexion_violations"), defaults.reflexionViolationsOnly),
+    reflexionScope: params.get("reflexion_scope") || null,
   });
 }

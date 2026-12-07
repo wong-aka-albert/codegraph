@@ -58,19 +58,29 @@ pub use query::{
 };
 pub use store::{GraphFile, SCHEMA_VERSION, display_path};
 pub use view::{
-    ArchEdge, ArchNode, ArchNodeKind, ArchOptions, ArchitectureView, AuditOverlay, AuditSymbol,
-    ButterflyOptions, ButterflyView, ContractContainer, ContractEdge, ContractEndpointCard,
-    ContractHealth, ContractOptions, ContractPartyNode, ContractProtocol, ContractSide,
-    ContractSummary, ContractsView, DEFAULT_CONTRACT_LIMIT, DEFAULT_DATA_LIMIT, DEFAULT_ERD_HOPS,
-    DataContainer, DataModelEdge, DataModelOptions, DataModelSummary, DataModelView, DataPartyNode,
-    DataPartySide, DataTableNode, DataViewMode, DomainContainer, DomainEdge, DomainEdgeKind,
-    DomainModelView, DomainOptions, DomainRole, DomainTypeNode, DsmCell, DsmCycleBlock,
-    DsmGranularity, DsmItem, DsmOptions, DsmView, EntryCandidate, EntryFlowView, EntryKind,
-    FilterOptions, FlowEdgeKind, FlowLane, FlowLaneGranularity, FlowNode, FlowOptions, FlowStep,
-    ImpactNode, ImpactOverlay, MAX_CONTRACT_EDGES, MAX_CONTRACT_LIMIT, MAX_DATA_EDGES,
-    MAX_DATA_LIMIT, MAX_ERD_HOPS, MIN_CONTRACT_LIMIT, MIN_DATA_LIMIT, MIN_ERD_HOPS,
-    TableOwnershipStatus, TreemapNode, TreemapNodeKind, TreemapOptions, TreemapView, ViewKind,
-    ViewRecipe, architecture_view, audit_overlay, butterfly_view, contracts_view,
+    ARCH_SPEC_FILE, ARCH_SPEC_VERSION, AbsentRule, ArchEdge, ArchInitOptions, ArchMode, ArchModule,
+    ArchNode, ArchNodeKind, ArchOptions, ArchRule, ArchSpec, ArchitectureView, AuditOverlay,
+    AuditSymbol, ButterflyOptions, ButterflyView, ClusterEdge, ClusterFile, ClusterGroupShare,
+    ClusterNode, ClusterOptions, ClusterSummary, ClusterView, ContractContainer, ContractEdge,
+    ContractEndpointCard, ContractHealth, ContractOptions, ContractPartyNode, ContractProtocol,
+    ContractSide, ContractSummary, ContractsView, DEFAULT_CLUSTER_LIMIT, DEFAULT_CONTRACT_LIMIT,
+    DEFAULT_DATA_LIMIT, DEFAULT_ERD_HOPS, DEFAULT_MAX_FILES, DEFAULT_MODULE_FILES,
+    DEFAULT_REFLEXION_LIMIT, DEFAULT_RESOLUTION, DEFAULT_UNMAPPED_LIMIT, DataContainer,
+    DataModelEdge, DataModelOptions, DataModelSummary, DataModelView, DataPartyNode, DataPartySide,
+    DataTableNode, DataViewMode, DomainContainer, DomainEdge, DomainEdgeKind, DomainModelView,
+    DomainOptions, DomainRole, DomainTypeNode, DsmCell, DsmCycleBlock, DsmGranularity, DsmItem,
+    DsmOptions, DsmView, EntryCandidate, EntryFlowView, EntryKind, FilterOptions, FlowEdgeKind,
+    FlowLane, FlowLaneGranularity, FlowNode, FlowOptions, FlowStep, ImpactNode, ImpactOverlay,
+    MAX_CONTRACT_EDGES, MAX_CONTRACT_LIMIT, MAX_DATA_EDGES, MAX_DATA_LIMIT, MAX_ERD_HOPS,
+    MAX_RESOLUTION, MIN_CONTRACT_LIMIT, MIN_DATA_LIMIT, MIN_ERD_HOPS, MIN_RESOLUTION,
+    MisplacedFile, ReflexionEdge, ReflexionMode, ReflexionModule, ReflexionOptions, ReflexionState,
+    ReflexionSummary, ReflexionView, TableOwnershipStatus, TreemapNode, TreemapNodeKind,
+    TreemapOptions, TreemapView, UnmappedFile, ViewKind, ViewRecipe, arch_init_draft,
+    architecture_view, audit_overlay, butterfly_view, cluster_view, contracts_view,
     contributing_links, contributing_links_for_endpoints, data_model_view, discover_entry_points,
-    domain_model_view, dsm_view, entry_flow_view, group_of, impact_overlay, treemap_view,
+    domain_model_view, dsm_view, entry_flow_view, glob_match, group_of, impact_overlay,
+    reflexion_view, relation_token, treemap_view,
 };
+
+#[cfg(feature = "fs")]
+pub use view::arch_toml::{find_arch_spec, load_arch_spec, parse_arch_spec};

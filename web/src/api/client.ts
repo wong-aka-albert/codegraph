@@ -1,10 +1,13 @@
 import type {
+  ArchDraft,
   ArchParams,
   ArchitectureView,
   AuditOverlay,
   ButterflyParams,
   ButterflyView,
   ClientCapabilities,
+  ClusterParams,
+  ClusterView,
   ContractParams,
   ContractsView,
   DataClient,
@@ -21,6 +24,8 @@ import type {
   IndexStatus,
   PathParams,
   PathSubgraph,
+  ReflexionParams,
+  ReflexionResponse,
   Relation,
   SourceResponse,
   SymbolHit,
@@ -122,6 +127,63 @@ export function dataModelOptions(params: DataModelParams): {
   };
 }
 
+/** 聚类参数（Bridge `GET /api/view/cluster`）：过滤器摊平，其余字段与 core 同名。 */
+export function clusterQuery(params: ClusterParams): Record<string, QueryValue> {
+  return {
+    resolution: params.resolution,
+    hide_isolated: params.hide_isolated,
+    min_cluster_size: params.min_cluster_size,
+    limit: params.limit,
+    hide_tests: params.hide_tests,
+    extracted_only: params.extracted_only,
+    relations: params.relations,
+  };
+}
+
+/** WASM 侧口径：组装完整的 core `ClusterOptions` JSON。 */
+export function clusterOptions(params: ClusterParams): {
+  filters: ViewFilters;
+  resolution: number;
+  hide_isolated: boolean;
+  min_cluster_size: number;
+  limit: number;
+} {
+  return {
+    filters: filtersOf(params),
+    resolution: params.resolution,
+    hide_isolated: params.hide_isolated,
+    min_cluster_size: params.min_cluster_size,
+    limit: params.limit,
+  };
+}
+
+/** 逻辑反射参数（Bridge `GET /api/view/reflexion`）。 */
+export function reflexionQuery(params: ReflexionParams): Record<string, QueryValue> {
+  return {
+    scope: params.scope,
+    violations_only: params.violations_only,
+    limit: params.limit,
+    hide_tests: params.hide_tests,
+    extracted_only: params.extracted_only,
+    relations: params.relations,
+  };
+}
+
+/** WASM 侧口径：`ArchSpec` 由宿主/前端提供，WASM 不带 TOML 解析。 */
+export function reflexionOptions(params: ReflexionParams): {
+  filters: ViewFilters;
+  scope: string | null;
+  violations_only: boolean;
+  limit: number;
+} {
+  return {
+    filters: filtersOf(params),
+    scope: params.scope,
+    violations_only: params.violations_only,
+    limit: params.limit,
+  };
+}
+
 async function errorOf(response: Response): Promise<Error> {
   const text = await response.text();
   try {
@@ -185,6 +247,31 @@ export class HttpBridgeClient implements DataClient {
    */
   dataModel(params: DataModelParams): Promise<DataModelView> {
     return this.request(`/api/view/data?${queryString(dataModelQuery(params))}`);
+  }
+
+  /**
+   * 业务域聚类：Bridge 直接返回 core `ClusterView`，不做本地补节点/改名。
+   */
+  cluster(params: ClusterParams): Promise<ClusterView> {
+    return this.request(`/api/view/cluster?${queryString(clusterQuery(params))}`);
+  }
+
+  /**
+   * 四态逻辑反射：配置由 Bridge 在工作区根读取 `codegraph.arch.toml`。
+   * 缺配置时返回 `configured: false`（不是 404/500），视图据此给诚实空态。
+   */
+  reflexion(params: ReflexionParams): Promise<ReflexionResponse> {
+    return this.request(`/api/view/reflexion?${queryString(reflexionQuery(params))}`);
+  }
+
+  /** `codegraph.arch.toml` 草案：只读，不写磁盘。 */
+  archDraft(params: ClusterParams): Promise<ArchDraft> {
+    return this.request(`/api/arch/draft?${queryString({
+      resolution: params.resolution,
+      min_cluster_size: params.min_cluster_size,
+      hide_tests: params.hide_tests,
+      relations: params.relations,
+    })}`);
   }
 
   contributing(src: string, dst: string, limit: number): Promise<{ links: import("./types").PathEdge[] }> {
@@ -272,6 +359,10 @@ interface WasmEngine {
   contracts(options: string): string;
   /** wasm-bindgen 按 Rust 方法名导出：`VizEngine::data_model`。 */
   data_model(options: string): string;
+  /** 业务域聚类：入参是 core `ClusterOptions` JSON。 */
+  cluster(options: string): string;
+  /** 逻辑反射：第一个参数是 `ArchSpec` JSON（TOML 解析留在宿主层）。 */
+  reflexion(spec: string, options: string): string;
   audit(): string;
   impact(targets: string, depth: number, limit: number): string;
   free?(): void;
@@ -402,6 +493,30 @@ export class WasmClient implements DataClient {
 
   dataModel(params: DataModelParams): Promise<DataModelView> {
     return Promise.resolve(dataModelFromWasm(this.engine, params));
+  }
+
+  cluster(params: ClusterParams): Promise<ClusterView> {
+    return Promise.resolve(parse(this.engine.cluster(JSON.stringify(clusterOptions(params)))));
+  }
+
+  /**
+   * 离线 WASM 模式没有工作区文件访问，也没有 `toml` 依赖：
+   * 这里返回明确状态而不是伪造/空视图，UI 据此提示改用 Bridge 模式。
+   */
+  reflexion(_params: ReflexionParams): Promise<ReflexionResponse> {
+    return Promise.resolve({
+      configured: false,
+      config_path: "codegraph.arch.toml",
+      view: null,
+      error: null,
+      hints: [
+        "离线 WASM 模式不读取工作区文件，也不内置 TOML 解析；逻辑反射请在 Bridge 模式（codegraph viz）下使用。",
+      ],
+    });
+  }
+
+  archDraft(_params: ClusterParams): Promise<ArchDraft> {
+    return Promise.reject(new Error("离线 WASM 模式不能生成 codegraph.arch.toml 草案：请用 `codegraph arch init` 或 Bridge 模式。"));
   }
 
   audit(): Promise<AuditOverlay> {

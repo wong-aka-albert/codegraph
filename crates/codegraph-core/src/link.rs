@@ -135,13 +135,29 @@ impl Linker {
             stats.missing += 1;
             return None;
         }
-        // 无限定调用:名字唯一即可(语料里最常见的自由函数调用)。
-        if matches.len() == 1 && reference.qualifier.is_empty() {
-            stats.resolved += 1;
-            return Some(matches[0].id.clone());
-        }
-
         let imported = imported_files(graph, &reference.file);
+
+        // 无限定调用:名字唯一**且够得着**才落边。
+        //
+        // 「够得着」= 同文件 / 同包(Go、Java)/ 同 crate(Rust),或被本文件的 import
+        // 覆盖。名字唯一但两者都不满足时,说明这是**外部同名类型**:例如
+        // `use sqlparser::ast::Query;` 之后引用 `Query`,图里恰好只有站内某个
+        // `struct Query`;连上去会造出一条跨 crate 的假依赖。宁可丢边也不猜。
+        if matches.len() == 1 && reference.qualifier.is_empty() {
+            let candidate = matches[0];
+            let reachable = crate::graph::same_scope(
+                &reference.file,
+                &candidate.file,
+                caller_language.as_deref(),
+                candidate.language.as_deref(),
+            ) || imported.covers(&candidate.file);
+            if reachable {
+                stats.resolved += 1;
+                return Some(candidate.id.clone());
+            }
+            stats.missing += 1;
+            return None;
+        }
 
         // 限定调用先按作用域尾段收窄,再要求"够得着";够不着的说明是外部同名类型,
         // 宁可丢边也不猜(`w.Write()` 之于 `io.Writer`)。

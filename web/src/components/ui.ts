@@ -185,6 +185,8 @@ export function relationPresentation(relation: PathEdge["relation"]): {
     case "reads_table": return { action: "读取", sourceRole: "读取方", targetRole: "数据表" };
     case "writes_table": return { action: "写入", sourceRole: "写入方", targetRole: "数据表" };
     case "foreign_key": return { action: "外键引用", sourceRole: "子表", targetRole: "父表" };
+    case "publishes_event": return { action: "发布事件", sourceRole: "生产者", targetRole: "事件通道" };
+    case "subscribes_event": return { action: "订阅事件", sourceRole: "事件通道", targetRole: "消费者" };
   }
 }
 

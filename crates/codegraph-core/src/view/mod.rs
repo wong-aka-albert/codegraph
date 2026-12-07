@@ -9,13 +9,17 @@ use serde::{Deserialize, Serialize};
 use crate::graph::{Confidence, Edge, Graph, Node, Relation};
 
 mod arch;
+#[cfg(feature = "fs")]
+pub(crate) mod arch_toml;
 mod butterfly;
+mod cluster;
 mod contracts;
 mod data_model;
 mod domain;
 mod dsm;
 mod flow;
 mod overlay;
+mod reflexion;
 mod topology;
 mod treemap;
 
@@ -24,6 +28,11 @@ pub use arch::{
     contributing_links, contributing_links_for_endpoints,
 };
 pub use butterfly::{ButterflyOptions, ButterflyView, butterfly_view};
+pub use cluster::{
+    ClusterEdge, ClusterFile, ClusterGroupShare, ClusterNode, ClusterOptions, ClusterSummary,
+    ClusterView, DEFAULT_CLUSTER_LIMIT, DEFAULT_MAX_FILES, DEFAULT_RESOLUTION, MAX_RESOLUTION,
+    MIN_RESOLUTION, MisplacedFile, cluster_view,
+};
 pub use contracts::{
     ContractContainer, ContractEdge, ContractEndpointCard, ContractOptions, ContractPartyNode,
     ContractSide, ContractSummary, ContractsView, DEFAULT_CONTRACT_LIMIT, MAX_CONTRACT_EDGES,
@@ -46,6 +55,12 @@ pub use flow::{
 };
 pub use overlay::{
     AuditOverlay, AuditSymbol, ImpactNode, ImpactOverlay, audit_overlay, impact_overlay,
+};
+pub use reflexion::{
+    ARCH_SPEC_FILE, ARCH_SPEC_VERSION, AbsentRule, ArchInitOptions, ArchMode, ArchModule, ArchRule,
+    ArchSpec, DEFAULT_MODULE_FILES, DEFAULT_REFLEXION_LIMIT, DEFAULT_UNMAPPED_LIMIT, ReflexionEdge,
+    ReflexionModule, ReflexionOptions, ReflexionState, ReflexionSummary, ReflexionView,
+    UnmappedFile, arch_init_draft, glob_match, reflexion_view, relation_token,
 };
 pub use treemap::{TreemapNode, TreemapNodeKind, TreemapOptions, TreemapView, treemap_view};
 
@@ -121,6 +136,8 @@ pub enum ViewKind {
     Contracts,
     /// 数据模型与表读写所有权。
     DataModel,
+    /// 业务域聚类与逻辑反射。
+    Reflexion,
 }
 
 /// 契约协议(视图 8 的过滤口径)。
@@ -169,8 +186,21 @@ pub enum DataViewMode {
     Erd,
 }
 
+/// 业务域聚类与逻辑反射视图的模式(视图 10)。
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ReflexionMode {
+    /// 零配置:确定性聚类发现真实业务域。
+    #[default]
+    Cluster,
+    /// 有 `codegraph.arch.toml` 时:四态逻辑反射。
+    Reflect,
+}
+
 /// 可复制到 URL 或 MCP Apps 的语义视图配方。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewRecipe {
     /// 当前视图。
@@ -219,6 +249,14 @@ pub struct ViewRecipe {
     pub shared_writes_only: bool,
     /// 数据模型 ERD 的外键展开跳数(1..=2)。
     pub erd_hops: usize,
+    /// 视图 10 模式:业务域聚类 / 逻辑反射。
+    pub reflexion_mode: ReflexionMode,
+    /// 聚类分辨率 γ(0.4..=2.5)。
+    pub cluster_resolution: f64,
+    /// 聚类是否隐藏零连边的孤立文件。
+    pub cluster_hide_isolated: bool,
+    /// 聚类最小域文件数。
+    pub cluster_min_size: usize,
     /// Audit Lens 开关。
     pub audit: bool,
     /// Blast Radius 开关。
@@ -251,6 +289,10 @@ impl Default for ViewRecipe {
             data_scope: None,
             shared_writes_only: false,
             erd_hops: 1,
+            reflexion_mode: ReflexionMode::Cluster,
+            cluster_resolution: 1.0,
+            cluster_hide_isolated: true,
+            cluster_min_size: 2,
             audit: false,
             impact: false,
         }
@@ -270,6 +312,11 @@ impl ViewRecipe {
         self.contract_protocols.dedup();
         self.contract_health.sort();
         self.contract_health.dedup();
+        if !self.cluster_resolution.is_finite() {
+            self.cluster_resolution = 1.0;
+        }
+        self.cluster_resolution = self.cluster_resolution.clamp(0.4, 2.5);
+        self.cluster_min_size = self.cluster_min_size.min(1_000);
     }
 }
 

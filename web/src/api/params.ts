@@ -1,10 +1,12 @@
 import type {
   ArchParams,
   ButterflyParams,
+  ClusterParams,
   ContractParams,
   DataModelParams,
   DomainParams,
   FlowParams,
+  ReflexionParams,
   Relation,
 } from "./types";
 import { ALL_RELATIONS, type ViewRecipe } from "../state/recipe";
@@ -70,6 +72,36 @@ export function domainParams(recipe: ViewRecipe): DomainParams {
     hide_isolated: recipe.hideIsolated,
     hide_scaffolding: recipe.hideScaffolding,
     include_signature_refs: recipe.includeSignatureRefs,
+  };
+}
+
+/**
+ * 视图 10 聚类参数。
+ *
+ * 聚类消费**全部默认关系**(源码直连 + 跨边界),与 core `ClusterOptions` 一致;
+ * 只有 `hide_tests` 沿用左栏的共享过滤开关。
+ */
+export function clusterParams(recipe: ViewRecipe): ClusterParams {
+  return {
+    hide_tests: recipe.filters.hide_tests,
+    extracted_only: recipe.filters.extracted_only,
+    relations: [...recipe.filters.relations],
+    resolution: recipe.clusterResolution,
+    hide_isolated: recipe.clusterHideIsolated,
+    min_cluster_size: recipe.clusterMinSize,
+    limit: 60,
+  };
+}
+
+/** 逻辑反射参数:规则文件由 Bridge 读取,前端只传过滤与预算。 */
+export function reflexionParams(recipe: ViewRecipe): ReflexionParams {
+  return {
+    hide_tests: true,
+    extracted_only: recipe.filters.extracted_only,
+    relations: [...recipe.filters.relations],
+    scope: recipe.reflexionScope,
+    violations_only: recipe.reflexionViolationsOnly,
+    limit: 200,
   };
 }
 

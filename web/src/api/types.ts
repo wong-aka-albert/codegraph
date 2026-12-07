@@ -12,7 +12,9 @@ export type Relation =
   | "handled_by"
   | "reads_table"
   | "writes_table"
-  | "foreign_key";
+  | "foreign_key"
+  | "publishes_event"
+  | "subscribes_event";
 
 /** 节点种类；契约视图的参与方节点使用与 Rust `NodeKind` 相同的序列化值。 */
 export type NodeKind =
@@ -30,6 +32,7 @@ export type NodeKind =
   | "macro"
   | "api_endpoint"
   | "db_table"
+  | "event_channel"
   | "unknown";
 
 export type Confidence = "EXTRACTED" | "INFERRED";
@@ -43,7 +46,8 @@ export type ViewKind =
   | "path"
   | "domain"
   | "contracts"
-  | "data_model";
+  | "data_model"
+  | "reflexion";
 export type ContextSide = "inbound" | "focus" | "outbound";
 
 export interface GraphNode {
@@ -586,6 +590,173 @@ export interface DataModelView {
   hints: string[];
 }
 
+/** 视图 10 模式：确定性业务域聚类 / 基于 codegraph.arch.toml 的四态逻辑反射。 */
+export type ReflexionMode = "cluster" | "reflect";
+
+/** 聚类参数（Bridge `GET /api/view/cluster` / core `ClusterOptions` 的扁平口径）。 */
+export interface ClusterParams extends ViewFilters {
+  resolution: number;
+  hide_isolated: boolean;
+  min_cluster_size: number;
+  limit: number;
+}
+
+/** 域内一个文件。 */
+export interface ClusterFile {
+  file: string;
+  group: string;
+  weight: number;
+  loc: number;
+}
+
+export interface ClusterGroupShare {
+  group: string;
+  file_count: number;
+}
+
+/** 「物理目录错位」候选：耦合强于自身分组，附带真实 file:line 证据。 */
+export interface MisplacedFile {
+  file: string;
+  group: string;
+  dominant_group: string;
+  to_cluster_weight: number;
+  to_group_weight: number;
+  evidence: PathEdge[];
+}
+
+/** 一个业务域。 */
+export interface ClusterNode {
+  id: string;
+  label: string;
+  file_count: number;
+  files_shown: number;
+  files: ClusterFile[];
+  groups: ClusterGroupShare[];
+  cohesion: number;
+  coupling: number;
+  dominant_group: string;
+  dominant_ratio: number;
+  /** 跨物理分组的复合域（占优分组不足 60%），不做错位诊断。 */
+  heterogeneous: boolean;
+  misplaced_count: number;
+  misplaced_files: MisplacedFile[];
+  top_file: string;
+  loc: number;
+  symbol_count: number;
+}
+
+export interface ClusterEdge {
+  src: string;
+  dst: string;
+  ref_count: number;
+  relation_counts: Record<string, number>;
+  sample_callsites: PathEdge[];
+}
+
+export interface ClusterSummary {
+  file_count: number;
+  edge_count: number;
+  cluster_count: number;
+  modularity: number;
+  isolated_count: number;
+  omitted_cluster_count: number;
+  omitted_file_count: number;
+  resolution: number;
+  iterations: number;
+}
+
+/** Rust `ClusterView` 的完整投影。 */
+export interface ClusterView {
+  clusters: ClusterNode[];
+  edges: ClusterEdge[];
+  isolated_files: string[];
+  omitted_files: string[];
+  summary: ClusterSummary;
+  hints: string[];
+}
+
+export type ReflexionState = "convergent" | "divergent" | "absent" | "unmapped";
+
+/** 逻辑反射参数（Bridge `GET /api/view/reflexion`）。 */
+export interface ReflexionParams extends ViewFilters {
+  scope: string | null;
+  violations_only: boolean;
+  limit: number;
+}
+
+export interface ReflexionModule {
+  id: string;
+  label: string;
+  file_count: number;
+  symbol_count: number;
+  loc: number;
+  files: string[];
+  include: string[];
+}
+
+export interface ReflexionEdge {
+  src: string;
+  dst: string;
+  state: "convergent" | "divergent";
+  ref_count: number;
+  relation_counts: Record<string, number>;
+  sample_callsites: PathEdge[];
+  reason?: string;
+}
+
+export interface AbsentRule {
+  from: string;
+  to: string;
+  relations: string[];
+  reason?: string;
+}
+
+export interface UnmappedFile {
+  file: string;
+  group: string;
+  link_count: number;
+}
+
+export interface ReflexionSummary {
+  module_count: number;
+  file_count: number;
+  mapped_files: number;
+  unmapped_files: number;
+  convergent_count: number;
+  divergent_count: number;
+  forbidden_count: number;
+  absent_count: number;
+  allow_rules: number;
+  forbid_rules: number;
+}
+
+/** Rust `ReflexionView` 的完整投影。 */
+export interface ReflexionView {
+  modules: ReflexionModule[];
+  edges: ReflexionEdge[];
+  absent_rules: AbsentRule[];
+  unmapped_files: UnmappedFile[];
+  summary: ReflexionSummary;
+  warnings: string[];
+  truncated: boolean;
+}
+
+/** Bridge `/api/view/reflexion` 的响应：缺配置是正常状态，不是 500。 */
+export interface ReflexionResponse {
+  configured: boolean;
+  config_path: string;
+  view: ReflexionView | null;
+  error: string | null;
+  hints: string[];
+}
+
+/** Bridge `/api/arch/draft`：当前图的 `codegraph.arch.toml` 草案。 */
+export interface ArchDraft {
+  content: string;
+  modules: number;
+  format: "toml";
+}
+
 export interface Coverage {
   files: number;
   extracted: number;
@@ -693,6 +864,12 @@ export interface DataClient {
   contracts(params: ContractParams): Promise<ContractsView>;
   /** 数据表读写所有权与局部聚合 ERD；两种传输走同一份 `DataModelOptions` 口径。 */
   dataModel(params: DataModelParams): Promise<DataModelView>;
+  /** 业务域聚类（确定性 Leiden）；HTTP 与 WASM 同口径。 */
+  cluster(params: ClusterParams): Promise<ClusterView>;
+  /** 四态逻辑反射；规则文件由宿主读取，缺配置返回 `configured: false`。 */
+  reflexion(params: ReflexionParams): Promise<ReflexionResponse>;
+  /** `codegraph.arch.toml` 草案（只读，不写磁盘）。 */
+  archDraft(params: ClusterParams): Promise<ArchDraft>;
   audit(): Promise<AuditOverlay>;
   impact(targets: string[], depth: number, limit: number): Promise<ImpactOverlay>;
   gitDiff(): Promise<GitDiff>;

@@ -9,16 +9,18 @@
 //! 不暴露整张图;所有结果带 `file:line`,并受 `limit`/`budget` 约束。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use codegraph_core::{
-    ArchOptions, ContextSide, ContractHealth, ContractOptions, ContractPartyNode, ContractProtocol,
-    ContractSide, DEFAULT_IMPACT_RELATIONS, DataModelEdge, DataModelOptions, DataModelView,
-    DataPartyNode, DataTableNode, DataViewMode, DomainOptions, FilterOptions, FlowLaneGranularity,
-    FlowOptions, Graph, Node, NodeKind, QueryOptions, Relation, ResolveError, SymbolQuery,
-    architecture_view, callees, callers, code_map, contracts_view,
-    contributing_links_for_endpoints, data_model_view, domain_model_view, entry_flow_view,
-    impact_many, import_cycles, resolve_target, search, symbol_context, trace_paths,
+    ArchOptions, ClusterOptions, ContextSide, ContractHealth, ContractOptions, ContractPartyNode,
+    ContractProtocol, ContractSide, DEFAULT_IMPACT_RELATIONS, DataModelEdge, DataModelOptions,
+    DataModelView, DataPartyNode, DataTableNode, DataViewMode, DomainOptions, FilterOptions,
+    FlowLaneGranularity, FlowOptions, Graph, Node, NodeKind, QueryOptions, ReflexionOptions,
+    ReflexionState, Relation, ResolveError, SymbolQuery, architecture_view, callees, callers,
+    cluster_view, code_map, contracts_view, contributing_links_for_endpoints, data_model_view,
+    domain_model_view, entry_flow_view, find_arch_spec, impact_many, import_cycles, load_arch_spec,
+    reflexion_view, resolve_target, search, symbol_context, trace_paths,
 };
 use serde_json::{Value, json};
 
@@ -306,6 +308,23 @@ pub fn definitions() -> Value {
                     "hide_tests": { "type": "boolean", "default": true }
                 }
             }
+        },
+        {
+            "name": "query_architecture_check",
+            "description": "架构红线与业务域聚类。mode=cluster 返回确定性加权 Leiden 业务域(内聚度/耦合边/物理目录错位候选与真实 file:line 证据);mode=reflexion 读取工作区 codegraph.arch.toml,按 allowlist/denylist 规则做四态校验(一致/违规/缺失/未归档),每条违规带原因与调用处。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["cluster", "reflexion"], "default": "cluster" },
+                    "resolution": { "type": "number", "minimum": 0.4, "maximum": 2.5, "default": 1.0, "description": "可选:聚类分辨率 γ,越大越细粒度" },
+                    "scope": { "type": "string", "description": "可选:reflexion 的模块 ID 或文件路径前缀" },
+                    "violations_only": { "type": "boolean", "default": false, "description": "可选:reflexion 只返回违规边" },
+                    "hide_isolated": { "type": "boolean", "default": true },
+                    "min_cluster_size": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 2 },
+                    "hide_tests": { "type": "boolean", "default": true },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 60 }
+                }
+            }
         }
     ]);
     for tool in definitions.as_array_mut().into_iter().flatten() {
@@ -340,6 +359,7 @@ pub fn call(service: &GraphService, name: &str, args: &Value) -> Result<Value, T
         "domain_model" => domain_model_tool(service, args),
         "query_contracts" => query_contracts_tool(service, args),
         "query_tables" => query_tables_tool(service, args),
+        "query_architecture_check" => query_architecture_check_tool(service, args),
         _ => Err(ToolError::invalid(format!("未知工具: {name}"))),
     }
 }
@@ -1692,6 +1712,206 @@ fn refresh_tool(service: &GraphService) -> Result<Value, ToolError> {
     Ok(json_text(status))
 }
 
+/// `query_architecture_check`:业务域聚类 / 逻辑反射四态校验。
+///
+/// 事实全部来自核心投影([`cluster_view`]/[`reflexion_view`]);工具只做紧凑化
+/// (去重、限量、位置平铺),规则文件从服务根目录读取(`codegraph.arch.toml`)。
+fn query_architecture_check_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let mode = strict_text_argument(args, "mode")?.unwrap_or_else(|| "cluster".to_string());
+    if !matches!(mode.as_str(), "cluster" | "reflexion") {
+        return Err(ToolError::invalid("mode 仅支持 cluster/reflexion"));
+    }
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let limit = optional_usize(args, "limit", 60).clamp(1, 500);
+    let filters = FilterOptions {
+        hide_tests,
+        ..FilterOptions::default()
+    };
+    let graph = graph(service)?;
+
+    if mode == "cluster" {
+        let resolution = match args.get("resolution") {
+            None | Some(Value::Null) => 1.0,
+            Some(value) => value
+                .as_f64()
+                .ok_or_else(|| ToolError::invalid("resolution 必须是数字"))?,
+        };
+        let view = cluster_view(
+            &graph,
+            &ClusterOptions {
+                filters,
+                resolution,
+                hide_isolated: args
+                    .get("hide_isolated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                min_cluster_size: optional_usize(args, "min_cluster_size", 2).clamp(1, 1_000),
+                max_files: 12,
+                limit,
+                max_iterations: 20,
+            },
+        );
+        let clusters: Vec<Value> = view
+            .clusters
+            .iter()
+            .map(|cluster| {
+                json!({
+                    "id": cluster.id,
+                    "label": cluster.label,
+                    "file_count": cluster.file_count,
+                    "dominant_group": cluster.dominant_group,
+                    "cohesion": cluster.cohesion,
+                    "coupling": cluster.coupling,
+                    "misplaced_count": cluster.misplaced_count,
+                    "top_file": cluster.top_file,
+                    "files": cluster.files.iter().map(|file| json!({
+                        "file": file.file,
+                        "weight": file.weight,
+                    })).collect::<Vec<_>>(),
+                    "misplaced": cluster.misplaced_files.iter().map(|misplaced| json!({
+                        "file": misplaced.file,
+                        "group": misplaced.group,
+                        "to_cluster_weight": misplaced.to_cluster_weight,
+                        "to_group_weight": misplaced.to_group_weight,
+                        "evidence": misplaced.evidence.iter().map(|edge| json!({
+                            "file": edge.file,
+                            "line": edge.line,
+                            "relation": edge.relation.as_str(),
+                        })).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let edges: Vec<Value> = view
+            .edges
+            .iter()
+            .map(|edge| {
+                json!({
+                    "from": edge.src,
+                    "to": edge.dst,
+                    "ref_count": edge.ref_count,
+                    "relations": edge.relation_counts,
+                })
+            })
+            .collect();
+        let mut notes = hints(service, false, None);
+        notes.extend(view.hints.iter().cloned());
+        notes.push(
+            "标签由路径频次与度中心性派生,不做语义猜测;错位候选只表示「耦合强于自身物理分组」,重构前请核对 evidence 的 file:line。"
+                .into(),
+        );
+        return Ok(json_text(json!({
+            "mode": "cluster",
+            "summary": view.summary,
+            "clusters": clusters,
+            "edges": edges,
+            "isolated_files": view.isolated_files,
+            "hints": notes,
+        })));
+    }
+
+    let root = service.root();
+    let Some(path) = find_arch_spec(Path::new(&root)) else {
+        return Ok(json_text(json!({
+            "mode": "reflexion",
+            "configured": false,
+            "config_path": "codegraph.arch.toml",
+            "summary": Value::Null,
+            "divergences": [],
+            "absent": [],
+            "unmapped": [],
+            "hints": [format!(
+                "工作区 {root} 没有 codegraph.arch.toml;先运行 `codegraph arch init` 生成草案,或改用 mode=\"cluster\""
+            )],
+        })));
+    };
+    let spec = load_arch_spec(&path).map_err(|error| ToolError::invalid(error.to_string()))?;
+    let view = reflexion_view(
+        &graph,
+        &spec,
+        &ReflexionOptions {
+            filters,
+            scope: strict_text_argument(args, "scope")?,
+            violations_only: args
+                .get("violations_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            limit,
+            max_files: 8,
+            max_unmapped: 100,
+        },
+    );
+    let divergences: Vec<Value> = view
+        .edges
+        .iter()
+        .filter(|edge| edge.state == ReflexionState::Divergent)
+        .map(|edge| {
+            json!({
+                "from": edge.src,
+                "to": edge.dst,
+                "reason": edge.reason,
+                "ref_count": edge.ref_count,
+                "relations": edge.relation_counts,
+                "evidence": edge.sample_callsites.iter().map(|sample| json!({
+                    "file": sample.file,
+                    "line": sample.line,
+                    "relation": sample.relation.as_str(),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let absent: Vec<Value> = view
+        .absent_rules
+        .iter()
+        .map(|rule| json!({"from": rule.from, "to": rule.to, "relations": rule.relations}))
+        .collect();
+    let unmapped: Vec<Value> = view
+        .unmapped_files
+        .iter()
+        .map(|file| json!({"file": file.file, "group": file.group, "link_count": file.link_count}))
+        .collect();
+    let mut notes = hints(service, false, None);
+    notes.extend(view.warnings.iter().cloned());
+    if view.summary.divergent_count > 0 {
+        notes.push(format!(
+            "{} 条跨模块依赖违规:逐条核对 evidence 的 file:line,再决定改代码或改规则。",
+            view.summary.divergent_count
+        ));
+    }
+    if view.summary.absent_count > 0 {
+        notes.push(format!(
+            "{} 条 [[allow]] 规则在当前图里没有真实边(文档过期或代码已删除)。",
+            view.summary.absent_count
+        ));
+    }
+    if view.summary.unmapped_files > 0 {
+        notes.push(format!(
+            "{} 个文件不在任何模块的 include 范围内:新代码可能逃逸了架构治理。",
+            view.summary.unmapped_files
+        ));
+    }
+    if view.truncated {
+        notes.push(format!(
+            "结果已到 limit({limit}),请用 scope/violations_only 收窄。"
+        ));
+    }
+    Ok(json_text(json!({
+        "mode": "reflexion",
+        "configured": true,
+        "config_path": "codegraph.arch.toml",
+        "summary": view.summary,
+        "modules": view.modules,
+        "divergences": divergences,
+        "absent": absent,
+        "unmapped": unmapped,
+        "truncated": view.truncated,
+        "hints": notes,
+    })))
+}
+
 fn graph(service: &GraphService) -> Result<Arc<Graph>, ToolError> {
     service.graph().map_err(ToolError::internal)
 }
@@ -2018,7 +2238,8 @@ mod tests {
         assert!(names.contains(&"domain_model"));
         assert!(names.contains(&"query_contracts"));
         assert!(names.contains(&"query_tables"));
-        assert_eq!(names.len(), 16);
+        assert!(names.contains(&"query_architecture_check"));
+        assert_eq!(names.len(), 17);
     }
 
     #[test]
@@ -2829,6 +3050,93 @@ mod tests {
         let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
         assert_eq!(parsed["state"], "ready");
         assert_eq!(parsed["nodes"], json!(4));
+    }
+
+    #[test]
+    fn query_architecture_check_clusters_and_reports_misplaced_files() {
+        // 单文件仓库没有跨文件依赖:默认隐藏孤立文件,给出诚实空态与提示。
+        let result = call(
+            &service(),
+            "query_architecture_check",
+            &json!({ "mode": "cluster", "limit": 10 }),
+        )
+        .expect("聚类应成功");
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["mode"], "cluster");
+        assert_eq!(parsed["summary"]["file_count"], 1);
+        assert_eq!(parsed["summary"]["isolated_count"], 1);
+        assert_eq!(parsed["clusters"].as_array().map(Vec::len), Some(0));
+        assert!(
+            parsed["hints"]
+                .as_array()
+                .is_some_and(|hints| hints.iter().any(|hint| hint
+                    .as_str()
+                    .is_some_and(|text| text.contains("已单独列出") || text.contains("孤立")))),
+            "{parsed}"
+        );
+
+        // 显式关闭孤立隐藏时,单文件仍是独立候选域;不能编造错位文件。
+        let result = call(
+            &service(),
+            "query_architecture_check",
+            &json!({ "mode": "cluster", "hide_isolated": false, "min_cluster_size": 1 }),
+        )
+        .expect("聚类应成功");
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["clusters"].as_array().map(Vec::len), Some(1));
+        assert_eq!(parsed["clusters"][0]["misplaced_count"], 0);
+    }
+
+    #[test]
+    fn query_architecture_check_reads_workspace_spec() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("codegraph.arch.toml"),
+            r#"
+version = 1
+mode = "allowlist"
+[[modules]]
+id = "src"
+include = ["src/**"]
+"#,
+        )
+        .unwrap();
+        let root = codegraph_core::display_path(&std::fs::canonicalize(directory.path()).unwrap());
+        let mut graph = Graph::new();
+        graph.add_node(Node::file("src/lib.rs"));
+        let service = GraphService::from_graph(graph, root);
+        let result = call(
+            &service,
+            "query_architecture_check",
+            &json!({ "mode": "reflexion" }),
+        )
+        .expect("反射应成功");
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["configured"], true);
+        assert_eq!(parsed["summary"]["mapped_files"], 1);
+        assert_eq!(parsed["summary"]["unmapped_files"], 0);
+        assert_eq!(parsed["divergences"].as_array().map(Vec::len), Some(0));
+
+        // 没有配置文件的仓库给出明确提示,而不是错误。
+        let empty = tempfile::tempdir().unwrap();
+        let bare = GraphService::from_graph(
+            Graph::new(),
+            codegraph_core::display_path(&std::fs::canonicalize(empty.path()).unwrap()),
+        );
+        let result = call(
+            &bare,
+            "query_architecture_check",
+            &json!({ "mode": "reflexion" }),
+        )
+        .expect("缺配置不是错误");
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["configured"], false);
+        assert!(
+            parsed["hints"][0]
+                .as_str()
+                .is_some_and(|hint| hint.contains("arch init")),
+            "{parsed}"
+        );
     }
 
     /// 建一个只含 Python 文件、但没有 Python 解析器的索引:覆盖度应是 0/N。

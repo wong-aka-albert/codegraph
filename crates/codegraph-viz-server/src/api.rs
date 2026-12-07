@@ -6,13 +6,16 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use codegraph_core::{
-    ArchOptions, ButterflyOptions, ContractHealth, ContractOptions, ContractProtocol,
-    DEFAULT_CONTRACT_LIMIT, DEFAULT_DATA_LIMIT, DEFAULT_ERD_HOPS, DataModelOptions, DataViewMode,
-    DomainOptions, DsmGranularity, DsmOptions, FilterOptions, FlowLaneGranularity, FlowOptions,
-    IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery, TreemapOptions, architecture_view,
-    audit_overlay, butterfly_view, contracts_view, contributing_links_for_endpoints,
+    ARCH_SPEC_FILE, ArchInitOptions, ArchOptions, ButterflyOptions, ClusterOptions, ContractHealth,
+    ContractOptions, ContractProtocol, DEFAULT_CONTRACT_LIMIT, DEFAULT_DATA_LIMIT,
+    DEFAULT_ERD_HOPS, DEFAULT_MODULE_FILES, DEFAULT_REFLEXION_LIMIT, DEFAULT_UNMAPPED_LIMIT,
+    DataModelOptions, DataViewMode, DomainOptions, DsmGranularity, DsmOptions, FilterOptions,
+    FlowLaneGranularity, FlowOptions, IndexStatus, NodeKind, QueryOptions, ReflexionOptions,
+    Relation, SymbolQuery, TreemapOptions, arch_init_draft, architecture_view, audit_overlay,
+    butterfly_view, cluster_view, contracts_view, contributing_links_for_endpoints,
     data_model_view, detect_stale, display_path, domain_model_view, dsm_view, entry_flow_view,
-    impact_overlay, resolve_target, search, trace_paths, treemap_view,
+    find_arch_spec, impact_overlay, load_arch_spec, reflexion_view, resolve_target, search,
+    trace_paths, treemap_view,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -416,6 +419,75 @@ impl Bridge {
                 );
                 Ok(ApiResponse::json(200, view))
             }
+            ("GET", "/api/view/cluster") => {
+                let defaults = ClusterOptions::default();
+                let resolution = match query.get("resolution").map(str::trim) {
+                    Some(raw) if !raw.is_empty() => raw
+                        .parse::<f64>()
+                        .map_err(|_| ApiError::new(400, "resolution 必须是数字"))?,
+                    _ => defaults.resolution,
+                };
+                let view = cluster_view(
+                    &self.graph,
+                    &ClusterOptions {
+                        filters: filters(&query, defaults.filters),
+                        resolution,
+                        hide_isolated: query.flag_or("hide_isolated", defaults.hide_isolated),
+                        min_cluster_size: query
+                            .usize("min_cluster_size", defaults.min_cluster_size)?,
+                        max_files: query.usize("max_files", defaults.max_files)?,
+                        limit: query.usize("limit", defaults.limit)?,
+                        max_iterations: defaults.max_iterations,
+                    },
+                );
+                Ok(ApiResponse::json(200, view))
+            }
+            ("GET", "/api/view/reflexion") => {
+                // 配置文件只从工作区根读取;缺失是正常状态(零配置仓库直接进聚类模式)。
+                let Some(path) = find_arch_spec(&self.root) else {
+                    return Ok(ApiResponse::json(
+                        200,
+                        json!({
+                            "configured": false,
+                            "config_path": ARCH_SPEC_FILE,
+                            "view": Value::Null,
+                            "error": Value::Null,
+                            "hints": [format!(
+                                "工作区根没有 {ARCH_SPEC_FILE};先运行 `codegraph arch init` 生成草案,或继续使用业务域聚类模式"
+                            )],
+                        }),
+                    ));
+                };
+                let spec =
+                    load_arch_spec(&path).map_err(|error| ApiError::new(400, error.to_string()))?;
+                let defaults = ReflexionOptions::default();
+                let view = reflexion_view(
+                    &self.graph,
+                    &spec,
+                    &ReflexionOptions {
+                        filters: filters(&query, defaults.filters),
+                        scope: query
+                            .get("scope")
+                            .map(str::trim)
+                            .filter(|scope| !scope.is_empty())
+                            .map(str::to_string),
+                        violations_only: query.flag("violations_only"),
+                        limit: query.usize("limit", DEFAULT_REFLEXION_LIMIT)?,
+                        max_files: query.usize("max_files", DEFAULT_MODULE_FILES)?,
+                        max_unmapped: query.usize("max_unmapped", DEFAULT_UNMAPPED_LIMIT)?,
+                    },
+                );
+                Ok(ApiResponse::json(
+                    200,
+                    json!({
+                        "configured": true,
+                        "config_path": ARCH_SPEC_FILE,
+                        "view": view,
+                        "error": Value::Null,
+                        "hints": Vec::<String>::new(),
+                    }),
+                ))
+            }
             ("GET", "/api/overlay/audit") => Ok(ApiResponse::json(
                 200,
                 audit_overlay(&self.graph, &self.graph_file, &self.manifest),
@@ -455,6 +527,39 @@ impl Bridge {
                 ))
             }
             ("GET", "/api/git-diff") => Ok(ApiResponse::json(200, self.git_diff())),
+            ("GET", "/api/arch/draft") => {
+                // 草案只读生成:不写磁盘,由用户复制或 `codegraph arch init` 落盘。
+                let defaults = ClusterOptions::default();
+                let resolution = match query.get("resolution").map(str::trim) {
+                    Some(raw) if !raw.is_empty() => raw
+                        .parse::<f64>()
+                        .map_err(|_| ApiError::new(400, "resolution 必须是数字"))?,
+                    _ => defaults.resolution,
+                };
+                let draft = arch_init_draft(
+                    &self.graph,
+                    &ArchInitOptions {
+                        cluster: ClusterOptions {
+                            filters: filters(&query, defaults.filters.clone()),
+                            resolution,
+                            min_cluster_size: query
+                                .usize("min_cluster_size", defaults.min_cluster_size)?,
+                            hide_isolated: true,
+                            ..defaults
+                        },
+                        max_modules: query.usize("max_modules", 40)?,
+                        max_rules: query.usize("max_rules", 400)?,
+                    },
+                );
+                Ok(ApiResponse::json(
+                    200,
+                    json!({
+                        "content": draft,
+                        "modules": draft.matches("[[modules]]").count(),
+                        "format": "toml",
+                    }),
+                ))
+            }
             ("GET", "/api/source") => self.source(&query),
             _ => Err(ApiError::new(404, "未知 API 或方法")),
         }
@@ -869,7 +974,7 @@ mod tests {
     }
 
     #[test]
-    fn all_sixteen_endpoints_serve_real_graph_data() {
+    fn all_bridge_endpoints_serve_real_graph_data() {
         let (_dir, bridge) = fixture();
         let server = bridge.spawn(0).unwrap();
         let address = server.local_addr();
@@ -910,6 +1015,9 @@ mod tests {
             ("GET", "/api/view/domain?scope=crates/b&hide_isolated=1", ""),
             ("GET", "/api/view/contracts?limit=10", ""),
             ("GET", "/api/view/data?mode=ownership&limit=10", ""),
+            ("GET", "/api/view/cluster?resolution=1", ""),
+            ("GET", "/api/view/reflexion", ""),
+            ("GET", "/api/arch/draft?resolution=1&min_cluster_size=2", ""),
         ];
         let mut responses = Vec::new();
         for (method, path, body) in requests {
@@ -961,6 +1069,27 @@ mod tests {
                 .as_str()
                 .is_some_and(|hint| hint.contains("没有扫描到数据库表")),
             "无表的仓库要给诚实空态说明"
+        );
+        assert_eq!(responses[16]["summary"]["file_count"], 2);
+        assert_eq!(responses[16]["clusters"].as_array().map(Vec::len), Some(1));
+        assert_eq!(responses[16]["clusters"][0]["file_count"], 2);
+        // 没有 codegraph.arch.toml 时是明确的未配置状态,不是 500 / 空视图。
+        assert_eq!(responses[17]["configured"], false);
+        assert!(
+            responses[17]["hints"][0]
+                .as_str()
+                .is_some_and(|hint| hint.contains("arch init")),
+            "{}",
+            responses[17]
+        );
+        assert!(
+            responses[18]["content"]
+                .as_str()
+                .is_some_and(
+                    |content| content.contains("[[modules]]") && content.contains("version = 1")
+                ),
+            "{}",
+            responses[18]
         );
 
         let (flow_status, flow) = request(
@@ -1656,6 +1785,90 @@ mod tests {
         }
         let (status, _) = request(address, "POST", "/api/view/data", "{\"mode\":\"erd\"}");
         assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn reflexion_api_reads_workspace_spec_and_reports_four_states() {
+        let (dir, bridge) = fixture();
+        let server = bridge.spawn(0).unwrap();
+        let address = server.local_addr();
+
+        let (status, missing) = request(address, "GET", "/api/view/reflexion", "");
+        assert_eq!(status, 200);
+        assert_eq!(missing["configured"], false);
+
+        fs::write(
+            dir.path().join("codegraph.arch.toml"),
+            r#"
+version = 1
+mode = "allowlist"
+
+[[modules]]
+id = "a"
+label = "A"
+include = ["crates/a/**"]
+
+[[modules]]
+id = "b"
+label = "B"
+include = ["crates/b/**"]
+
+[[allow]]
+from = "a"
+to = "b"
+"#,
+        )
+        .unwrap();
+        let (status, configured) = request(address, "GET", "/api/view/reflexion?limit=10", "");
+        assert_eq!(status, 200, "{configured}");
+        assert_eq!(configured["configured"], true);
+        assert_eq!(configured["view"]["summary"]["convergent_count"], 1);
+        assert_eq!(configured["view"]["summary"]["divergent_count"], 0);
+        assert_eq!(configured["view"]["summary"]["unmapped_files"], 0);
+        assert_eq!(configured["view"]["edges"][0]["src"], "a");
+        assert_eq!(configured["view"]["edges"][0]["dst"], "b");
+        assert_eq!(
+            configured["view"]["edges"][0]["sample_callsites"][0]["line"],
+            2
+        );
+
+        // 违规规则:同一条真实边命中 forbid → 400 之外的正常 200 + Divergent。
+        fs::write(
+            dir.path().join("codegraph.arch.toml"),
+            r#"
+version = 1
+[[modules]]
+id = "a"
+include = ["crates/a/**"]
+[[modules]]
+id = "b"
+include = ["crates/b/**"]
+[[forbid]]
+from = "a"
+to = "*"
+reason = "a 不得依赖别人"
+"#,
+        )
+        .unwrap();
+        let (status, divergent) = request(address, "GET", "/api/view/reflexion", "");
+        assert_eq!(status, 200, "{divergent}");
+        assert_eq!(divergent["view"]["summary"]["divergent_count"], 1);
+        assert_eq!(divergent["view"]["edges"][0]["reason"], "a 不得依赖别人");
+
+        // 坏配置要有明确 400,不能 500 或静默空视图。
+        fs::write(
+            dir.path().join("codegraph.arch.toml"),
+            "version = 1\n[[modules]]\nid = \"a\"\n",
+        )
+        .unwrap();
+        let (status, invalid) = request(address, "GET", "/api/view/reflexion", "");
+        assert_eq!(status, 400);
+        assert!(
+            invalid["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("include")),
+            "{invalid}"
+        );
     }
 
     #[test]

@@ -52,7 +52,8 @@ describe("大类锚定浮层", () => {
   it("不在该大类的视图（理论上不会发生）也不会让浮层崩溃", () => {
     const html = markup("structure", "domain");
     expect((html.match(/aria-checked="true"/g) ?? []).length).toBe(0);
-    expect((html.match(/role="menuitemradio"/g) ?? []).length).toBe(3);
+    // 模块结构大类在第三阶段扩到 4 个子视图（新增 reflexion）。
+    expect((html.match(/role="menuitemradio"/g) ?? []).length).toBe(4);
   });
 
   it("3 个大类的浮层 id 都唯一可寻址", () => {

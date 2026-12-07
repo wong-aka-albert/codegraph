@@ -55,10 +55,10 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 
 ## 4. 工具
 
-共 **16 个**工具：`find_symbol`、`callers`、`callees`、`trace_path`、`impact`、`symbol_context`、
-`architecture`、`entry_flow`、`domain_model`、`query_contracts`、`query_tables`、`code_map`、
-`graph_stats`、`import_cycles`、`status`、`refresh`。除 `code_map` 返回文本外，其余都是
-`content[0].text` 里的 JSON。
+共 **17 个**工具：`find_symbol`、`callers`、`callees`、`trace_path`、`impact`、`symbol_context`、
+`architecture`、`entry_flow`、`domain_model`、`query_contracts`、`query_tables`、
+`query_architecture_check`、`code_map`、`graph_stats`、`import_cycles`、`status`、`refresh`。
+除 `code_map` 返回文本外，其余都是 `content[0].text` 里的 JSON。
 
 ### 4.1 `find_symbol`
 
@@ -809,6 +809,109 @@ src — 5 files, 30 symbols
   **绝不**换成另一张表；
 - 索引里完全没有表时返回全 0 + 说明支持的数据源（`.sql`/Diesel/Prisma/SQLAlchemy/嵌入式 SQL），
   不是错误；本工具同样不返回 `structuredContent`。
+
+### 4.17 `query_architecture_check`
+
+架构治理的工具入口，两种模式共用一次调用：
+
+- `mode: "cluster"`（默认）——确定性加权 Leiden 业务域聚类：每个域给出内聚度、跨域耦合边、
+  占优物理分组、**物理目录错位候选**（附真实 `file:line` 调用证据）与孤立文件；
+- `mode: "reflexion"` ——读取工作区根的 `codegraph.arch.toml`，把跨逻辑模块依赖归入四态：
+  `convergent`（一致）/ `divergent`（违规越界，带 `reason` 与调用处）/ `absent`（规则允许但
+  代码里没有）/ `unmapped`（未归档文件）。
+
+请求（聚类）：
+
+```json
+{
+  "name": "query_architecture_check",
+  "arguments": { "mode": "cluster", "resolution": 1.0, "hide_tests": true, "limit": 20 }
+}
+```
+
+响应（单行紧凑 JSON，节选）：
+
+```json
+{
+  "mode": "cluster",
+  "summary": {
+    "file_count": 171, "edge_count": 507, "cluster_count": 7, "modularity": 0.6078,
+    "isolated_count": 6, "omitted_cluster_count": 0, "resolution": 1.0, "iterations": 5
+  },
+  "clusters": [
+    {
+      "id": "cluster:0",
+      "label": "web · types.ts",
+      "file_count": 73,
+      "dominant_group": "web",
+      "cohesion": 0.88,
+      "coupling": 29,
+      "heterogeneous": false,
+      "misplaced_count": 0,
+      "files": [{ "file": "web/src/api/types.ts", "weight": 41.2 }],
+      "misplaced": []
+    }
+  ],
+  "edges": [{ "from": "cluster:0", "to": "cluster:1", "ref_count": 12, "relations": { "calls": 9, "imports": 3 } }],
+  "isolated_files": ["scripts/build-wasm.sh"],
+  "hints": []
+}
+```
+
+请求（四态反射）：
+
+```json
+{ "name": "query_architecture_check", "arguments": { "mode": "reflexion", "violations_only": true } }
+```
+
+响应（节选）：
+
+```json
+{
+  "mode": "reflexion",
+  "configured": true,
+  "config_path": "codegraph.arch.toml",
+  "summary": {
+    "module_count": 10, "file_count": 124, "mapped_files": 124, "unmapped_files": 0,
+    "convergent_count": 12, "divergent_count": 0, "forbidden_count": 0, "absent_count": 2,
+    "allow_rules": 16, "forbid_rules": 6
+  },
+  "divergences": [
+    {
+      "from": "core", "to": "web", "reason": "core 不得依赖宿主", "ref_count": 3,
+      "relations": { "calls": 3 },
+      "evidence": [{ "file": "crates/codegraph-core/src/lib.rs", "line": 42, "relation": "calls" }]
+    }
+  ],
+  "absent": [{ "from": "cli", "to": "artifacts", "relations": [] }],
+  "unmapped": [{ "file": "docs/tool.rs", "group": "docs", "link_count": 3 }],
+  "truncated": false,
+  "hints": []
+}
+```
+
+参数：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `mode` | `cluster` | `cluster` / `reflexion`；其它值 → `INVALID_ARGUMENT` |
+| `resolution` | 1.0 | 聚类分辨率 γ，夹到 0.4–2.5；越大越倾向细粒度子域 |
+| `hide_isolated` | `true` | 聚类是否隐藏零连边文件 |
+| `min_cluster_size` | 2 | 聚类最小域文件数（1–1000） |
+| `scope` | — | 反射模式：模块 ID 或文件路径前缀 |
+| `violations_only` | `false` | 反射模式：只返回违规边（`absent` 也随之清空） |
+| `hide_tests` | `true` | 过滤测试代码 |
+| `limit` | 60 | 聚类数 / 反射边预算（1–500） |
+
+字段与口径：
+
+- 缺少 `codegraph.arch.toml` 时 `mode=reflexion` 返回 `configured:false` + 可操作 `hints`
+  （先跑 `codegraph arch init`），不是错误；坏 TOML 返回 `INVALID_ARGUMENT` 并带解析问题；
+- `summary` 是「过滤后、限量前」口径；`divergences` 每条形如 `src → dst` 的聚合边，证据最多
+  10 条 `file:line`；
+- 聚类标签由**路径频次 + 度中心性**派生，不做语义猜测；`heterogeneous=true` 表示占优物理分组
+  不足 60%（横跨多个 crate），此时不做错位诊断；
+- 错位候选只是「连向该域的权重严格大于连向自身物理分组」的提示，重构前请核对 `evidence`。
 
 ## 5. 错误示例
 

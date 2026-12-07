@@ -3,9 +3,9 @@
 //! 本文件包含:
 //! - [`self_bootstrap_http_contract_links_client_and_server`] —把真实
 //!   `web/src/api/client.ts` 与 `crates/codegraph-viz-server/src/api.rs` 放进临时工作区索引,
-//!   验证 16 个 `/api/...` 端点全部由 `calls_endpoint` + `handled_by` 连通;
+//!   验证 19 个 `/api/...` 端点全部由 `calls_endpoint` + `handled_by` 连通;
 //! - [`mcp_tools_of_this_repository_are_all_discovered`] —真实 `codegraph-mcp/src/tools.rs`
-//!   的 16 个工具在索引后全部成为 `endpoint:mcp:<name>` 并指向分发器。
+//!   的 17 个工具在索引后全部成为 `endpoint:mcp:<name>` 并指向分发器。
 //!
 //! 真实文件通过 `include_str!` 在编译期嵌入:测试不依赖当前工作目录,也不会读仓库外路径。
 
@@ -80,7 +80,7 @@ fn self_bootstrap_http_contract_links_client_and_server() {
         .copied()
         .filter(|node| node.id.starts_with("endpoint:http:"))
         .collect();
-    assert_eq!(http.len(), 16, "服务端 16 个 /api 路由: {http:#?}");
+    assert_eq!(http.len(), 19, "服务端 19 个 /api 路由: {http:#?}");
 
     // 每个端点都必须由真实 handler 处理,且没有"契约漂移"占位节点。
     let dispatcher = graph
@@ -197,7 +197,7 @@ fn mcp_tools_of_this_repository_are_all_discovered() {
             rest.get(..end)
         })
         .collect();
-    assert!(names.len() >= 16, "至少发现本仓当前 16 个工具: {names:?}");
+    assert!(names.len() >= 17, "至少发现本仓当前 17 个工具: {names:?}");
     assert_eq!(names, expected, "注册表里的每个工具都应被发现");
 
     let dispatcher = graph

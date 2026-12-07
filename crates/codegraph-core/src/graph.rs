@@ -58,6 +58,10 @@ pub enum NodeKind {
     ///
     /// 同样只由 DDL/ORM Schema 这类定义方产出,读写方发引用。
     DbTable,
+    /// 事件通道(语言无关的规范中间节点),ID 形如 `event:<broker>:<canonical_topic>`。
+    ///
+    /// AsyncAPI 等权威定义与源码里的发布/订阅引用按完整 ID 精确汇合。
+    EventChannel,
     /// 未识别种类(导入外部图时的兜底)。
     Unknown,
 }
@@ -80,6 +84,7 @@ impl NodeKind {
             Self::Macro => "macro",
             Self::ApiEndpoint => "api_endpoint",
             Self::DbTable => "db_table",
+            Self::EventChannel => "event_channel",
             Self::Unknown => "unknown",
         }
     }
@@ -101,6 +106,7 @@ impl NodeKind {
             "macro" | "macro_rules" => Self::Macro,
             "endpoint" | "api_endpoint" | "route" => Self::ApiEndpoint,
             "table" | "db_table" => Self::DbTable,
+            "event" | "event_channel" | "topic" => Self::EventChannel,
             _ => Self::Unknown,
         }
     }
@@ -113,7 +119,7 @@ impl NodeKind {
             Self::Module | Self::Impl => 2,
             Self::TypeAlias | Self::Const | Self::Static | Self::Macro => 3,
             // 规范中间节点不是"同名定义",不参与符号候选竞争,排在文件一档。
-            Self::File | Self::ApiEndpoint | Self::DbTable => 4,
+            Self::File | Self::ApiEndpoint | Self::DbTable | Self::EventChannel => 4,
             Self::Unknown => 5,
         }
     }
@@ -139,9 +145,9 @@ impl NodeKind {
         )
     }
 
-    /// 是否是语言无关的规范中间节点(端点/表)。
+    /// 是否是语言无关的规范中间节点(端点/表/事件通道)。
     pub fn is_canonical(self) -> bool {
-        matches!(self, Self::ApiEndpoint | Self::DbTable)
+        matches!(self, Self::ApiEndpoint | Self::DbTable | Self::EventChannel)
     }
 }
 
@@ -180,6 +186,13 @@ pub enum Relation {
     WritesTable,
     /// 外键:子表 → 父表(两端都是 [`NodeKind::DbTable`])。
     ForeignKey,
+    /// 发布事件:生产者函数/文件 → [`NodeKind::EventChannel`]。
+    PublishesEvent,
+    /// 订阅事件:[`NodeKind::EventChannel`] → 消费者函数/文件。
+    ///
+    /// 与 `PublishesEvent` 串联(`Producer -> EventChannel -> Consumer`),
+    /// `trace_paths`/`impact` 才能穿透消息通道。
+    SubscribesEvent,
 }
 
 impl Relation {
@@ -200,6 +213,8 @@ impl Relation {
             Self::ReadsTable => "reads_table",
             Self::WritesTable => "writes_table",
             Self::ForeignKey => "foreign_key",
+            Self::PublishesEvent => "publishes_event",
+            Self::SubscribesEvent => "subscribes_event",
         }
     }
 
@@ -222,6 +237,10 @@ impl Relation {
             "reads_table" | "read_table" | "reads" => Self::ReadsTable,
             "writes_table" | "write_table" | "writes" => Self::WritesTable,
             "foreign_key" | "foreignkey" | "fk" => Self::ForeignKey,
+            "publishes_event" | "publish_event" | "publishes" | "publish" => Self::PublishesEvent,
+            "subscribes_event" | "subscribe_event" | "subscribes" | "subscribe" => {
+                Self::SubscribesEvent
+            }
             _ => Self::References,
         }
     }

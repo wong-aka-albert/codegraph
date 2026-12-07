@@ -3,6 +3,7 @@ import type {
   ContractProtocol,
   DataViewMode,
   FlowLaneGranularity,
+  ReflexionMode,
   Relation,
   ViewFilters,
   ViewKind,
@@ -64,6 +65,18 @@ export interface ViewRecipe {
   dataLimit: number;
   /** 数据模型独立隐藏测试开关；与 core `DataModelOptions` 默认一致为 true。 */
   dataHideTests: boolean;
+  /** 视图 10 模式：业务域聚类 / 逻辑反射。 */
+  reflexionMode: ReflexionMode;
+  /** 聚类分辨率 γ（0.4..=2.5）；越大越倾向细粒度子域。 */
+  clusterResolution: number;
+  /** 聚类是否隐藏零连边的孤立文件。 */
+  clusterHideIsolated: boolean;
+  /** 聚类最小域文件数。 */
+  clusterMinSize: number;
+  /** 逻辑反射只返回违规边。 */
+  reflexionViolationsOnly: boolean;
+  /** 逻辑反射作用域（模块 ID 或文件路径前缀）。 */
+  reflexionScope: string | null;
 }
 
 /** 源码直连关系：导入/调用/引用等，来自 AST 抽取。 */
@@ -168,6 +181,12 @@ export function defaultRecipe(): ViewRecipe {
     dataErdHops: 1,
     dataLimit: 80,
     dataHideTests: true,
+    reflexionMode: "cluster",
+    clusterResolution: 1,
+    clusterHideIsolated: true,
+    clusterMinSize: 2,
+    reflexionViolationsOnly: false,
+    reflexionScope: null,
   };
 }
 
@@ -200,5 +219,8 @@ export function normalizeRecipe(recipe: ViewRecipe): ViewRecipe {
     dataScope: recipe.dataScope?.trim() || null,
     dataErdHops: Math.max(1, Math.min(2, Math.round(recipe.dataErdHops))),
     dataLimit: Math.max(10, Math.min(200, Math.round(recipe.dataLimit))),
+    clusterResolution: Math.max(0.4, Math.min(2.5, Number.isFinite(recipe.clusterResolution) ? recipe.clusterResolution : 1)),
+    clusterMinSize: Math.max(1, Math.min(1000, Math.round(recipe.clusterMinSize))),
+    reflexionScope: recipe.reflexionScope?.trim() || null,
   };
 }

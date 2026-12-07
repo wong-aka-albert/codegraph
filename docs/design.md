@@ -765,9 +765,9 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
 
 ### 9.8 视图投影（`codegraph-core::view`）
 
-- 视图层是同步纯数据投影，不依赖 HTTP、MCP、异步运行时或图形库；九个视图分别是
+- 视图层是同步纯数据投影，不依赖 HTTP、MCP、异步运行时或图形库；十个视图分别是
   `architecture_view`、`entry_flow_view`、`domain_model_view`、`butterfly_view`、`trace_paths`、
-  `dsm_view`、`treemap_view`、`contracts_view`、`data_model_view`；
+  `dsm_view`、`treemap_view`、`contracts_view`、`data_model_view`、`cluster_view`/`reflexion_view`；
 - 架构图先展开 Java/Go `dir:` 包导入，再以共享 SCC 缩点拓扑计算循环边、拓扑层和
   DAG 传递冗余；孤立外围分组单独进 `isolated_groups`，展开容器按 `Dir → File` 输出
   父子关系，聚合边保留关系计数与最多 10 条 `file:line` 证据。顶层 `src/` 只作源码根，
@@ -826,6 +826,32 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
     绝不静默换成「随便一张表」；
   - 空态与「被筛掉」是两件事：没有任何表时给能力边界说明（支持 `.sql`/Diesel/Prisma/SQLAlchemy/
     嵌入式 SQL），有表但被过滤排除时给「已生效筛选」明细；两者都不渲染空画布假装成功；
+- **业务域聚类**（视图 10 的 `cluster_view`）：
+  - 文件级依赖复用 `dependency_links`（含源码直连与跨边界边），边权
+    `1 + ln(1 + ref_count)`（双向相加），防止单个 `mod.rs`/生成文件的 import 吞并相邻领域；
+  - 确定性加权 Leiden：节点按 `file:` 路径字典序、邻接按目标下标升序；局部移动的模块度
+    增益平局（±1e-12）按目标社区最小成员下标裁决；每轮做一次**连通性细分**再折叠聚合，
+    迭代至收敛或 20 层上限——聚类在依赖图上连通，不会出现 Louvain 的「不连通伪社区」；
+  - 输出 `cohesion`（内部权重占比）、`coupling`（跨域边数）、`modularity`、
+    `dominant_group`/`dominant_ratio` 与 `misplaced_files`（耦合强于自身物理分组，附最多
+    5 条 `file:line` 证据）。占优分组不足 60% 的跨 crate 复合域标 `heterogeneous` 并**跳过**
+    错位诊断（没有唯一物理归属时标 20 个「错位文件」只会制造噪声）；
+  - 标签完全可预测：最高频业务目录段（跳过 `src`/`lib`/`crates` 等泛化段；同频取更深、再取
+    字典序更小）+ 度中心性最高文件短名，例如 `web · types.ts`；不调用任何模型编名字；
+  - 本仓实测：171 文件 / 507 文件级边 → 7 个域、模块度 0.608、6 个孤立文件（γ=1.0）；
+- **逻辑反射**（视图 10 的 `reflexion_view`）：
+  - `ArchSpec` 是纯结构体，`codegraph.arch.toml` 的 TOML 解析只在 `fs` 特性/宿主 crate
+    （`toml` 0.9，MIT/Apache-2.0）；WASM 依赖树里没有 TOML；
+  - 无依赖段级 glob：`**` 跨零或多级目录、`*` 段内任意串、`?` 单字符；
+  - 模块归属按 `[[modules]]` 声明顺序最先匹配（先 `exclude` 再 `include`），多模块命中记
+    `warnings`；跨模块依赖按（禁止规则 → allowlist 声明）归入 `Convergent` / `Divergent`，
+    `[[allow]]` 允许但图里没有边 = `Absent`，不属于任何模块的文件 = `Unmapped`；
+    每条 `Divergent` 带原因与最多 10 条真实调用处；
+  - `arch_init_draft` 由同一份聚类结果生成可提交的 TOML 草案：模块 include 用最具体公共目录
+    的 glob（过宽前缀退化为显式文件列表），`[[allow]]` 来自真实跨域边，同一张图两次生成逐字节一致；
+  - 本仓自举 `codegraph.arch.toml` 守护 `AGENTS.md` §3 的 crate 依赖方向：
+    `codegraph arch check` 当前 0 违规、0 未归档；加一条 `[[forbid]] cli → core` 立即返回
+    非 0 并给出 `crates/codegraph-cli/src/main.rs:24` 的导入证据；
 - 所有视图使用显式稳定排序；综合夹具断言乱序输入的 JSON 逐字节一致，真实本仓
   `.codegraph` 的 release 集成测试对每次投影执行 100ms 预算；
 - 视图内部的聚合容器用 `crate::ordered::{OrderedMap, OrderedSet}`（有序 `Vec` + 二分查找），
@@ -1256,6 +1282,7 @@ max_file_bytes = 1048576
 | `serde`/`serde_json` | 图/清单/协议序列化 | 核心依赖 |
 | `thiserror` | 错误类型 | 核心依赖 |
 | `ignore` | `.gitignore` 感知的文件遍历 | 仅核心 `fs` 特性；WASM 不编译 |
+| `toml` 0.9 | `codegraph.arch.toml` 解析 | MIT/Apache-2.0；仅核心 `fs` 特性与宿主 crate；**不进** `codegraph-viz-web` 依赖树 |
 | `tiny_http` 0.12 | 同步只读本地 HTTP Bridge | MIT/Apache-2.0；仅 `codegraph-viz-server` |
 | `wasm-bindgen` 0.2.120 | `VizEngine` WASM 绑定 | MIT/Apache-2.0；仅 `codegraph-viz-web` |
 | `tree-sitter` / `tree-sitter-rust` | Rust 语法树 | 仅 `codegraph-rust` |

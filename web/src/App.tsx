@@ -39,6 +39,8 @@ const ContractsView = lazy(() =>
   import("./views/ContractsView").then((module) => ({ default: module.ContractsView })));
 const DataModelView = lazy(() =>
   import("./views/DataModelView").then((module) => ({ default: module.DataModelView })));
+const ReflexionView = lazy(() =>
+  import("./views/ReflexionView").then((module) => ({ default: module.ReflexionView })));
 
 function loadInitialRecipe(): ViewRecipe {
   if (window.location.hash.length > 1) return parseRecipe(window.location.hash);
@@ -305,7 +307,12 @@ function Workbench({ client }: { client: DataClient }) {
     }));
     if (recipe.view === "flow") {
       commit({ ...recipe, view: "flow", focus: hit.id });
-    } else if (recipe.view !== "domain" && recipe.view !== "contracts" && recipe.view !== "data_model") {
+    } else if (
+      recipe.view !== "domain"
+      && recipe.view !== "contracts"
+      && recipe.view !== "data_model"
+      && recipe.view !== "reflexion"
+    ) {
       // 旧 7 视图语义保持不变：非 flow/domain 的搜索命中仍进入蝴蝶流。
       commit({ ...recipe, view: "butterfly", focus: hit.id });
     }
@@ -542,6 +549,18 @@ function Workbench({ client }: { client: DataClient }) {
                   onEdge={chooseEdge}
                   onImpact={blastTarget}
                   onView={chooseView}
+                  onBusinessEmpty={setBusinessEmpty}
+                />
+              </Suspense>
+            )}
+            {recipe.view === "reflexion" && (
+              <Suspense fallback={<div className="view-message"><span className="spinner" />正在加载业务域聚类…</div>}>
+                <ReflexionView
+                  client={client}
+                  recipe={recipe}
+                  onRecipe={commit}
+                  onNode={chooseNode}
+                  onEdge={chooseEdge}
                   onBusinessEmpty={setBusinessEmpty}
                 />
               </Suspense>

@@ -43,4 +43,8 @@ pub enum CodeGraphError {
     /// 构建被取消(取消信号置位);调用方应保留旧图、不写盘。
     #[error("构建已取消")]
     Cancelled,
+
+    /// 配置文件(`codegraph.arch.toml` 等)非法或读取失败。
+    #[error("配置无效: {0}")]
+    Config(String),
 }
