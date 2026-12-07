@@ -18,6 +18,7 @@ codegraph-rust = { path = "../codegraph-rust" }
 codegraph-langs = { path = "../codegraph-langs" }
 codegraph-viz-server = { path = "../codegraph-viz-server" }
 clap = { workspace = true }
+notify = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

@@ -25,16 +25,16 @@ use clap::{Parser, Subcommand};
 use codegraph_core::{
     ARCH_SPEC_FILE, ArchInitOptions, AuditOptions, CallSite, ClusterOptions,
     DEFAULT_IMPACT_RELATIONS, ExtractorRegistry, FilterOptions, Graph, GraphFile, Impact,
-    IndexCache, IndexManifest, IndexOptions, IndexResult, QueryOptions, ReflexionOptions,
-    SymbolQuery, arch_init_draft, audit, callees, callers, detect_stale, display_path,
-    find_arch_spec, impact_many, import_cycles, load_arch_spec, reflexion_view, resolve_target,
-    search,
+    IndexCache, IndexOptions, IndexResult, QueryOptions, ReflexionOptions, SymbolQuery,
+    arch_init_draft, audit, callees, callers, display_path, find_arch_spec, impact_many,
+    import_cycles, load_arch_spec, reflexion_view, resolve_target, search,
 };
 use codegraph_mcp::{GraphService, McpServer, Toolset};
 use codegraph_rust::RustExtractor;
 use codegraph_viz_server::Bridge;
 
 mod export_cmd;
+mod watch;
 
 /// codegraph:给 AI coding agent 的确定性代码图服务。
 #[derive(Debug, Parser)]
@@ -203,8 +203,8 @@ enum Command {
         /// 启动时先跑一次增量索引,保证图是新的。
         #[arg(long)]
         auto_index: bool,
-        /// 每隔 N 秒检查源码是否变化,变了就增量重建并热换图。
-        #[arg(long, value_name = "SECS")]
+        /// 监听源码变化并防抖自动增量重建热换图(默认防抖 2 秒;兼容 `--watch 5`)。
+        #[arg(long, value_name = "SECS", num_args = 0..=1, default_missing_value = "2")]
         watch: Option<u64>,
         /// 额外排除的路径模式(gitignore 语法,可重复);自动索引与看守都用它。
         #[arg(long = "exclude", value_name = "PATTERN")]
@@ -1029,7 +1029,7 @@ fn mcp(
     );
 
     if let (Some(root), Some(interval)) = (root, watch) {
-        spawn_watcher(
+        watch::spawn_watcher(
             root,
             graph_path.to_path_buf(),
             interval,
@@ -1060,49 +1060,8 @@ fn infer_root(graph_path: &std::path::Path) -> Option<PathBuf> {
     })
 }
 
-/// 后台看守:源码变了就增量重建并让 server 热换图;失败保留旧图。
-fn spawn_watcher(
-    root: PathBuf,
-    graph_path: PathBuf,
-    seconds: u64,
-    service: Arc<GraphService>,
-    options: IndexOptions,
-) {
-    std::thread::spawn(move || {
-        let interval = std::time::Duration::from_secs(seconds.max(1));
-        loop {
-            std::thread::sleep(interval);
-            let manifest_path = graph_path.with_file_name("manifest.json");
-            let stale = IndexManifest::load(&manifest_path)
-                .ok()
-                .and_then(|manifest| detect_stale(&root, &options, &manifest).ok());
-            let Some(stale) = stale else {
-                continue;
-            };
-            if !stale.is_stale() {
-                continue;
-            }
-            match run_index(&root, &graph_path, &options, false) {
-                Ok(result) => {
-                    eprintln!(
-                        "codegraph-mcp: 源码变化,已重建({} 变更 / {} 删除),{} 节点 {} 边",
-                        stale.changed,
-                        stale.removed,
-                        result.graph.node_count(),
-                        result.graph.edge_count()
-                    );
-                    if let Err(error) = service.reload() {
-                        eprintln!("codegraph-mcp: 重载失败,保留旧图: {error}");
-                    }
-                }
-                Err(error) => eprintln!("codegraph-mcp: 重建失败,保留旧图: {error}"),
-            }
-        }
-    });
-}
-
 /// 真正干活的部分:增量构建 + 原子落盘;不打印(调用方决定怎么汇报)。
-fn run_index(
+pub(crate) fn run_index(
     root: &std::path::Path,
     out: &std::path::Path,
     options: &IndexOptions,

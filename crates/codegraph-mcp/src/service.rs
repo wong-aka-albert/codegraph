@@ -2,6 +2,8 @@
 //!
 //! 本文件包含:
 //! - [`GraphService`] —一个 server 进程服务一份图(按 `--graph` 绑定);
+//! - [`GraphService::refresh_stale_if_older_than`] —按最小间隔节流的轻量脏检
+//!   (纯内存图不检查),让"没用 `--watch`"的场景也能在工具结果里反映外部编辑;
 //! - [`ServiceStatus`] —给 MCP `status`/`refresh` 工具的状态快照。
 //!
 //! v0.1 是单图服务:多 workspace 路由(`root` 参数分桶)在 P2 接入;
@@ -28,6 +30,8 @@ pub struct GraphService {
     stale: RwLock<Option<StaleReport>>,
     /// 未解析引用清单(供工具汇报局部盲区)。
     unresolved: RwLock<Vec<UnresolvedRef>>,
+    /// 上次轻量脏检时间;`None` = 还没查过(纯内存图)。
+    last_stale_check: RwLock<Option<std::time::Instant>>,
 }
 
 /// 服务状态(扁平化索引状态,外加图文件路径)。
@@ -72,6 +76,7 @@ impl GraphService {
                         failure: RwLock::new(None),
                         stale: RwLock::new(None),
                         unresolved: RwLock::new(file.unresolved),
+                        last_stale_check: RwLock::new(Some(std::time::Instant::now())),
                     };
                     service.refresh_stale();
                     Ok(service)
@@ -86,6 +91,7 @@ impl GraphService {
                 failure: RwLock::new(None),
                 stale: RwLock::new(None),
                 unresolved: RwLock::new(Vec::new()),
+                last_stale_check: RwLock::new(Some(std::time::Instant::now())),
             }),
             Err(error) => Ok(Self::degraded(path, root, manifest, None, error)),
         }
@@ -107,6 +113,7 @@ impl GraphService {
             failure: RwLock::new(Some(error.to_string())),
             stale: RwLock::new(None),
             unresolved: RwLock::new(Vec::new()),
+            last_stale_check: RwLock::new(Some(std::time::Instant::now())),
         }
     }
 
@@ -134,6 +141,28 @@ impl GraphService {
         }
     }
 
+    /// 按最小间隔节流刷新 stale 状态:纯内存图不检查;距上次检查不足 `min_interval` 直接返回。
+    ///
+    /// 这条路径只比 size+mtime,不读内容,所以可以在每次工具调用前跑;`--watch` 之外的
+    /// 场景也能让 `freshness` 信封反映外部编辑。
+    pub fn refresh_stale_if_older_than(&self, min_interval: std::time::Duration) {
+        if self.graph_path.is_none() {
+            return;
+        }
+        let due = self
+            .last_stale_check
+            .read()
+            .map(|guard| guard.is_none_or(|last| last.elapsed() >= min_interval))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.refresh_stale();
+        if let Ok(mut guard) = self.last_stale_check.write() {
+            *guard = Some(std::time::Instant::now());
+        }
+    }
+
     /// 从内存图构造(测试/嵌入式使用)。
     pub fn from_graph(graph: Graph, root: impl Into<String>) -> Self {
         Self {
@@ -144,6 +173,7 @@ impl GraphService {
             failure: RwLock::new(None),
             stale: RwLock::new(None),
             unresolved: RwLock::new(Vec::new()),
+            last_stale_check: RwLock::new(None),
         }
     }
 
@@ -381,6 +411,56 @@ fn added() {}
         let stale = service.status().index.stale.expect("应能算出过期状态");
         assert_eq!(stale.changed, 1);
         assert_eq!(stale.sample, vec!["src/lib.rs".to_string()]);
+    }
+
+    #[test]
+    fn refresh_stale_if_older_than_throttles_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn run() {}
+",
+        )
+        .unwrap();
+        let graph_path = dir.path().join(".codegraph/graph.json");
+        std::fs::create_dir_all(graph_path.parent().unwrap()).unwrap();
+        let (graph, manifest) = codegraph_core::build_index(
+            dir.path(),
+            &IndexOptions::default(),
+            &codegraph_core::ExtractorRegistry::new(),
+        )
+        .unwrap();
+        let root = codegraph_core::display_path(&std::fs::canonicalize(dir.path()).unwrap());
+        GraphFile::from_parts(&graph, &root, Vec::new())
+            .save_atomic(&graph_path)
+            .unwrap();
+        manifest
+            .save_atomic(&graph_path.with_file_name("manifest.json"))
+            .unwrap();
+        let service = GraphService::open(&graph_path).unwrap();
+
+        // 距上次检查不足 min_interval:不重扫,变化先看不到。
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn run() {}
+fn added() {}
+",
+        )
+        .unwrap();
+        service.refresh_stale_if_older_than(std::time::Duration::from_secs(60));
+        let stale = service.status().index.stale.expect("有 stale 快照");
+        assert!(!stale.is_stale(), "节流窗口内不该重扫");
+
+        // Duration::ZERO 一定到期:重扫后能看到变化。
+        service.refresh_stale_if_older_than(std::time::Duration::ZERO);
+        let stale = service.status().index.stale.expect("有 stale 快照");
+        assert_eq!(stale.changed, 1, "到期后应重扫");
+
+        // 纯内存图没有图文件:永远不检查,也不该 panic。
+        let memory = GraphService::from_graph(Graph::new(), "/repo");
+        memory.refresh_stale_if_older_than(std::time::Duration::ZERO);
+        assert!(memory.status().index.stale.is_none());
     }
 
     #[test]

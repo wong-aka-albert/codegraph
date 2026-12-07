@@ -1383,6 +1383,7 @@ max_file_bytes = 1048576
 | `tree-sitter-javascript` / `-typescript` / `-python` / `-cpp` / `-java` / `-go` | 其它语言语法树 | 仅 `codegraph-langs` |
 | `sqlparser` 0.58.0 | `.sql` DDL/迁移与源码嵌入式 SQL 的 AST 解析 | **Apache-2.0**；`default-features=false` + `features=["std"]`（serde/bigdecimal/visitor/recursive-protection 全关）；**仅** `codegraph-artifacts` 依赖，`codegraph-core` 与 `codegraph-viz-web` 的依赖树里没有它 |
 | `clap` | CLI 参数 | 仅 CLI |
+| `notify` 8 | `codegraph mcp --watch` 的原生 OS 文件事件（inotify / ReadDirectoryChangesW / FSEvents） | CC0-1.0 或 Artistic-2.0；**仅** `codegraph-cli` 依赖，`codegraph-core` / `codegraph-mcp` / `codegraph-viz-web` 的依赖树里没有它；不可用时退回轮询，不阻断启动 |
 | `tempfile` | 测试临时目录 | 仅 dev |
 | `react` / `react-dom` | Web 工作台组件 | MIT；仅 `web/` |
 | `@xyflow/react` | 富节点关系图与交互 | MIT；仅 `web/` |

@@ -529,8 +529,15 @@ pub fn call_response(service: &GraphService, name: &str, args: &Value) -> Value 
     }
 }
 
+/// 查询入口的轻量脏检间隔:每 3 秒最多扫一次 size+mtime,不读源码内容。
+const STALE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// 调度一次工具调用。
 pub fn call(service: &GraphService, name: &str, args: &Value) -> Result<Value, ToolError> {
+    // `refresh` 自己会重载图,不用在它前面再扫一遍。
+    if name != "refresh" {
+        service.refresh_stale_if_older_than(STALE_CHECK_INTERVAL);
+    }
     check_arguments(name, args)?;
     check_root(service, args)?;
     match name {
