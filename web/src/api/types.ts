@@ -922,6 +922,52 @@ export interface ClientCapabilities {
   gitDiff: boolean;
 }
 
+/** 导出 DSL：与 core `ExportFormat` 一一对应。 */
+export type ExportFormat = "mermaid" | "d2" | "likec4";
+
+/** 导出视图：与 core `ExportView` 一一对应（11 个）。 */
+export type ExportViewKind =
+  | "architecture"
+  | "flow"
+  | "domain"
+  | "butterfly"
+  | "path"
+  | "dsm"
+  | "treemap"
+  | "contracts"
+  | "data_model"
+  | "reflexion"
+  | "events";
+
+export interface ExportParams {
+  view: ExportViewKind;
+  format: ExportFormat;
+  /** 视图参数；只传当前视图真正会用到的字段。 */
+  focus?: string | null;
+  to?: string | null;
+  scope?: string | null;
+  mode?: string | null;
+  reduce?: boolean;
+  expand?: string[];
+  topic_prefix?: string | null;
+  depth?: number;
+  hops_in?: number;
+  hops_out?: number;
+  max_nodes?: number;
+  max_edges?: number;
+}
+
+/** `GET /api/export` 的响应：纯文本 DSL + 口径。 */
+export interface ExportDocument {
+  content: string;
+  format: ExportFormat;
+  view: ExportViewKind;
+  truncated: boolean;
+  node_count: number;
+  edge_count: number;
+  hints: string[];
+}
+
 export interface DataClient {
   readonly mode: "http" | "wasm";
   readonly capabilities: ClientCapabilities;
@@ -947,6 +993,8 @@ export interface DataClient {
   archDraft(params: ClusterParams): Promise<ArchDraft>;
   /** 异步事件流：发布方 → 通道 → 消费方三段投影；HTTP 与 WASM 同口径。 */
   events(params: EventsParams): Promise<EventsView>;
+  /** 导出当前视图为 Mermaid / D2 / LikeC4；Bridge 只读返回文本，不写磁盘。 */
+  exportDiagram(params: ExportParams): Promise<ExportDocument>;
   audit(): Promise<AuditOverlay>;
   impact(targets: string[], depth: number, limit: number): Promise<ImpactOverlay>;
   gitDiff(): Promise<GitDiff>;

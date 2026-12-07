@@ -102,6 +102,35 @@ AI coding agent 每天都在做三类定位：
 
 可视化只保留 Web/WASM/HTTP 路径，没有原生 GUI 渲染依赖。workspace 最低 Rust 为 1.88，
 日常构建使用 stable；仅 WASM 的 `build-std` 尺寸优化使用 nightly `rust-src`。
+本仓库的模块依赖由下面的自举图守护——它就是
+`codegraph export --sync docs/design.md` 生成的，`codegraph export --sync docs/design.md --check`
+在 CI 里比对（代码改了没同步就非 0 退出）：
+
+<!-- codegraph:start view=architecture format=mermaid reduce=1 max_nodes=60 max_edges=120 -->
+```mermaid
+flowchart TB
+  n0["codegraph-cli"]
+  n1["codegraph-langs"]
+  n2["codegraph-viz-web"]
+  n3["web"]
+  n4["codegraph-mcp"]
+  n5["codegraph-rust"]
+  n6["codegraph-viz-server"]
+  n7["codegraph-artifacts"]
+  n8["codegraph-core"]
+  n9["scripts · 孤立"]
+  n7 -->|×19| n8
+  n0 -->|×1| n4
+  n0 -->|×2| n5
+  n0 -->|×2| n6
+  n1 -->|×6| n8
+  n4 -->|×1| n7
+  n5 -->|×7| n8
+  n6 -->|×3| n8
+  n2 -->|×1| n8
+  n3 -->|×20| n6
+```
+<!-- codegraph:end -->
 
 ## 5. 数据模型
 
@@ -883,6 +912,37 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   协议/健康态/scope/路径前缀/端点预算、DataModel 的模式/焦点表/scope/仅共写/外键跳数/表预算；
   不保存坐标，旧 JSON 缺字段取默认值。Web 默认开启传递约简；
 
+### 9.9 工程图导出（`codegraph-core::export`）
+
+- 导出器只消费**已算好的视图投影**（[`ViewSnapshot`] 11 个变体），把它归一化成一份中间图
+  `Diagram`（节点/分组/边/时序消息 + 形状 + 告警标记），再由 `mermaid`/`d2`/`likec4`
+  三个渲染器输出文本——不重复实现任何图过滤、排序、SCC 或折叠逻辑；
+- **确定性**：节点按视图 Vec 顺序分配 `n0`、`n1`…（`IdMap` 用 `BTreeMap` 只做查找），
+  同一张图两次导出逐字节一致（11 视图 × 3 格式的黄金断言）；
+- **防语法破坏转义**：标签统一走 `clean_label`（`"`→`'`、`<`/`>`→`‹`/`›`、`{}`→`()`、
+  `;`→`,`、`#`→`♯`、`|`→`¦`、压缩空白、上限 80 字符），LikeC4 再把 `'` 换成 `’`，
+  原始路径/泛型/HTTP 模板永远进不了 DSL 的结构边界；
+- **模式选择**：`architecture`/`reflexion`/`contracts`/`events`/`dsm`/`treemap`/`butterfly`/`path`
+  → `flowchart`（有子节点的模块才用 `subgraph`，未展开时模块本身是节点，避免空容器吞边），
+  `flow` → `sequenceDiagram`，`domain` → `classDiagram`，`data_model` → `erDiagram`；
+  D2 用 `shape: class`/`sql_table`/`sequence_diagram` 与 `style.stroke-dash` 表达同一份语义，
+  LikeC4 统一压平为 `specification { … } model { … } views { … }`（时序/类/ER 的成员与列摘要
+  进 `description`），任何视图都能进 C4 文档站点；
+- **出口预算**：默认 ≤300 节点 / ≤800 边（硬上限同值），超限截断并丢掉两端不在输出里的边，
+  文件首行注释写 `TRUNCATED: showing N / M`；空视图照常渲染，但带一句诚实 `note:`；
+- `export_view` 是三种宿主（CLI / Bridge / MCP）共用的适配入口：视图参数用
+  `ExportViewOptions`（focus/to/scope/mode/reduce/expand/topic_prefix/depth/hops），
+  `reflexion` 的 `ArchSpec` 由宿主解析后传入——TOML 依旧不进 `viz-web`；
+- **文档同步闭环**：`codegraph export --sync doc.md` 扫描
+  `<!-- codegraph:start view=… format=… -->` 围栏，重新生成同一个视图并原子替换围栏内的代码块
+  （保留手工正文，`//` 头注释在 Markdown 里剥掉）；`--check` 只比对不写盘，任何过期围栏都以
+  非 0 退出。围栏属性未知、重复含 `..`、嵌套/未闭合一律报错并给行号，绝不静默改坏文档；
+- **WASM 取舍**：`viz-web` 不暴露 `export_diagram`。当前包体 504,253 字节（492.4 KiB），
+  门禁余量只剩 7.7 KiB，而三个渲染器 + 11 个视图映射编译进包体远超这个余量；
+  `<500 KiB` 是硬约束（§6.1），所以离线模式明确回落到 Bridge / `codegraph export`，
+  不让导出把体积红线顶破（[`ExportMenu`](web/src/components/ExportMenu.tsx) 对 WASM 模式
+  给出「请用 Bridge 模式」的提示，而不是假成功）；
+
 ## 10. MCP 接口
 
 ### 10.1 传输
@@ -949,8 +1009,11 @@ client → tools/call {name, arguments}
 - `codegraph viz` 默认通过 `codegraph-viz-server` 启动同步只读服务，仅绑定
   `127.0.0.1`；`--port 0` 自动选端口，`--no-open` 禁止打开浏览器，`--dev-ui <dir>`
   指定只读静态资源目录；没有原生窗口或遗留渲染分支；
-- HTTP API 为 `/api/status`、`/api/search`、`/api/view/{arch,flow,domain,contracts,data,contributing,butterfly,path,dsm,treemap}`、
-  `/api/overlay/audit`、`POST /api/overlay/impact`、`/api/git-diff`、`/api/source`——共 16 类端点；
+- HTTP API 为 `/api/status`、`/api/search`、`/api/view/{arch,flow,domain,contracts,data,contributing,butterfly,path,dsm,treemap,cluster,reflexion,events}`、
+  `/api/arch/draft`、`/api/export`、`/api/overlay/audit`、`POST /api/overlay/impact`、`/api/git-diff`、
+  `/api/source`——共 21 个路由（`codegraph-artifacts` 自举测试逐条断言「服务端路由 ↔ 前端调用」）；
+  `/api/export` 只读返回 `{content, format, view, truncated, node_count, edge_count, hints}`，
+  非法 `view`/`format` 或 `path` 视图缺 `focus`/`to` 一律 400；
   参数、过滤与预算直接适配 `codegraph-core` 查询，不在服务层实现图算法。
   `/api/view/contracts` 接受 `protocols`/`health`/`scope`/`path_prefix`/`limit`（默认 100），
   `/api/view/data` 接受 `mode=ownership|erd`/`focus_table`/`scope`/`shared_writes_only`/`erd_hops`/`limit`
@@ -966,22 +1029,24 @@ client → tools/call {name, arguments}
   和 Binaryen `-Oz --converge`；脚本对 500 KiB 原始体积设硬门禁，不以 gzip 大小替代；
 - WASM 包体优化不改变公开 API：视图内部用 `crate::ordered::{OrderedMap, OrderedSet}`（见 §9.8），
   避免 46 个 `BTreeMap`/`BTreeSet` 实例化重复复制 B 树算法；公开序列化字段仍保留标准库类型，
-  再经 Binaryen `-Oz --converge` 收敛。最终同口径实测 **435,013 字节（424.8 KiB）**，
-  距 500 KiB 门禁还有 75.2 KiB 余量；上一轮（EntryFlow/DomainModel）为 459,061 字节（448.3 KiB）。
-  不裁剪 panic 源码位置或 `Debug` 字段，桌面与 WASM 的诊断行为保持一致；
+  再经 Binaryen `-Oz --converge` 收敛。第三阶段新增 `events()` 绑定后同口径实测
+  **504,253 字节（492.4 KiB）**，距 500 KiB 门禁只剩 7.7 KiB；为守住门禁，`build-wasm.mjs`
+  追加 `-Z location-detail=none -C panic=immediate-abort`（体积换源码位置细节，桌面端不受影响）。
+  上一轮（EntryFlow/DomainModel）为 459,061 字节（448.3 KiB），再上一轮为 435,013 字节（424.8 KiB）；
+  导出器因此**不进 WASM 包体**（见 §9.9 的取舍说明）；
 - `web/` 是严格 TypeScript + React 四区工作台。`DataClient` 同时由 `HttpBridgeClient`
   与 `WasmClient` 实现，不使用 mock 数据；顶部提供视图/导航/Cmd+K，左栏提供大纲、过滤
   与孤立目录，中栏使用 React Flow 富卡片，右栏显示定义、签名、边证据、200 行源码与
-  `vscode://file` 链接；九个视图共享 Recipe、历史、搜索与右侧 Inspector，新视图不使用 mock；
+  `vscode://file` 链接；十一个视图共享 Recipe、历史、搜索与右侧 Inspector，新视图不使用 mock；
 - **顶栏是 44px 单行布局**：`模块结构`/`调用流转`/`领域与契约` 三个大类做成 split 按钮——
   点大类文字直接进入该组「最近访问的子视图」（`lastViewInCategory`，记忆在
-  `localStorage`，读写失败退化为内存记忆），点右侧独立 chevron 才打开该组 3 个子视图的
+  `localStorage`，读写失败退化为内存记忆），点右侧独立 chevron 才打开该组子视图（模块结构 / 调用流转各 4 个，领域与契约 3 个）的
   **锚定浮层**。浮层是 `position: fixed` 的 overlay，**不占文档流高度**，顶栏下面直接就是
   工作区网格；没有 32px 二级子视图条，也没有双行顶栏。**点击已激活大类的主文字区就是开关该组浮层**
   （旧实现是静默 no-op，必须精准点中窄 chevron），只有未激活大类才是「直达最近视图」；
   同时最多展开一个大类，点浮层外、Escape/Tab、切换视图/历史/URL 变化、窗口 resize 都会关闭它并把焦点还给 chevron；
   浮层内 ↑↓←→/Home/End 组内循环。大类只是 UI 分组，URL 仍是扁平
-  `v=architecture|dsm|treemap|flow|butterfly|path|domain|contracts|data_model`，旧书签 100% 兼容；
+  `v=architecture|dsm|treemap|reflexion|flow|butterfly|path|events|domain|contracts|data_model`，旧书签 100% 兼容；
 - 跨视图联动各自落在**已有工具栏**里，不新增全局布局行：执行流选中入口时 Flow 工具栏出现
   「在路径追踪中查下游 →」（携带 `path.from = focus`）；接口契约选中服务端 Handler 时契约
   工具栏出现「展开执行流 →」（携带 `flow.focus = handler`）；

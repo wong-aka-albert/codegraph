@@ -24,10 +24,13 @@ import {
   type ViewCategory,
   type ViewCategoryMeta,
 } from "../state/navCategories";
+import type { DataClient } from "../api/types";
 import { CategoryMenu, NAV_MENU_WIDTH, navMenuId } from "./CategoryMenu";
+import { ExportMenu } from "./ExportMenu";
 import { shortPath } from "./ui";
 
 interface Props {
+  client: DataClient;
   recipe: ViewRecipe;
   activeCategory: ViewCategory;
   theme: "dark" | "light";
@@ -275,6 +278,7 @@ export function TopBar(props: Props) {
           <button title="复制含 ViewRecipe 的 URL" onClick={props.onCopyRecipe}>复制</button>
           <button title="导入 URL 或 hash 配方" onClick={props.onImportRecipe}>导入</button>
         </div>
+        <ExportMenu client={props.client} recipe={recipe} />
         <button
           className="theme-toggle"
           title={props.theme === "dark" ? "当前暗色主题，点击切换为亮色" : "当前亮色主题，点击切换为暗色"}

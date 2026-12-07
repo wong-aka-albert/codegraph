@@ -55,10 +55,10 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 
 ## 4. 工具
 
-共 **18 个**工具：`find_symbol`、`callers`、`callees`、`trace_path`、`impact`、`symbol_context`、
+共 **19 个**工具：`find_symbol`、`callers`、`callees`、`trace_path`、`impact`、`symbol_context`、
 `architecture`、`entry_flow`、`domain_model`、`query_contracts`、`query_tables`、
-`query_architecture_check`、`query_events`、`code_map`、`graph_stats`、`import_cycles`、`status`、
-`refresh`。
+`query_architecture_check`、`query_events`、`export_diagram`、`code_map`、`graph_stats`、
+`import_cycles`、`status`、`refresh`。
 除 `code_map` 返回文本外，其余都是 `content[0].text` 里的 JSON。
 
 ### 4.1 `find_symbol`
@@ -977,6 +977,66 @@ src — 5 files, 30 symbols
   按归一化 topic 精确汇合,不做名字相似度猜测;
 - 没有任何事件来源时返回全 0 + 说明支持的来源(AsyncAPI JSON、Kafka、RabbitMQ、NATS、
   Redis Pub/Sub、显式事件总线),不是错误;本工具同样不返回 `structuredContent`。
+
+### 4.19 `export_diagram`
+
+把任一视图导出成工程图 DSL，供 agent 写设计文档 / PR 总结时直接粘贴。视图口径与工作台
+完全一致：导出器只消费**已算好的视图投影**，不重新过滤、不重排、不补边。
+
+请求：
+
+```json
+{ "name": "export_diagram", "arguments": { "view": "events", "format": "mermaid" } }
+```
+
+响应（`content[0].text` 是单行紧凑 JSON）：
+
+```json
+{
+  "format": "mermaid",
+  "view": "events",
+  "dsl": "// codegraph export · view=events format=mermaid title=异步事件流
+flowchart LR
+  subgraph g0[\"发布方模块\"]
+ ...",
+  "truncated": false,
+  "node_count": 6,
+  "edge_count": 3,
+  "hints": []
+}
+```
+
+参数：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `view` | 必填 | `architecture`/`flow`/`domain`/`butterfly`/`path`/`dsm`/`treemap`/`contracts`/`data_model`/`reflexion`/`events` |
+| `format` | `mermaid` | `mermaid` / `d2` / `likec4` |
+| `focus` | — | 执行流入口 / 蝴蝶流焦点 / 路径起点 |
+| `to` | — | 路径终点（仅 `path`） |
+| `scope` | — | 领域模型 / 数据模型 / 反射 / 事件的作用域前缀 |
+| `mode` | `ownership` | 数据模型模式：`ownership` / `erd` |
+| `reduce` | `false` | 架构图折叠无关目录 |
+| `expand` | — | 架构图展开的容器，逗号分隔 |
+| `topic_prefix` | — | 事件 topic 前缀 |
+| `depth` | 4 | 执行流 / 路径深度（1..=8） |
+| `hops_in` / `hops_out` | 2 | 蝴蝶流跳数（1..=3） |
+| `max_nodes` / `max_edges` | 300 / 800 | 出口预算；收紧到 1..=300 / 1..=800 |
+| `title` | 视图名 | 图标题 |
+
+字段与口径：
+
+- `dsl` 以注释头开始（`// codegraph export · view=… format=… title=…`），可直接落盘成
+  `.mmd`/`.d2`/`.c4`；超预算时头部追加 `// TRUNCATED: showing N / M nodes, …`，同时
+  `truncated=true`；
+- 节点 ID 按视图 Vec 顺序确定性分配（`n0`、`n1`…），同一图两次导出逐字节一致；
+- 标签统一转义：`"`→`'`、`<`→`‹`、`>`→`›`、`{}`→`()`、`;`→`,`、`#`→`♯`、`|`→`¦`，
+  长度上限 80 字符——标签永远进不了 DSL 的结构边界；
+- 模式与视图对应：`architecture`/`reflexion`/`contracts`/`events`/`dsm`/`treemap`/`butterfly`/
+  `path` → `flowchart`，`flow` → `sequenceDiagram`，`domain` → `classDiagram`，
+  `data_model` → `erDiagram`（D2 / LikeC4 各自映射形状与 `specification/model/views` 结构）；
+- `reflexion` 需要工作区有 `codegraph.arch.toml`，否则返回 `INVALID_ARGUMENT` 并提示
+  `codegraph arch init`——不返回空图；本工具同样不返回 `structuredContent`。
 
 ## 5. 错误示例
 

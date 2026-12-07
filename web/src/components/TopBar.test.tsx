@@ -2,9 +2,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { defaultRecipe } from "../state/recipe";
 import { categoryOfView } from "../state/navCategories";
+import type { DataClient } from "../api/types";
 import { TopBar } from "./TopBar";
 
 const noop = () => {};
+const client = { mode: "http" } as unknown as DataClient;
 
 function markup(options: {
   view?: ReturnType<typeof defaultRecipe>["view"];
@@ -16,6 +18,7 @@ function markup(options: {
   recipe.contractScope = options.scope ?? null;
   return renderToStaticMarkup(
     <TopBar
+      client={client}
       recipe={recipe}
       activeCategory={categoryOfView(recipe.view)}
       theme="light"
@@ -65,8 +68,10 @@ describe("顶栏：单行 44px + 大类 split 按钮", () => {
     // 主按钮仍是一键进入该组最近视图：只有当前大类 aria-pressed。
     expect((html.match(/aria-pressed="true"/g) ?? []).length).toBe(1);
     // chevron 独立开合：初始都是收起的，并声明 aria-controls / aria-haspopup。
-    expect((html.match(/aria-expanded="false"/g) ?? []).length).toBe(3);
-    expect((html.match(/aria-haspopup="menu"/g) ?? []).length).toBe(3);
+    // 第四处 aria-expanded 是「导出 ▾」浮层（同样默认收起）。
+    expect((html.match(/aria-expanded="false"/g) ?? []).length).toBe(4);
+    // 3 个大类 chevron + 1 个「导出 ▾」。
+    expect((html.match(/aria-haspopup="menu"/g) ?? []).length).toBe(4);
     expect(html).toContain('aria-controls="nav-menu-structure"');
     expect(html).toContain('aria-controls="nav-menu-flow"');
     expect(html).toContain('aria-controls="nav-menu-domain"');

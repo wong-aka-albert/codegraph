@@ -10,17 +10,27 @@ use codegraph_core::{
     ContractOptions, ContractProtocol, DEFAULT_CONTRACT_LIMIT, DEFAULT_DATA_LIMIT,
     DEFAULT_ERD_HOPS, DEFAULT_MODULE_FILES, DEFAULT_REFLEXION_LIMIT, DEFAULT_UNMAPPED_LIMIT,
     DataModelOptions, DataViewMode, DomainOptions, DsmGranularity, DsmOptions, EventBroker,
-    EventChannelHealth, EventsOptions, FilterOptions, FlowLaneGranularity, FlowOptions,
-    IndexStatus, NodeKind, QueryOptions, ReflexionOptions, Relation, SymbolQuery, TreemapOptions,
-    arch_init_draft, architecture_view, audit_overlay, butterfly_view, cluster_view,
-    contracts_view, contributing_links_for_endpoints, data_model_view, detect_stale, display_path,
-    domain_model_view, dsm_view, entry_flow_view, events_view, find_arch_spec, impact_overlay,
-    load_arch_spec, reflexion_view, resolve_target, search, trace_paths, treemap_view,
+    EventChannelHealth, EventsOptions, ExportFormat, ExportRequest, ExportView, ExportViewOptions,
+    FilterOptions, FlowLaneGranularity, FlowOptions, IndexStatus, NodeKind, QueryOptions,
+    ReflexionOptions, Relation, SymbolQuery, TreemapOptions, arch_init_draft, architecture_view,
+    audit_overlay, butterfly_view, cluster_view, contracts_view, contributing_links_for_endpoints,
+    data_model_view, detect_stale, display_path, domain_model_view, dsm_view, entry_flow_view,
+    events_view, export_view, find_arch_spec, impact_overlay, load_arch_spec, reflexion_view,
+    resolve_target, search, trace_paths, treemap_view,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::Bridge;
+
+/// 查询串里的非空字符串参数。
+fn non_empty(query: &Query, key: &str) -> Option<String> {
+    query
+        .get(key)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
 
 /// 单次 `/api/source` 请求最多返回的行数。
 const MAX_SOURCE_WINDOW_LINES: usize = 2_000;
@@ -510,6 +520,68 @@ impl Bridge {
                     },
                 );
                 Ok(ApiResponse::json(200, view))
+            }
+            ("GET", "/api/export") => {
+                let view = ExportView::from_token(query.required("view")?).ok_or_else(|| {
+                    ApiError::new(
+                        400,
+                        "view 只支持 architecture/flow/domain/butterfly/path/dsm/treemap/contracts/data_model/reflexion/events",
+                    )
+                })?;
+                let format = ExportFormat::from_token(query.get("format").unwrap_or("mermaid"))
+                    .ok_or_else(|| ApiError::new(400, "format 只支持 mermaid/d2/likec4"))?;
+                let request = ExportRequest {
+                    format,
+                    title: query
+                        .get("title")
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty())
+                        .map(str::to_string),
+                    max_nodes: query.usize("max_nodes", 300)?,
+                    max_edges: query.usize("max_edges", 800)?,
+                };
+                let options = ExportViewOptions {
+                    focus: non_empty(&query, "focus"),
+                    to: non_empty(&query, "to"),
+                    scope: non_empty(&query, "scope"),
+                    mode: non_empty(&query, "mode"),
+                    reduce: query.flag("reduce"),
+                    expand: query
+                        .get("expand")
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    topic_prefix: non_empty(&query, "topic_prefix"),
+                    depth: query.usize("depth", 4)?,
+                    hops_in: query.usize("hops_in", 2)?,
+                    hops_out: query.usize("hops_out", 2)?,
+                };
+                let spec = if view == ExportView::Reflexion {
+                    let root = Path::new(&self.graph_file.root);
+                    let path = find_arch_spec(root).ok_or_else(|| {
+                        ApiError::new(400, "没找到 codegraph.arch.toml;先 `codegraph arch init`")
+                    })?;
+                    Some(load_arch_spec(&path).map_err(|error| {
+                        ApiError::new(400, format!("读取规则文件失败: {error}"))
+                    })?)
+                } else {
+                    None
+                };
+                let document = export_view(
+                    &self.graph,
+                    &self.graph_file,
+                    view,
+                    &request,
+                    &options,
+                    spec.as_ref(),
+                )
+                .map_err(|error| ApiError::new(400, error))?;
+                Ok(ApiResponse::json(200, document))
             }
             ("GET", "/api/overlay/audit") => Ok(ApiResponse::json(
                 200,
@@ -1092,6 +1164,7 @@ mod tests {
             ("GET", "/api/arch/draft?resolution=1&min_cluster_size=2", ""),
             // 追加在末尾:下标断言与顺序绑定,新端点不许挤动已有响应。
             ("GET", "/api/view/events?limit=10", ""),
+            ("GET", "/api/export?view=events&format=mermaid", ""),
         ];
         let mut responses = Vec::new();
         for (method, path, body) in requests {

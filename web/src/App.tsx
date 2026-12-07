@@ -403,6 +403,7 @@ function Workbench({ client }: { client: DataClient }) {
   return (
     <div className="workbench-shell">
       <TopBar
+        client={client}
         recipe={recipe}
         activeCategory={categoryOfView(recipe.view)}
         theme={theme}

@@ -13,6 +13,8 @@ import type {
   DataClient,
   DataModelParams,
   DataModelView,
+  ExportDocument,
+  ExportParams,
   DomainModelView,
   DomainParams,
   DsmParams,
@@ -221,6 +223,26 @@ export function eventsOptions(params: EventsParams): {
   };
 }
 
+/** 导出参数（Bridge `GET /api/export`）：只传非空字段，避免把「未设置」当筛选值。 */
+export function exportQuery(params: ExportParams): Record<string, QueryValue> {
+  return {
+    view: params.view,
+    format: params.format,
+    focus: params.focus,
+    to: params.to,
+    scope: params.scope,
+    mode: params.mode,
+    reduce: params.reduce,
+    expand: params.expand,
+    topic_prefix: params.topic_prefix,
+    depth: params.depth,
+    hops_in: params.hops_in,
+    hops_out: params.hops_out,
+    max_nodes: params.max_nodes,
+    max_edges: params.max_edges,
+  };
+}
+
 async function errorOf(response: Response): Promise<Error> {
   const text = await response.text();
   try {
@@ -306,6 +328,11 @@ export class HttpBridgeClient implements DataClient {
    */
   events(params: EventsParams): Promise<EventsView> {
     return this.request(`/api/view/events?${queryString(eventsQuery(params))}`);
+  }
+
+  /** 导出：Bridge 返回纯文本 DSL，前端负责复制/下载，不写工作区。 */
+  exportDiagram(params: ExportParams): Promise<ExportDocument> {
+    return this.request(`/api/export?${queryString(exportQuery(params))}`);
   }
 
   /** `codegraph.arch.toml` 草案：只读，不写磁盘。 */
@@ -563,6 +590,16 @@ export class WasmClient implements DataClient {
 
   events(params: EventsParams): Promise<EventsView> {
     return Promise.resolve(parse(this.engine.events(JSON.stringify(eventsOptions(params)))));
+  }
+
+  /**
+   * 离线 WASM 模式不导出：导出器在 core 里可用，但把 4 个 DSL 渲染器编进包体会
+   * 直接顶破 500 KiB 的 WASM 预算（实测余量 < 8 KiB）。这里给出明确状态而不是假成功。
+   */
+  exportDiagram(_params: ExportParams): Promise<ExportDocument> {
+    return Promise.reject(new Error(
+      "离线 WASM 模式不内置导出：请用 Bridge 模式（codegraph viz）或 `codegraph export`。",
+    ));
   }
 
   archDraft(_params: ClusterParams): Promise<ArchDraft> {

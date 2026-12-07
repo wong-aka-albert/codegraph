@@ -15,6 +15,7 @@
 
 pub mod audit;
 pub mod error;
+pub mod export;
 pub mod extract;
 pub mod graph;
 #[cfg(feature = "fs")]
@@ -30,6 +31,10 @@ pub mod view;
 pub use audit::audit;
 pub use audit::{AuditCounts, AuditIssue, AuditOptions, AuditReport, EdgeEvidence};
 pub use error::{CodeGraphError, Result};
+pub use export::{
+    ExportDocument, ExportFormat, ExportRequest, ExportView, ExportViewOptions, ViewSnapshot,
+    export, export_view,
+};
 pub use extract::{
     ArtifactExtractor, ArtifactFileKind, ArtifactRegistry, ENDPOINT_ID_PREFIX, EVENT_BROKERS,
     EVENT_ID_PREFIX, Extractor, ExtractorRegistry, FileFragment, IMPLICIT_TABLE_SIGNATURE,

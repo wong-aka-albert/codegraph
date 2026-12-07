@@ -11,6 +11,7 @@
 //! - `import <input>`:导入通用 `{nodes, links}` 图;
 //! - `query <text>` / `callers <symbol>` / `callees <symbol>` / `impact <target>`;
 //! - `cycles` / `stats` / `status` / `verify`;
+//! - `export`:把任一视图导出成 Mermaid / D2 / LikeC4,并同步 Markdown 围栏;
 //! - `viz`:开窗口把图显示成关系图(crate / file / symbol 三层);
 //! - `mcp`:stdio MCP server(stdout 只写协议帧)。
 
@@ -32,6 +33,8 @@ use codegraph_core::{
 use codegraph_mcp::{GraphService, McpServer};
 use codegraph_rust::RustExtractor;
 use codegraph_viz_server::Bridge;
+
+mod export_cmd;
 
 /// codegraph:给 AI coding agent 的确定性代码图服务。
 #[derive(Debug, Parser)]
@@ -218,6 +221,8 @@ enum Command {
         #[command(subcommand)]
         command: ArchCommand,
     },
+    /// 把视图导出成 Mermaid / D2 / LikeC4;或同步 Markdown 里的 codegraph 围栏。
+    Export(Box<export_cmd::ExportCli>),
     /// 启动只读本地 Bridge 并打开 Web 工作台。
     Viz {
         /// 图文件。
@@ -325,6 +330,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             dev_ui,
         } => viz(&graph, port, no_open, dev_ui),
         Command::Arch { command } => arch(command),
+        Command::Export(args) => export_cmd::run(args.into_args()),
     }
 }
 

@@ -1201,3 +1201,28 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
   .events-toolbar .business-focus strong { display: none; }
   .events-toolbar .contract-summary { display: none; }
 }
+
+/* ---------- 「导出 ▾」 ---------- */
+.export-menu { position: relative; display: flex; align-items: center; gap: 6px; }
+.export-menu > button {
+  height: 26px; padding: 0 9px; border: 1px solid var(--border-subtle); border-radius: 5px;
+  background: var(--bg-card); color: var(--text-secondary); font-size: 11px; cursor: pointer;
+}
+.export-menu > button:hover, .export-menu > button.active { border-color: var(--accent); color: var(--text-primary); }
+.export-dropdown {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; width: 246px;
+  display: flex; flex-direction: column; gap: 4px; padding: 8px;
+  border: 1px solid var(--border-subtle); border-radius: 8px;
+  background: var(--bg-panel); box-shadow: var(--card-shadow);
+}
+.export-row { display: flex; align-items: center; gap: 6px; }
+.export-name { flex: 1; color: var(--text-primary); font-size: 11.5px; }
+.export-row button, .export-fence {
+  height: 23px; padding: 0 8px; border: 1px solid var(--border-subtle); border-radius: 4px;
+  background: var(--bg-card); color: var(--text-secondary); font-size: 10.5px; cursor: pointer;
+}
+.export-row button:hover, .export-fence:hover { border-color: var(--accent); color: var(--text-primary); }
+.export-row button[disabled], .export-fence[disabled] { opacity: .5; cursor: default; }
+.export-fence { width: 100%; margin-top: 2px; }
+.export-hint { margin: 2px 0 0; color: var(--text-muted); font-size: 10px; line-height: 1.5; }
+.export-status { color: var(--text-muted); font-size: 10.5px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

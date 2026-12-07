@@ -1,0 +1,93 @@
+/**
+ * 「导出 ▾」的纯参数映射:ViewRecipe → core `ExportView` + 视图参数。
+ *
+ * 本文件包含:
+ * - [`EXPORT_FORMATS`]/[`EXPORT_FORMAT_LABELS`] —菜单顺序与文案;
+ * - [`exportParams`] —只带上当前视图真正会用到的参数(避免把无关筛选喂给导出器);
+ * - [`markdownFence`] —生成可直接粘进设计文档的 `codegraph:start … end` 围栏。
+ *
+ * 约束:视图名与 core `ExportView::as_str` 完全一致(11 个),不另造别名;
+ * 前端不参与布局/排序,导出内容全部来自 Bridge 返回的 DSL 文本。
+ */
+
+import type { ExportFormat, ExportParams, ExportViewKind } from "../api/types";
+import type { ViewRecipe } from "./recipe";
+
+export const EXPORT_FORMATS: readonly ExportFormat[] = ["mermaid", "d2", "likec4"];
+
+export const EXPORT_FORMAT_LABELS: Record<ExportFormat, string> = {
+  mermaid: "Mermaid",
+  d2: "D2",
+  likec4: "LikeC4",
+};
+
+/** 文件后缀:`.mmd` 是 Mermaid 的通用扩展名。 */
+export const EXPORT_EXTENSIONS: Record<ExportFormat, string> = {
+  mermaid: "mmd",
+  d2: "d2",
+  likec4: "c4",
+};
+
+/** recipe 里的视图名与 core `ExportView` 同名,直接透传。 */
+function viewOf(recipe: ViewRecipe): ExportViewKind {
+  return recipe.view;
+}
+
+/** 视图参数:只取当前视图语义相关的字段。 */
+export function exportParams(recipe: ViewRecipe, format: ExportFormat): ExportParams {
+  const view = viewOf(recipe);
+  const base: ExportParams = { view, format };
+  switch (view) {
+    case "flow":
+      return { ...base, focus: recipe.focus, depth: recipe.flowDepth, reduce: recipe.reduce };
+    case "butterfly":
+      return { ...base, focus: recipe.focus, hops_in: recipe.hopsIn, hops_out: recipe.hopsOut };
+    case "path":
+      return { ...base, focus: recipe.from, to: recipe.to, depth: recipe.pathDepth };
+    case "domain":
+      return { ...base, scope: recipe.domainScope };
+    case "data_model":
+      return { ...base, scope: recipe.dataScope, mode: recipe.dataMode };
+    case "reflexion":
+      return { ...base, scope: recipe.reflexionScope };
+    case "events":
+      return { ...base, scope: recipe.eventsScope, topic_prefix: recipe.eventsTopicPrefix };
+    case "architecture":
+      return { ...base, reduce: recipe.reduce, expand: [...recipe.expanded] };
+    case "contracts":
+      return { ...base, scope: recipe.contractScope };
+    case "dsm":
+    case "treemap":
+      return base;
+  }
+}
+
+/** 生成 Markdown 同步围栏(与 `codegraph export --sync` 解析同一套属性)。 */
+export function markdownFence(
+  recipe: ViewRecipe,
+  format: ExportFormat,
+  content: string,
+): string {
+  const params = exportParams(recipe, format);
+  const attrs: string[] = [`view=${params.view}`, `format=${format}`];
+  if (params.reduce) attrs.push("reduce=1");
+  if (params.expand && params.expand.length > 0) attrs.push(`expand=${params.expand.join(",")}`);
+  if (params.focus) attrs.push(`focus=${params.focus}`);
+  if (params.to) attrs.push(`to=${params.to}`);
+  if (params.scope) attrs.push(`scope=${params.scope}`);
+  if (params.mode && params.mode !== "ownership") attrs.push(`mode=${params.mode}`);
+  if (params.topic_prefix) attrs.push(`topic_prefix=${params.topic_prefix}`);
+  const fence = format === "likec4" ? "likec4" : format;
+  const body = content
+    .split("\n")
+    .filter((line) => !line.startsWith("//"))
+    .join("\n")
+    .replace(/\s+$/, "");
+  return [
+    `<!-- codegraph:start ${attrs.join(" ")} -->`,
+    `\`\`\`${fence}`,
+    body,
+    "```",
+    "<!-- codegraph:end -->",
+  ].join("\n");
+}

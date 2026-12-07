@@ -80,7 +80,7 @@ fn self_bootstrap_http_contract_links_client_and_server() {
         .copied()
         .filter(|node| node.id.starts_with("endpoint:http:"))
         .collect();
-    assert_eq!(http.len(), 20, "服务端 20 个 /api 路由: {http:#?}");
+    assert_eq!(http.len(), 21, "服务端 21 个 /api 路由: {http:#?}");
 
     // 每个端点都必须由真实 handler 处理,且没有"契约漂移"占位节点。
     let dispatcher = graph

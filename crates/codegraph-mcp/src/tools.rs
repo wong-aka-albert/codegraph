@@ -16,12 +16,13 @@ use codegraph_core::{
     ArchOptions, ClusterOptions, ContextSide, ContractHealth, ContractOptions, ContractPartyNode,
     ContractProtocol, ContractSide, DEFAULT_IMPACT_RELATIONS, DataModelEdge, DataModelOptions,
     DataModelView, DataPartyNode, DataTableNode, DataViewMode, DomainOptions, EventBroker,
-    EventChannelHealth, EventSide, EventsOptions, FilterOptions, FlowLaneGranularity, FlowOptions,
-    Graph, Node, NodeKind, QueryOptions, ReflexionOptions, ReflexionState, Relation, ResolveError,
-    SymbolQuery, architecture_view, callees, callers, cluster_view, code_map, contracts_view,
+    EventChannelHealth, EventSide, EventsOptions, ExportFormat, ExportRequest, ExportView,
+    ExportViewOptions, FilterOptions, FlowLaneGranularity, FlowOptions, Graph, GraphFile, Node,
+    NodeKind, QueryOptions, ReflexionOptions, ReflexionState, Relation, ResolveError, SymbolQuery,
+    architecture_view, callees, callers, cluster_view, code_map, contracts_view,
     contributing_links_for_endpoints, data_model_view, domain_model_view, entry_flow_view,
-    events_view, find_arch_spec, impact_many, import_cycles, load_arch_spec, reflexion_view,
-    resolve_target, search, symbol_context, trace_paths,
+    events_view, export_view, find_arch_spec, impact_many, import_cycles, load_arch_spec,
+    reflexion_view, resolve_target, search, symbol_context, trace_paths,
 };
 use serde_json::{Value, json};
 
@@ -341,6 +342,35 @@ pub fn definitions() -> Value {
                     "hide_tests": { "type": "boolean", "default": true }
                 }
             }
+        },
+        {
+            "name": "export_diagram",
+            "description": "把任一视图导出成工程图 DSL(Mermaid / D2 / LikeC4),供 agent 在写设计文档、PR 总结时直接粘贴。视图口径与工作台完全一致(复用同一份投影,不重新过滤/排序),出口预算 ≤300 节点/≤800 边,超限在首行注释标 TRUNCATED。只读纯文本,不写磁盘。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "view": {
+                        "type": "string",
+                        "enum": ["architecture", "flow", "domain", "butterfly", "path", "dsm", "treemap", "contracts", "data_model", "reflexion", "events"],
+                        "description": "要导出的视图(11 个之一)"
+                    },
+                    "format": { "type": "string", "enum": ["mermaid", "d2", "likec4"], "default": "mermaid" },
+                    "focus": { "type": "string", "description": "可选:执行流入口 / 蝴蝶流焦点 / 路径起点" },
+                    "to": { "type": "string", "description": "可选:路径终点(仅 path)" },
+                    "scope": { "type": "string", "description": "可选:领域模型/数据模型作用域前缀" },
+                    "mode": { "type": "string", "enum": ["ownership", "erd"], "description": "可选:数据模型模式" },
+                    "reduce": { "type": "boolean", "description": "可选:架构图折叠无关目录" },
+                    "expand": { "type": "string", "description": "可选:架构图展开的容器,逗号分隔" },
+                    "topic_prefix": { "type": "string", "description": "可选:事件 topic 前缀" },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 8 },
+                    "hops_in": { "type": "integer", "minimum": 1, "maximum": 3 },
+                    "hops_out": { "type": "integer", "minimum": 1, "maximum": 3 },
+                    "max_nodes": { "type": "integer", "minimum": 1, "maximum": 300, "default": 300 },
+                    "max_edges": { "type": "integer", "minimum": 1, "maximum": 800, "default": 800 },
+                    "title": { "type": "string", "description": "可选:图标题" }
+                },
+                "required": ["view"]
+            }
         }
     ]);
     for tool in definitions.as_array_mut().into_iter().flatten() {
@@ -377,6 +407,7 @@ pub fn call(service: &GraphService, name: &str, args: &Value) -> Result<Value, T
         "query_tables" => query_tables_tool(service, args),
         "query_architecture_check" => query_architecture_check_tool(service, args),
         "query_events" => query_events_tool(service, args),
+        "export_diagram" => export_diagram_tool(service, args),
         _ => Err(ToolError::invalid(format!("未知工具: {name}"))),
     }
 }
@@ -1932,6 +1963,73 @@ fn query_architecture_check_tool(service: &GraphService, args: &Value) -> Result
 /// `query_events`:异步事件流三段投影。
 ///
 /// 事实全部来自核心投影 [`events_view`];工具只做紧凑化(去重、限量、位置平铺)。
+fn export_diagram_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let raw_view = args
+        .get("view")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::invalid("export_diagram 需要 view 参数"))?;
+    let view = ExportView::from_token(raw_view).ok_or_else(|| {
+        ToolError::invalid(format!(
+            "未知视图 {raw_view};支持 architecture/flow/domain/butterfly/path/dsm/treemap/contracts/data_model/reflexion/events"
+        ))
+    })?;
+    let raw_format = args
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("mermaid");
+    let format = ExportFormat::from_token(raw_format).ok_or_else(|| {
+        ToolError::invalid(format!("未知格式 {raw_format};支持 mermaid/d2/likec4"))
+    })?;
+    let options = ExportViewOptions {
+        focus: strict_text_argument(args, "focus")?,
+        to: strict_text_argument(args, "to")?,
+        scope: strict_text_argument(args, "scope")?,
+        mode: strict_text_argument(args, "mode")?,
+        reduce: args.get("reduce").and_then(Value::as_bool).unwrap_or(false),
+        expand: strict_text_argument(args, "expand")?
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        topic_prefix: strict_text_argument(args, "topic_prefix")?,
+        depth: optional_usize(args, "depth", 4).clamp(1, 8),
+        hops_in: optional_usize(args, "hops_in", 2).clamp(1, 3),
+        hops_out: optional_usize(args, "hops_out", 2).clamp(1, 3),
+    };
+    let request = ExportRequest {
+        format,
+        title: strict_text_argument(args, "title")?,
+        max_nodes: optional_usize(args, "max_nodes", 300).clamp(1, 300),
+        max_edges: optional_usize(args, "max_edges", 800).clamp(1, 800),
+    };
+    let graph = graph(service)?;
+    let root = service.root();
+    let graph_file = GraphFile::from_parts(&graph, &root, Vec::new());
+    let spec = if view == ExportView::Reflexion {
+        let path = find_arch_spec(Path::new(&root)).ok_or_else(|| {
+            ToolError::invalid("逻辑反射导出需要 codegraph.arch.toml;先运行 `codegraph arch init`")
+        })?;
+        Some(load_arch_spec(&path).map_err(|error| ToolError::invalid(error.to_string()))?)
+    } else {
+        None
+    };
+    let document = export_view(&graph, &graph_file, view, &request, &options, spec.as_ref())
+        .map_err(ToolError::invalid)?;
+    Ok(json_text(json!({
+        "format": document.format.as_str(),
+        "view": document.view.as_str(),
+        "dsl": document.content,
+        "truncated": document.truncated,
+        "node_count": document.node_count,
+        "edge_count": document.edge_count,
+        "hints": document.hints,
+    })))
+}
+
 fn query_events_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
     let hide_tests = args
         .get("hide_tests")
@@ -2396,7 +2494,8 @@ mod tests {
         assert!(names.contains(&"query_tables"));
         assert!(names.contains(&"query_architecture_check"));
         assert!(names.contains(&"query_events"));
-        assert_eq!(names.len(), 18);
+        assert!(names.contains(&"export_diagram"));
+        assert_eq!(names.len(), 19);
     }
 
     #[test]
@@ -3297,6 +3396,59 @@ mod tests {
             let error = call(&events_service(), "query_events", &args).unwrap_err();
             assert_eq!(error.code, "INVALID_ARGUMENT", "{args}");
         }
+    }
+
+    #[test]
+    fn export_diagram_returns_reusable_dsl_and_rejects_bad_input() {
+        let result = call(
+            &events_service(),
+            "export_diagram",
+            &json!({ "view": "events", "format": "mermaid" }),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["format"], "mermaid");
+        assert_eq!(parsed["view"], "events");
+        assert_eq!(parsed["truncated"], false);
+        let dsl = parsed["dsl"].as_str().unwrap_or_default();
+        assert!(dsl.starts_with("// codegraph export"), "{dsl}");
+        assert!(dsl.contains("flowchart LR"), "{dsl}");
+        assert!(dsl.contains("发布"), "{dsl}");
+
+        // 预算截断要在文本与结构化字段里同时体现。
+        let truncated = call(
+            &events_service(),
+            "export_diagram",
+            &json!({ "view": "events", "format": "d2", "max_nodes": 1 }),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&text(&truncated)).unwrap();
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["node_count"], 1);
+        assert!(
+            parsed["dsl"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("TRUNCATED")
+        );
+
+        for args in [
+            json!({}),
+            json!({ "view": "nope" }),
+            json!({ "view": "events", "format": "svg" }),
+        ] {
+            let error = call(&events_service(), "export_diagram", &args).unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT", "{args}");
+        }
+
+        // 反射导出必须读到规则文件:没有配置就明确报错,不返回空图。
+        let error = call(
+            &events_service(),
+            "export_diagram",
+            &json!({ "view": "reflexion" }),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("arch.toml"), "{error:?}");
     }
 
     #[test]
