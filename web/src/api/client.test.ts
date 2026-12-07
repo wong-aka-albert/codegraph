@@ -7,6 +7,8 @@ import {
   dataModelFromWasm,
   dataModelOptions,
   dataModelQuery,
+  exportFromWasm,
+  exportQuery,
 } from "./client";
 
 const view: ContractsView = {
@@ -368,5 +370,64 @@ describe("WASM DataModelOptions 口径", () => {
       "scope",
       "shared_writes_only",
     ]);
+  });
+});
+describe("导出参数与离线导出", () => {
+  it("Bridge 查询串只带非空参数，视图/格式始终显式", () => {
+    const query = exportQuery({
+      view: "events",
+      format: "d2",
+      focus: null,
+      to: null,
+      scope: "crates/orders",
+      mode: null,
+      reduce: false,
+      expand: [],
+      topic_prefix: "order.",
+      depth: 4,
+    });
+    expect(query.view).toBe("events");
+    expect(query.format).toBe("d2");
+    expect(query.scope).toBe("crates/orders");
+    expect(query.topic_prefix).toBe("order.");
+    expect(query.focus).toBeNull();
+    expect(query.depth).toBe(4);
+  });
+
+  it("WASM 导出把参数原样交给引擎并解析文档", () => {
+    const calls: string[] = [];
+    const document = {
+      content: [
+        "// codegraph export · view=events format=mermaid",
+        "flowchart LR",
+        "",
+      ].join("\n"),
+      format: "mermaid",
+      view: "events",
+      truncated: false,
+      node_count: 2,
+      edge_count: 1,
+      hints: [],
+    };
+    const engine = {
+      export_diagram(request: string) {
+        calls.push(request);
+        return JSON.stringify(document);
+      },
+    } as unknown as Parameters<typeof exportFromWasm>[0];
+    const params = { view: "events", format: "mermaid", focus: "src/a.rs::send" } as const;
+    expect(exportFromWasm(engine, params)).toEqual(document);
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0]!)).toEqual(params);
+  });
+
+  it("引擎抛错时原样冒泡（反射缺 TOML 不吞成空文档）", () => {
+    const engine = {
+      export_diagram() {
+        throw new Error("逻辑反射导出需要 codegraph.arch.toml");
+      },
+    } as unknown as Parameters<typeof exportFromWasm>[0];
+    expect(() => exportFromWasm(engine, { view: "reflexion", format: "mermaid" }))
+      .toThrow(/arch\.toml/);
   });
 });

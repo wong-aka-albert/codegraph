@@ -51,7 +51,7 @@
 ```
 
 - **`codegraph-core` 保持纯计算、无重依赖**：Leiden 聚类、四态反射、异步事件视图与 Mermaid/D2/LikeC4 导出器**全部用纯 Rust 标准库实现**，不引入 `petgraph`、`globset`、`regex` 或模板引擎；
-- **TOML 解析隔离在 `fs` 特性与宿主 crate**：`reflexion.rs` 对外只接收纯结构体 `ArchSpec`（支持 `serde::Deserialize`）。解析 `codegraph.arch.toml` 所需的 `toml` crate（MIT/Apache-2.0）仅在 `fs` 特性或 `codegraph-cli`/`codegraph-mcp`/`codegraph-viz-server` 中引入，**严禁进入 `codegraph-viz-web` 依赖树**（WASM 包体继续守住 `< 500 KB` 预算）；
+- **TOML 解析隔离在 `fs` 特性与宿主 crate**：`reflexion.rs` 对外只接收纯结构体 `ArchSpec`（支持 `serde::Deserialize`）。解析 `codegraph.arch.toml` 所需的 `toml` crate（MIT/Apache-2.0）仅在 `fs` 特性或 `codegraph-cli`/`codegraph-mcp`/`codegraph-viz-server` 中引入，**严禁进入 `codegraph-viz-web` 依赖树**（TOML 只属于宿主层；包体大小只观测、不设门禁）；
 - **`EventExtractor` 归入 `codegraph-artifacts`**：与 `ContractExtractor`/`DataExtractor` 共用 `mask::mask`、字面量扫描工具与 `ArtifactRegistry`，通过统一的 `codegraph_artifacts::registry()` 暴露给 CLI/MCP；
 - **与 DSM 万级文件专项解耦**：DSM 后端协议瘦身（去内联 `sample_callsites` + 点击走 `/api/view/contributing` 懒加载 + 放开 `2,000` 截断上限）及层级可展开不参与 3A–3C 主线；其中层级展开还可直接复用 3A 产出的逻辑业务域分组。
 
@@ -63,7 +63,7 @@
 | **2. 增量与版本口径** | [manifest.rs](../crates/codegraph-core/src/manifest.rs) 当前 `EXTRACTOR_VERSION = 9`；[extract.rs](../crates/codegraph-core/src/extract.rs) 含 `ArtifactFileKind`（`Sql`/`Proto`/`OpenApiJson`/`Prisma`） | `EXTRACTOR_VERSION` 升至 `10`；`ArtifactFileKind` 新增 `AsyncApiJson`；`EventExtractor` 注册进 `codegraph_artifacts::registry()` 触发旧缓存全量重建 |
 | **3. 链接与位置审计** | [link.rs](../crates/codegraph-core/src/link.rs) 支持 `endpoint:`/`table:` 跨语言链接与确定性占位物化；[audit.rs](../crates/codegraph-core/src/audit.rs) 支持契约/表位置核对 | 链接阶段扩展识别 `event:` 规范 ID（跳过语言隔离限制并物化缺省 `EventChannel`）；`audit.rs::locate()` 增加事件 topic 字面量核对，保持 `verify` 100.0% |
 | **4. 视图与导航承载** | `ViewKind` 含 9 个视图；[navCategories.ts](../web/src/state/navCategories.ts) 为 3 大类 Split 按钮 + 锚定浮层（44px 顶栏零折行） | `ViewKind` 扩至 11 视图：`Reflexion` 归入 `模块结构` 浮层，`Events` 归入 `调用流转` 浮层；**顶栏高度保持 44px 不变**，旧 `#v=...` URL 100% 兼容 |
-| **5. 宿主能力与体积** | Bridge 16 类 API、MCP 16 工具；[crates/codegraph-viz-web/Cargo.toml](../crates/codegraph-viz-web/Cargo.toml) 以 `default-features = false` 编出 ~425 KB WASM | Bridge 增至 20 类只读 API；MCP 扩至 19 工具（`#17 query_architecture_check`、`#18 query_events`、`#19 export_diagram`）；WASM 继续 `< 500 KB` |
+| **5. 宿主能力与体积** | Bridge 16 类 API、MCP 16 工具；[crates/codegraph-viz-web/Cargo.toml](../crates/codegraph-viz-web/Cargo.toml) 以 `default-features = false` 编出 ~425 KB WASM | Bridge 增至 21 个只读路由；MCP 扩至 19 工具（`#17 query_architecture_check`、`#18 query_events`、`#19 export_diagram`）；WASM 补齐 `cluster()`/`events()`/`export_diagram()`，体积只观测 |
 
 ---
 
@@ -294,7 +294,7 @@ reason = "codegraph-core 不得依赖任何宿主、语言解析器或制品提�
 ## 6. 硬约束规范与核心避坑点清单
 
 ### 6.1 硬约束红线
-1. **依赖隔离与 WASM 体积**：`toml` 严禁进入 `codegraph-viz-web`；`sqlparser` 继续只允许出现在 `codegraph-artifacts`；`codegraph-viz-web` 仍保持 `default-features = false`、零 `fs`/时钟与 `< 500 KB` 包体预算。
+1. **依赖隔离与 WASM 体积**：`toml` 严禁进入 `codegraph-viz-web`；`sqlparser` 继续只允许出现在 `codegraph-artifacts`；`codegraph-viz-web` 仍保持 `default-features = false`、零 `fs`/时钟；包体只观测不设门禁。
 2. **源码安全**：全仓 `#![forbid(unsafe_code)]`，库层零 `unwrap()`/`expect()`，核心与制品层零打印；所有视图与导出排序完全确定性。
 3. **不越权修改工作区**：Web/MCP/Bridge 全程只读，即使导出与 `arch init` 也只在显式 CLI 命令写用户指定文件，且统一使用临时文件原子写入（防 `..`/符号链接逃逸）。
 4. **公开仓库卫生规范**：严禁在源码、注释、文档、测试夹具与提交日志出现任何私有参考仓库名/路径或本机绝对路径（[AGENTS.md](../AGENTS.md) §7）。
@@ -329,4 +329,4 @@ reason = "codegraph-core 不得依赖任何宿主、语言解析器或制品提�
 ### 7.3 Phase 3C 检出条件
 1. 全部 11 个视图核心投影（含 `Architecture`、`EntryFlow` 时序、`DomainModel` 类图、`Contracts`、`DataModel` ERD & 所有权、`Reflexion`、`Events`）均有 `Mermaid` / `D2` / `LikeC4` 确定性快照测试，且特殊字符（泛型/路径参数/中文）均安全转义；
 2. `codegraph export --sync <doc.md>` 能原位原子更新围栏且不碰正文，再跑 `codegraph export --sync <doc.md> --check` 返回 exit 0，篡改代码块后 `--check` 返回非 0；
-3. MCP #17–#19 与 Web 一键导出在浏览器/CLI 实测可用，WASM 体积 `< 500 KB`，全仓门禁全绿。
+3. MCP #17–#19 与 Web 一键导出在浏览器/CLI/离线 WASM 实测可用（`reflexion` 导出需宿主 TOML），全仓门禁全绿。

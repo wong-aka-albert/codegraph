@@ -3,21 +3,22 @@
 //! [`VizEngine`] 接收图与可选清单 JSON，不读磁盘、不启动窗口、不依赖 Bevy；
 //! 所有返回字符串都是 JSON，由 TypeScript `JSON.parse` 解码。
 //!
-//! WASM 只保留聚类投影：`cluster()` 是纯内存计算，离线工作台可用；
-//! 四态反射需要工作区根的 `codegraph.arch.toml`（磁盘 + TOML），只由 Bridge/CLI/MCP 提供，
-//! 这样 WASM 包体继续守住 `< 500 KiB` 预算（见 `web/scripts/build-wasm.mjs` 的体积门禁）。
+//! 视图面与 Bridge 对齐：聚类、事件流、导出（`export_diagram`）都是纯内存计算，离线可用。
+//! 唯一的功能缺口是四态反射——它需要 `codegraph.arch.toml`，而 TOML 解析只在宿主的
+//! `fs` 特性里（WASM 依赖树里没有 `toml`），所以 `export_diagram` 的 `reflexion` 视图会返回
+//! 明确错误；包体大小只作为观测指标打印，不再是硬门禁（见 `web/scripts/build-wasm.mjs`）。
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
 use codegraph_core::{
-    ClusterOptions, ContractOptions, DataModelOptions, DomainOptions, EventsOptions, FlowOptions,
-    Graph, GraphFile, IndexManifest, IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery,
-    architecture_view, audit_overlay, butterfly_view, cluster_view, contracts_view,
-    contributing_links_for_endpoints, data_model_view, domain_model_view, dsm_view,
-    entry_flow_view, events_view, impact_overlay, resolve_target, search, symbol_context,
-    trace_paths, treemap_view,
+    ClusterOptions, ContractOptions, DataModelOptions, DomainOptions, EventsOptions, ExportFormat,
+    ExportRequest, ExportView, ExportViewOptions, FlowOptions, Graph, GraphFile, IndexManifest,
+    IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery, architecture_view, audit_overlay,
+    butterfly_view, cluster_view, contracts_view, contributing_links_for_endpoints,
+    data_model_view, domain_model_view, dsm_view, entry_flow_view, events_view, export_view,
+    impact_overlay, resolve_target, search, symbol_context, trace_paths, treemap_view,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
@@ -203,6 +204,25 @@ impl VizEngine {
         ))
     }
 
+    /// 导出:Mermaid / D2 / LikeC4。
+    ///
+    /// 入参是 `{ view, format, focus?, to?, scope?, mode?, reduce?, expand?, topic_prefix?,
+    /// depth?, hops_in?, hops_out?, max_nodes?, max_edges?, title? }`。`reflexion` 视图需要
+    /// 宿主解析好的 `ArchSpec`,WASM 没有 TOML,所以这里返回明确错误而不是空图。
+    pub fn export_diagram(&self, request_json: &str) -> Result<String, JsValue> {
+        let (view, request, options) = parse_export_args(request_json).map_err(js_error)?;
+        let document = export_view(
+            &self.graph,
+            &self.graph_file,
+            view,
+            &request,
+            &options,
+            None,
+        )
+        .map_err(js_error)?;
+        to_json(document)
+    }
+
     /// Audit Lens；纯 WASM 模式不读取源码，只返回图内覆盖与诊断事实。
     pub fn audit(&self) -> Result<String, JsValue> {
         to_json(audit_overlay(&self.graph, &self.graph_file, &self.manifest))
@@ -244,6 +264,82 @@ impl VizEngine {
             },
         ))
     }
+}
+
+/// `export_diagram` 的入参:与 TypeScript `ExportParams` 一一对应。
+#[derive(Debug, serde::Deserialize)]
+struct ExportArgs {
+    view: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    focus: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    reduce: bool,
+    #[serde(default)]
+    expand: Vec<String>,
+    #[serde(default)]
+    topic_prefix: Option<String>,
+    #[serde(default)]
+    depth: usize,
+    #[serde(default)]
+    hops_in: usize,
+    #[serde(default)]
+    hops_out: usize,
+    #[serde(default)]
+    max_nodes: usize,
+    #[serde(default)]
+    max_edges: usize,
+}
+
+/// 解析导出参数(纯字符串错误,原生单测可覆盖;`JsValue` 只在 wasm 侧构造)。
+fn parse_export_args(
+    request_json: &str,
+) -> Result<(ExportView, ExportRequest, ExportViewOptions), String> {
+    let args: ExportArgs = serde_json::from_str(request_json).map_err(|error| error.to_string())?;
+    let view = ExportView::from_token(&args.view).ok_or_else(|| {
+        format!(
+            "未知视图 {};支持 architecture/flow/domain/butterfly/path/dsm/treemap/contracts/data_model/reflexion/events",
+            args.view
+        )
+    })?;
+    let format = ExportFormat::from_token(args.format.as_deref().unwrap_or("mermaid"))
+        .ok_or("format 只支持 mermaid / d2 / likec4")?;
+    let request = ExportRequest {
+        format,
+        title: args.title,
+        max_nodes: if args.max_nodes == 0 {
+            300
+        } else {
+            args.max_nodes
+        },
+        max_edges: if args.max_edges == 0 {
+            800
+        } else {
+            args.max_edges
+        },
+    };
+    let options = ExportViewOptions {
+        focus: args.focus,
+        to: args.to,
+        scope: args.scope,
+        mode: args.mode,
+        reduce: args.reduce,
+        expand: args.expand,
+        topic_prefix: args.topic_prefix,
+        depth: if args.depth == 0 { 4 } else { args.depth },
+        hops_in: if args.hops_in == 0 { 2 } else { args.hops_in },
+        hops_out: if args.hops_out == 0 { 2 } else { args.hops_out },
+    };
+    Ok((view, request, options))
 }
 
 fn parse_or_default<T: DeserializeOwned + Default>(text: &str) -> Result<T, JsValue> {
@@ -618,6 +714,110 @@ mod tests {
         assert_eq!(
             engine.data_model(options).unwrap(),
             serde_json::to_string(&direct).unwrap()
+        );
+    }
+
+    #[test]
+    fn export_diagram_renders_every_wired_view() {
+        use codegraph_core::{Confidence, Edge, Node};
+
+        // 最小图:一个文件 + 发布方/消费方 + 一条事件通道,足够验证导出链路。
+        let mut graph = Graph::new();
+        graph.add_node(Node::file("src/lib.rs"));
+        for (id, file, line) in [
+            ("src/lib.rs::send", "src/lib.rs", 4),
+            ("src/lib.rs::handle", "src/lib.rs", 9),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: id.rsplit("::").next().unwrap_or(id).into(),
+                kind: NodeKind::Function,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: None,
+                language: Some("rust".into()),
+            });
+        }
+        graph.add_node(Node {
+            id: "event:kafka:order.created".into(),
+            label: "kafka:order.created".into(),
+            kind: NodeKind::EventChannel,
+            file: "docs/asyncapi.json".into(),
+            line: 3,
+            end_line: 3,
+            signature: None,
+            language: None,
+        });
+        for (src, dst, relation, line) in [
+            (
+                "src/lib.rs::send",
+                "event:kafka:order.created",
+                Relation::PublishesEvent,
+                6,
+            ),
+            (
+                "event:kafka:order.created",
+                "src/lib.rs::handle",
+                Relation::SubscribesEvent,
+                10,
+            ),
+        ] {
+            graph.add_edge(Edge {
+                src: src.into(),
+                dst: dst.into(),
+                relation,
+                confidence: Confidence::Extracted,
+                file: Some("src/lib.rs".into()),
+                line,
+            });
+        }
+        let file = GraphFile::from_graph(&graph, "");
+        let engine = VizEngine::new(&serde_json::to_string(&file).unwrap(), None).unwrap();
+
+        let events = engine
+            .export_diagram("{\"view\":\"events\",\"format\":\"mermaid\"}")
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&events).unwrap();
+        assert_eq!(parsed["format"], "mermaid");
+        assert_eq!(parsed["view"], "events");
+        assert!(
+            parsed["content"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("// codegraph export")
+        );
+
+        let d2 = engine
+            .export_diagram("{\"view\":\"events\",\"format\":\"d2\",\"max_nodes\":1}")
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&d2).unwrap();
+        assert_eq!(parsed["node_count"], 1);
+        assert_eq!(parsed["truncated"], true);
+
+        // 反射导出需要宿主解析好的 TOML:导出器明确报错,不返回空图。
+        let (view, request, options) =
+            parse_export_args("{\"view\":\"reflexion\",\"format\":\"mermaid\"}").unwrap();
+        let error = export_view(
+            &engine.graph,
+            &engine.graph_file,
+            view,
+            &request,
+            &options,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("arch.toml"), "{error}");
+        // 未知视图/格式同样是错误,不是默认值。
+        assert!(
+            parse_export_args("{\"view\":\"nope\"}")
+                .unwrap_err()
+                .contains("未知视图")
+        );
+        assert!(
+            parse_export_args("{\"view\":\"events\",\"format\":\"svg\"}")
+                .unwrap_err()
+                .contains("format 只支持")
         );
     }
 }

@@ -416,6 +416,11 @@ export function dataModelFromWasm(engine: DataModelEngine, params: DataModelPara
   return parse<DataModelView>(engine.data_model(JSON.stringify(dataModelOptions(params))));
 }
 
+/** 离线导出：把 `ExportParams` 原样交给引擎，再解析回 `ExportDocument`。 */
+export function exportFromWasm(engine: WasmEngine, params: ExportParams): ExportDocument {
+  return parse<ExportDocument>(engine.export_diagram(JSON.stringify(params)));
+}
+
 interface WasmEngine {
   status(): string;
   search(query: string, kind: string | undefined, limit: number): string;
@@ -436,6 +441,8 @@ interface WasmEngine {
   reflexion(spec: string, options: string): string;
   /** 异步事件流：入参是 core `EventsOptions` JSON。 */
   events(options: string): string;
+  /** 导出：入参是 `ExportParams` JSON，返回 `ExportDocument` JSON。 */
+  export_diagram(request: string): string;
   audit(): string;
   impact(targets: string, depth: number, limit: number): string;
   free?(): void;
@@ -593,13 +600,11 @@ export class WasmClient implements DataClient {
   }
 
   /**
-   * 离线 WASM 模式不导出：导出器在 core 里可用，但把 4 个 DSL 渲染器编进包体会
-   * 直接顶破 500 KiB 的 WASM 预算（实测余量 < 8 KiB）。这里给出明确状态而不是假成功。
+   * 离线导出：纯内存算完直接返回 DSL 文本，不需要 Bridge。
+   * 唯一缺口是 `reflexion`——它要宿主解析好的 `codegraph.arch.toml`，WASM 里没有 TOML 解析。
    */
-  exportDiagram(_params: ExportParams): Promise<ExportDocument> {
-    return Promise.reject(new Error(
-      "离线 WASM 模式不内置导出：请用 Bridge 模式（codegraph viz）或 `codegraph export`。",
-    ));
+  exportDiagram(params: ExportParams): Promise<ExportDocument> {
+    return Promise.resolve(exportFromWasm(this.engine, params));
   }
 
   archDraft(_params: ClusterParams): Promise<ArchDraft> {

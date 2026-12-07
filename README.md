@@ -33,7 +33,7 @@ codegraph mcp --watch 2
 
 # Web 工作台与离线 MCP 微视图
 cd web && pnpm install && npm run build
-# 可选：重建 <500 KiB 的纯计算 WASM（需 nightly rust-src）
+# 可选：重建纯计算 WASM（需 nightly rust-src；体积只打印，不设门禁）
 npm run build:wasm
 ```
 

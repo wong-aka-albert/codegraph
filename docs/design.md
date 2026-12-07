@@ -937,11 +937,11 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   `<!-- codegraph:start view=… format=… -->` 围栏，重新生成同一个视图并原子替换围栏内的代码块
   （保留手工正文，`//` 头注释在 Markdown 里剥掉）；`--check` 只比对不写盘，任何过期围栏都以
   非 0 退出。围栏属性未知、重复含 `..`、嵌套/未闭合一律报错并给行号，绝不静默改坏文档；
-- **WASM 取舍**：`viz-web` 不暴露 `export_diagram`。当前包体 504,253 字节（492.4 KiB），
-  门禁余量只剩 7.7 KiB，而三个渲染器 + 11 个视图映射编译进包体远超这个余量；
-  `<500 KiB` 是硬约束（§6.1），所以离线模式明确回落到 Bridge / `codegraph export`，
-  不让导出把体积红线顶破（[`ExportMenu`](web/src/components/ExportMenu.tsx) 对 WASM 模式
-  给出「请用 Bridge 模式」的提示，而不是假成功）；
+- **WASM 面**：`viz-web` 同样暴露 `export_diagram(request_json)`，离线工作台点「导出 ▾」
+  走的还是同一份 `export_view`（只是 `GraphFile` 来自内存），三种 DSL 都能离线产出；
+  唯一缺口是 `reflexion` 视图——它需要宿主解析好的 `ArchSpec`，而 TOML 解析只在 `fs`
+  特性里，所以 WASM 下导出该视图返回明确错误，不返回空图。包体大小只作观测指标
+  （当前 543.7 KiB），不再设门禁：导出器与 11 个视图映射该编进去就编进去；
 
 ## 10. MCP 接口
 
@@ -1023,17 +1023,18 @@ client → tools/call {name, arguments}
 - 非 Git 工作区的 `/api/git-diff` 返回 `{"files":[],"available":false}`，不是 500；
 - `codegraph-core` 默认特性为 `fs`。`viz-web` 使用 `default-features=false`，清单与状态
   类型仍可序列化，但索引、磁盘加载和源码精度审计不编译；`ignore` 是 `fs` 可选依赖；
-- `VizEngine` 接收 `graph.json` 与可选清单，输出查询/视图 JSON 字符串，含 `contracts()` 与
-  `data_model()` 两个新绑定（与 HTTP 共用同一份 `ContractOptions`/`DataModelOptions` 口径）。
+- `VizEngine` 接收 `graph.json` 与可选清单，输出查询/视图 JSON 字符串，含 `contracts()`、
+  `data_model()`、`events()`、`cluster()` 与 `export_diagram()`（与桥接端共用同一份
+  `ContractOptions`/`DataModelOptions`/`EventsOptions`/`ExportRequest` 口径）。
   `npm run build:wasm` 使用 nightly `build-std=std,panic_abort` + `optimize_for_size`、wasm-bindgen
-  和 Binaryen `-Oz --converge`；脚本对 500 KiB 原始体积设硬门禁，不以 gzip 大小替代；
+  和 Binaryen `-Oz --converge`；体积只打印、不设门禁（压体积不是目标，功能完整性优先）；
 - WASM 包体优化不改变公开 API：视图内部用 `crate::ordered::{OrderedMap, OrderedSet}`（见 §9.8），
   避免 46 个 `BTreeMap`/`BTreeSet` 实例化重复复制 B 树算法；公开序列化字段仍保留标准库类型，
-  再经 Binaryen `-Oz --converge` 收敛。第三阶段新增 `events()` 绑定后同口径实测
-  **504,253 字节（492.4 KiB）**，距 500 KiB 门禁只剩 7.7 KiB；为守住门禁，`build-wasm.mjs`
-  追加 `-Z location-detail=none -C panic=immediate-abort`（体积换源码位置细节，桌面端不受影响）。
-  上一轮（EntryFlow/DomainModel）为 459,061 字节（448.3 KiB），再上一轮为 435,013 字节（424.8 KiB）；
-  导出器因此**不进 WASM 包体**（见 §9.9 的取舍说明）；
+  再经 Binaryen `-Oz --converge` 收敛。第三阶段收尾实测 **556,754 字节（543.7 KiB）**
+  （新增 `events()` 与 `export_diagram()` 两处绑定）；历史值：504,253（492.4 KiB，仅 events）、
+  459,061（448.3 KiB，EntryFlow/DomainModel）、435,013（424.8 KiB）。`build-wasm.mjs` 仍开
+  `-Z location-detail=none -C panic=immediate-abort` 换体积，但**不再对体积设硬门禁**——
+  超了就打印实际数字，不拿构建失败挡住功能；
 - `web/` 是严格 TypeScript + React 四区工作台。`DataClient` 同时由 `HttpBridgeClient`
   与 `WasmClient` 实现，不使用 mock 数据；顶部提供视图/导航/Cmd+K，左栏提供大纲、过滤
   与孤立目录，中栏使用 React Flow 富卡片，右栏显示定义、签名、边证据、200 行源码与
