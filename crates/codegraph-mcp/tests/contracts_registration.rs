@@ -21,8 +21,8 @@ const MCP_TOOLS_RS: &str = include_str!("../src/tools.rs");
 #[test]
 fn artifact_registry_is_the_shared_contract_and_data_extractor() {
     let registry = artifacts::registry();
-    assert_eq!(registry.len(), 2);
-    assert_eq!(registry.names(), vec!["contracts", "data"]);
+    assert_eq!(registry.len(), 3);
+    assert_eq!(registry.names(), vec!["contracts", "data", "events"]);
     assert!(registry.artifact_for("proto/routes.proto").is_some());
     assert!(registry.artifact_for("openapi.json").is_some());
     let sql = registry
@@ -51,7 +51,10 @@ fn index_with_artifacts_makes_contracts_visible_to_graph_service() {
         &artifacts::registry(),
     )
     .expect("带制品索引");
-    assert_eq!(manifest.extractor, "artifact:contracts,artifact:data");
+    assert_eq!(
+        manifest.extractor,
+        "artifact:contracts,artifact:data,artifact:events"
+    );
     let node = graph
         .nodes()
         .find(|node| node.id == "endpoint:rpc:demo.Api/Ping")

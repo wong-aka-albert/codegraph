@@ -852,6 +852,23 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   - 本仓自举 `codegraph.arch.toml` 守护 `AGENTS.md` §3 的 crate 依赖方向：
     `codegraph arch check` 当前 0 违规、0 未归档；加一条 `[[forbid]] cli → core` 立即返回
     非 0 并给出 `crates/codegraph-cli/src/main.rs:24` 的导入证据；
+- **异步事件流**（视图 11 的 `events_view`）：
+  - 通道身份只来自规范 ID `event:<broker>:<topic>`：`<broker>` 归一到 `kafka`/`amqp`/`nats`/
+    `redis`/`bus`（SDK 名绝不进 ID），topic 去引号转小写、只允许字母数字与 `.` `_` `-` `:`；
+    含 `${…}`/`format!`/`*`/`#` 的动态拼接或通配一律丢弃；
+  - 四项已锁定的提取边界：首批只覆盖 AsyncAPI JSON / Kafka / RabbitMQ / NATS / Redis Pub-Sub /
+    语义明确的事件总线；`UI_EVENTS` 黑名单（48 个 DOM/流事件名）与"接收者名必须含
+    bus/broker/pubsub"两道硬门槛挡住前端回调噪声；同文件顶层纯字面量常量做 1 跳折叠；
+  - 权威定义只来自 `asyncapi*.json`/`*.asyncapi.json`（`<broker>` 取 `servers.*.protocol`，
+    一个都没有时诚实落到 `bus`）；源码里的发布/订阅一律发 `event:` 未解析引用，链接阶段先按
+    "字典序首个发布方、否则首个消费方"物化占位通道再连边——孤儿消费者也不会丢；
+  - 三态只看真实边：`Connected`/`Unconsumed`/`OrphanConsumer`；两侧都没有边的通道不进结果
+    （数量写进 `hints`）。排序 broker → topic → ID，`summary` 是过滤后、限量前口径；
+  - `publishes_event`/`subscribes_event` 同时在 `FilterOptions::default()` 与
+    `DEFAULT_IMPACT_RELATIONS` 里，所以 `impact` 从消费者能反向穿透到发布方、`trace_paths`
+    能从发布方正向走到跨语言消费者（本仓夹具：`send_order → event:kafka:order.created → wire`）；
+  - 位置审计按 topic 或"同文件等值常量名"核对，`codegraph verify` 在事件夹具上位置精度与
+    身份可解释率都是 100.0%（含 `publishes_event 1/1`、`subscribes_event 2/2`）；
 - 所有视图使用显式稳定排序；综合夹具断言乱序输入的 JSON 逐字节一致，真实本仓
   `.codegraph` 的 release 集成测试对每次投影执行 100ms 预算；
 - 视图内部的聚合容器用 `crate::ordered::{OrderedMap, OrderedSet}`（有序 `Vec` + 二分查找），

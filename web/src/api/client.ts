@@ -18,6 +18,10 @@ import type {
   DsmParams,
   DsmView,
   EntryFlowView,
+  EventBroker,
+  EventChannelHealth,
+  EventsParams,
+  EventsView,
   FlowParams,
   GitDiff,
   ImpactOverlay,
@@ -184,6 +188,39 @@ export function reflexionOptions(params: ReflexionParams): {
   };
 }
 
+/** 事件流参数（Bridge `GET /api/view/events`）：过滤器摊平，数组用逗号串。 */
+export function eventsQuery(params: EventsParams): Record<string, QueryValue> {
+  return {
+    brokers: params.brokers,
+    health: params.health,
+    scope: params.scope,
+    topic_prefix: params.topic_prefix,
+    limit: params.limit,
+    hide_tests: params.hide_tests,
+    extracted_only: params.extracted_only,
+    relations: params.relations,
+  };
+}
+
+/** WASM 侧口径：组装完整的 core `EventsOptions` JSON。 */
+export function eventsOptions(params: EventsParams): {
+  filters: ViewFilters;
+  brokers: EventBroker[];
+  health: EventChannelHealth[];
+  scope: string | null;
+  topic_prefix: string | null;
+  limit: number;
+} {
+  return {
+    filters: filtersOf(params),
+    brokers: params.brokers,
+    health: params.health,
+    scope: params.scope,
+    topic_prefix: params.topic_prefix,
+    limit: params.limit,
+  };
+}
+
 async function errorOf(response: Response): Promise<Error> {
   const text = await response.text();
   try {
@@ -262,6 +299,13 @@ export class HttpBridgeClient implements DataClient {
    */
   reflexion(params: ReflexionParams): Promise<ReflexionResponse> {
     return this.request(`/api/view/reflexion?${queryString(reflexionQuery(params))}`);
+  }
+
+  /**
+   * 异步事件流：Bridge 直接返回 core `EventsView`，不做本地补边或改名。
+   */
+  events(params: EventsParams): Promise<EventsView> {
+    return this.request(`/api/view/events?${queryString(eventsQuery(params))}`);
   }
 
   /** `codegraph.arch.toml` 草案：只读，不写磁盘。 */
@@ -363,6 +407,8 @@ interface WasmEngine {
   cluster(options: string): string;
   /** 逻辑反射：第一个参数是 `ArchSpec` JSON（TOML 解析留在宿主层）。 */
   reflexion(spec: string, options: string): string;
+  /** 异步事件流：入参是 core `EventsOptions` JSON。 */
+  events(options: string): string;
   audit(): string;
   impact(targets: string, depth: number, limit: number): string;
   free?(): void;
@@ -513,6 +559,10 @@ export class WasmClient implements DataClient {
         "离线 WASM 模式不读取工作区文件，也不内置 TOML 解析；逻辑反射请在 Bridge 模式（codegraph viz）下使用。",
       ],
     });
+  }
+
+  events(params: EventsParams): Promise<EventsView> {
+    return Promise.resolve(parse(this.engine.events(JSON.stringify(eventsOptions(params)))));
   }
 
   archDraft(_params: ClusterParams): Promise<ArchDraft> {

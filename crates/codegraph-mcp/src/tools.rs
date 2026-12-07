@@ -15,12 +15,13 @@ use std::sync::Arc;
 use codegraph_core::{
     ArchOptions, ClusterOptions, ContextSide, ContractHealth, ContractOptions, ContractPartyNode,
     ContractProtocol, ContractSide, DEFAULT_IMPACT_RELATIONS, DataModelEdge, DataModelOptions,
-    DataModelView, DataPartyNode, DataTableNode, DataViewMode, DomainOptions, FilterOptions,
-    FlowLaneGranularity, FlowOptions, Graph, Node, NodeKind, QueryOptions, ReflexionOptions,
-    ReflexionState, Relation, ResolveError, SymbolQuery, architecture_view, callees, callers,
-    cluster_view, code_map, contracts_view, contributing_links_for_endpoints, data_model_view,
-    domain_model_view, entry_flow_view, find_arch_spec, impact_many, import_cycles, load_arch_spec,
-    reflexion_view, resolve_target, search, symbol_context, trace_paths,
+    DataModelView, DataPartyNode, DataTableNode, DataViewMode, DomainOptions, EventBroker,
+    EventChannelHealth, EventSide, EventsOptions, FilterOptions, FlowLaneGranularity, FlowOptions,
+    Graph, Node, NodeKind, QueryOptions, ReflexionOptions, ReflexionState, Relation, ResolveError,
+    SymbolQuery, architecture_view, callees, callers, cluster_view, code_map, contracts_view,
+    contributing_links_for_endpoints, data_model_view, domain_model_view, entry_flow_view,
+    events_view, find_arch_spec, impact_many, import_cycles, load_arch_spec, reflexion_view,
+    resolve_target, search, symbol_context, trace_paths,
 };
 use serde_json::{Value, json};
 
@@ -325,6 +326,21 @@ pub fn definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 60 }
                 }
             }
+        },
+        {
+            "name": "query_events",
+            "description": "查询异步事件流：发布方 → 事件通道 → 消费方的三段投影，按通道给出健康态(connected/unconsumed/orphan_consumer)、协议家族(kafka/amqp/nats/redis/bus)与发布/消费计数，每条边带发布处/订阅处的 file:line。支持按协议家族、健康态、topic 前缀与文件/分组作用域过滤；参与方与通道都有预算上限，不返回整图。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "broker": { "type": "string", "description": "可选:kafka/amqp/nats/redis/bus，也接受逗号串或数组" },
+                    "health": { "type": "string", "description": "可选:connected/unconsumed/orphan_consumer，也接受逗号串或数组" },
+                    "topic_prefix": { "type": "string", "description": "可选:topic 前缀，如 order." },
+                    "scope": { "type": "string", "description": "可选:发布方/消费方或通道定义所在文件与顶层分组前缀" },
+                    "limit": { "type": "integer", "minimum": 10, "maximum": 200, "default": 100 },
+                    "hide_tests": { "type": "boolean", "default": true }
+                }
+            }
         }
     ]);
     for tool in definitions.as_array_mut().into_iter().flatten() {
@@ -360,6 +376,7 @@ pub fn call(service: &GraphService, name: &str, args: &Value) -> Result<Value, T
         "query_contracts" => query_contracts_tool(service, args),
         "query_tables" => query_tables_tool(service, args),
         "query_architecture_check" => query_architecture_check_tool(service, args),
+        "query_events" => query_events_tool(service, args),
         _ => Err(ToolError::invalid(format!("未知工具: {name}"))),
     }
 }
@@ -1912,6 +1929,145 @@ fn query_architecture_check_tool(service: &GraphService, args: &Value) -> Result
     })))
 }
 
+/// `query_events`:异步事件流三段投影。
+///
+/// 事实全部来自核心投影 [`events_view`];工具只做紧凑化(去重、限量、位置平铺)。
+fn query_events_tool(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let limit = optional_usize(args, "limit", 100).clamp(10, 200);
+    let graph = graph(service)?;
+    let view = events_view(
+        &graph,
+        &EventsOptions {
+            filters: FilterOptions {
+                hide_tests,
+                relations: vec![Relation::PublishesEvent, Relation::SubscribesEvent],
+                ..FilterOptions::default()
+            },
+            brokers: event_brokers(args)?,
+            health: event_health(args)?,
+            scope: strict_text_argument(args, "scope")?,
+            topic_prefix: strict_text_argument(args, "topic_prefix")?,
+            limit,
+        },
+    );
+    let channels: Vec<Value> = view
+        .channels
+        .iter()
+        .map(|channel| {
+            json!({
+                "id": channel.id,
+                "broker": channel.broker.as_str(),
+                "topic": channel.topic,
+                "label": channel.label,
+                "health": channel.health,
+                "file": channel.file,
+                "line": channel.line,
+                "signature": channel.signature,
+                "publisher_count": channel.publisher_count,
+                "consumer_count": channel.consumer_count,
+            })
+        })
+        .collect();
+    let party = |side: EventSide| -> Vec<Value> {
+        view.parties
+            .iter()
+            .filter(|party| party.side == side)
+            .map(|party| {
+                json!({
+                    "id": party.id,
+                    "label": party.label,
+                    "kind": party.kind.as_str(),
+                    "file": party.file,
+                    "line": party.line,
+                    "container_id": party.container_id,
+                })
+            })
+            .collect()
+    };
+    let edges: Vec<Value> = view
+        .edges
+        .iter()
+        .map(|edge| {
+            json!({
+                "from": edge.src,
+                "to": edge.dst,
+                "relation": edge.relation.as_str(),
+                "confidence": edge.confidence.as_str(),
+                "file": edge.file,
+                "line": edge.line,
+            })
+        })
+        .collect();
+    let mut notes = hints(service, false, None);
+    notes.extend(view.hints.iter().cloned());
+    if view.summary.orphan_consumer_count > 0 {
+        notes.push(format!(
+            "{} 个通道只有消费方、没有发布方:可能是外部上游事件,也可能是遗留死订阅。",
+            view.summary.orphan_consumer_count
+        ));
+    }
+    if view.summary.unconsumed_count > 0 {
+        notes.push(format!(
+            "{} 个通道只有发布方、没有消费方:核对是否缺订阅者或事件已废弃。",
+            view.summary.unconsumed_count
+        ));
+    }
+    if view.truncated {
+        notes.push(format!(
+            "结果已到 limit({limit}),请用 broker/health/topic_prefix/scope 收窄。"
+        ));
+    }
+    Ok(json_text(json!({
+        "summary": view.summary,
+        "channels": channels,
+        "publishers": party(EventSide::Publisher),
+        "consumers": party(EventSide::Consumer),
+        "edges": edges,
+        "truncated": view.truncated,
+        "hints": notes,
+    })))
+}
+
+/// `brokers` 接受单值或数组,取值与 [`EventBroker::as_str`] 一致。
+fn event_brokers(args: &Value) -> Result<Vec<EventBroker>, ToolError> {
+    let mut brokers = Vec::new();
+    for token in argument_tokens(args, "broker")? {
+        let broker = EventBroker::from_token(&token.to_ascii_lowercase()).ok_or_else(|| {
+            ToolError::invalid(format!(
+                "broker 仅支持 kafka/amqp/nats/redis/bus;收到 {token}"
+            ))
+        })?;
+        brokers.push(broker);
+    }
+    brokers.sort();
+    brokers.dedup();
+    Ok(brokers)
+}
+
+/// `health` 接受单值或数组,取值与 [`EventChannelHealth`] 的序列化值一致。
+fn event_health(args: &Value) -> Result<Vec<EventChannelHealth>, ToolError> {
+    let mut health = Vec::new();
+    for token in argument_tokens(args, "health")? {
+        health.push(match token.to_ascii_lowercase().as_str() {
+            "connected" => EventChannelHealth::Connected,
+            "unconsumed" => EventChannelHealth::Unconsumed,
+            "orphan_consumer" => EventChannelHealth::OrphanConsumer,
+            _ => {
+                return Err(ToolError::invalid(format!(
+                    "health 仅支持 connected/unconsumed/orphan_consumer;收到 {token}"
+                )));
+            }
+        });
+    }
+    health.sort();
+    health.dedup();
+    Ok(health)
+}
+
 fn graph(service: &GraphService) -> Result<Arc<Graph>, ToolError> {
     service.graph().map_err(ToolError::internal)
 }
@@ -2239,7 +2395,8 @@ mod tests {
         assert!(names.contains(&"query_contracts"));
         assert!(names.contains(&"query_tables"));
         assert!(names.contains(&"query_architecture_check"));
-        assert_eq!(names.len(), 17);
+        assert!(names.contains(&"query_events"));
+        assert_eq!(names.len(), 18);
     }
 
     #[test]
@@ -2971,6 +3128,175 @@ mod tests {
                 .is_some_and(|hint| hint.contains("没有扫描到数据库表"))),
             "空库要说明支持的数据源: {parsed}"
         );
+    }
+
+    /// 事件工具夹具:一条已联通 Kafka 事件 + 一条孤儿订阅 + 一个未消费的 bus 事件。
+    fn events_service() -> GraphService {
+        let mut graph = Graph::new();
+        for (kind, id, file, line) in [
+            (
+                NodeKind::Function,
+                "src/publish.rs::send",
+                "src/publish.rs",
+                4,
+            ),
+            (
+                NodeKind::Function,
+                "src/consume.rs::handle",
+                "src/consume.rs",
+                8,
+            ),
+            (
+                NodeKind::Function,
+                "src/legacy.rs::on_old",
+                "src/legacy.rs",
+                12,
+            ),
+            (
+                NodeKind::Function,
+                "src/audit.rs::emit_audit",
+                "src/audit.rs",
+                16,
+            ),
+            (
+                NodeKind::EventChannel,
+                "event:kafka:order.created",
+                "docs/asyncapi.json",
+                3,
+            ),
+            (
+                NodeKind::EventChannel,
+                "event:kafka:order.cancelled",
+                "src/legacy.rs",
+                10,
+            ),
+            (
+                NodeKind::EventChannel,
+                "event:bus:audit",
+                "src/audit.rs",
+                14,
+            ),
+        ] {
+            let label = if kind == NodeKind::EventChannel {
+                id.strip_prefix("event:").unwrap_or(id).to_string()
+            } else {
+                id.rsplit("::").next().unwrap_or(id).to_string()
+            };
+            graph.add_node(Node {
+                id: id.into(),
+                label,
+                kind,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: None,
+                language: None,
+            });
+        }
+        for (src, dst, relation, file, line) in [
+            (
+                "src/publish.rs::send",
+                "event:kafka:order.created",
+                Relation::PublishesEvent,
+                "src/publish.rs",
+                5,
+            ),
+            (
+                "event:kafka:order.created",
+                "src/consume.rs::handle",
+                Relation::SubscribesEvent,
+                "src/consume.rs",
+                9,
+            ),
+            (
+                "event:kafka:order.cancelled",
+                "src/legacy.rs::on_old",
+                Relation::SubscribesEvent,
+                "src/legacy.rs",
+                13,
+            ),
+            (
+                "src/audit.rs::emit_audit",
+                "event:bus:audit",
+                Relation::PublishesEvent,
+                "src/audit.rs",
+                17,
+            ),
+        ] {
+            graph.add_edge(Edge {
+                src: src.into(),
+                dst: dst.into(),
+                relation,
+                confidence: Confidence::Extracted,
+                file: Some(file.into()),
+                line,
+            });
+        }
+        GraphService::from_graph(graph, "/repo")
+    }
+
+    #[test]
+    fn query_events_reports_three_columns_and_health() {
+        let result = call(&events_service(), "query_events", &json!({})).unwrap();
+        let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(parsed["summary"]["total_channels"], 3);
+        assert_eq!(parsed["summary"]["connected_count"], 1);
+        assert_eq!(parsed["summary"]["unconsumed_count"], 1);
+        assert_eq!(parsed["summary"]["orphan_consumer_count"], 1);
+        assert_eq!(parsed["summary"]["publisher_count"], 2);
+        assert_eq!(parsed["summary"]["consumer_count"], 2);
+        // 排序:broker 家族 kafka < amqp < nats < redis < bus。
+        assert_eq!(parsed["channels"][0]["id"], "event:kafka:order.cancelled");
+        assert_eq!(parsed["channels"][0]["health"], "orphan_consumer");
+        assert_eq!(parsed["channels"][2]["id"], "event:bus:audit");
+        assert_eq!(parsed["channels"][2]["health"], "unconsumed");
+        assert_eq!(parsed["publishers"].as_array().map(Vec::len), Some(2));
+        assert_eq!(parsed["consumers"].as_array().map(Vec::len), Some(2));
+        assert_eq!(parsed["edges"].as_array().map(Vec::len), Some(4));
+        assert!(parsed["hints"].as_array().unwrap().iter().any(|hint| {
+            hint.as_str()
+                .is_some_and(|hint| hint.contains("没有发布方"))
+        }));
+    }
+
+    #[test]
+    fn query_events_filters_and_validation() {
+        let connected = call(
+            &events_service(),
+            "query_events",
+            &json!({ "health": "connected" }),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&text(&connected)).unwrap();
+        assert_eq!(parsed["summary"]["total_channels"], 1);
+        assert_eq!(parsed["channels"][0]["id"], "event:kafka:order.created");
+
+        let kafka = call(
+            &events_service(),
+            "query_events",
+            &json!({ "broker": ["kafka"], "topic_prefix": "order." }),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&text(&kafka)).unwrap();
+        assert_eq!(parsed["summary"]["total_channels"], 2);
+
+        let scoped = call(
+            &events_service(),
+            "query_events",
+            &json!({ "scope": "src/legacy.rs" }),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&text(&scoped)).unwrap();
+        assert_eq!(parsed["summary"]["total_channels"], 1);
+
+        for args in [
+            json!({ "broker": "sqs" }),
+            json!({ "health": "broken" }),
+            json!({ "broker": 3 }),
+        ] {
+            let error = call(&events_service(), "query_events", &args).unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENT", "{args}");
+        }
     }
 
     #[test]

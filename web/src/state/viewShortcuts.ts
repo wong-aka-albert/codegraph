@@ -10,7 +10,7 @@
  * 动作入口渲染在各自视图已有工具栏里（见 `views/viewActions.tsx`），不占全局布局行。
  */
 
-import type { ContractPartyNode } from "../api/types";
+import type { ContractPartyNode, EventPartyNode } from "../api/types";
 import type { ViewRecipe } from "./recipe";
 import { isFlowEntryHandler } from "../views/contractsShared";
 
@@ -37,6 +37,21 @@ export function flowFromHandler(
 ): ViewRecipe | null {
   if (!handler || !isFlowEntryHandler(handler)) return null;
   return { ...recipe, view: "flow", focus: handler.id };
+}
+
+/**
+ * 事件流 → 执行流。
+ *
+ * 只接受**消费方**函数/方法:发布方展开执行流没有意义(消息出口在上游),
+ * 通道本身也不是可执行入口。
+ */
+export function flowFromEventConsumer(
+  recipe: ViewRecipe,
+  party: EventPartyNode | null,
+): ViewRecipe | null {
+  if (!party || party.side !== "consumer") return null;
+  if (party.kind !== "function" && party.kind !== "method") return null;
+  return { ...recipe, view: "flow", focus: party.id };
 }
 
 export { isFlowEntryHandler };

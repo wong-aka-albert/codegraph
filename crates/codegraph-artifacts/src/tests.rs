@@ -103,8 +103,8 @@ fn contract_extractor_claims_only_proto_and_openapi() {
 #[test]
 fn registry_registers_contract_and_data_extractors_exactly() {
     let registry = crate::registry();
-    assert_eq!(registry.len(), 2);
-    assert_eq!(registry.names(), vec!["contracts", "data"]);
+    assert_eq!(registry.len(), 3);
+    assert_eq!(registry.names(), vec!["contracts", "data", "events"]);
     let contracts = registry
         .artifact_for("api/service.proto")
         .expect("proto 归契约提取器");
@@ -119,6 +119,16 @@ fn registry_registers_contract_and_data_extractors_exactly() {
         .expect("prisma 归数据提取器");
     assert_eq!(prisma.0.name(), "data");
     assert_eq!(prisma.1, codegraph_core::ArtifactFileKind::Prisma);
+    let asyncapi = registry
+        .artifact_for("docs/asyncapi.json")
+        .expect("asyncapi 归事件提取器");
+    assert_eq!(asyncapi.0.name(), "events");
+    assert_eq!(asyncapi.1, codegraph_core::ArtifactFileKind::AsyncApiJson);
+    // OpenAPI 仍归契约提取器,两者不许抢。
+    let openapi = registry
+        .artifact_for("docs/openapi.json")
+        .expect("openapi 归契约提取器");
+    assert_eq!(openapi.0.name(), "contracts");
     assert!(registry.artifact_for("tsconfig.json").is_none());
 }
 

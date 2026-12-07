@@ -12,12 +12,12 @@
 use std::path::Path;
 
 use codegraph_core::{
-    ClusterOptions, ContractOptions, DataModelOptions, DomainOptions, FlowOptions, Graph,
-    GraphFile, IndexManifest, IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery,
+    ClusterOptions, ContractOptions, DataModelOptions, DomainOptions, EventsOptions, FlowOptions,
+    Graph, GraphFile, IndexManifest, IndexStatus, NodeKind, QueryOptions, Relation, SymbolQuery,
     architecture_view, audit_overlay, butterfly_view, cluster_view, contracts_view,
     contributing_links_for_endpoints, data_model_view, domain_model_view, dsm_view,
-    entry_flow_view, impact_overlay, resolve_target, search, symbol_context, trace_paths,
-    treemap_view,
+    entry_flow_view, events_view, impact_overlay, resolve_target, search, symbol_context,
+    trace_paths, treemap_view,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
@@ -186,6 +186,12 @@ impl VizEngine {
     pub fn cluster(&self, options_json: &str) -> Result<String, JsValue> {
         let options: ClusterOptions = parse_or_default(options_json)?;
         to_json(cluster_view(&self.graph, &options))
+    }
+
+    /// 异步事件流:发布方 → 通道 → 消费方三段投影。
+    pub fn events(&self, options_json: &str) -> Result<String, JsValue> {
+        let options: EventsOptions = parse_or_default(options_json)?;
+        to_json(events_view(&self.graph, &options))
     }
 
     /// 文件指标 Treemap。

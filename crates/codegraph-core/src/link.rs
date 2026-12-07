@@ -18,10 +18,11 @@
 //! 本模块不知道任何语言语法:它只认"名字 + 限定路径 + 文件级导入"这三样东西,
 //! 语言相关性留在各语言解析器里。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::extract::{
-    UnresolvedRef, canonical_node, canonical_placeholder_signature, canonical_ref_kind,
+    EVENT_ID_PREFIX, UnresolvedRef, canonical_node, canonical_placeholder_signature,
+    canonical_ref_kind,
 };
 use crate::graph::{Graph, NodeId, NodeKind, Relation, same_scope};
 
@@ -231,6 +232,8 @@ impl Linker {
 pub fn link_into(graph: &mut Graph, references: &[UnresolvedRef]) -> LinkStats {
     let linker = Linker::new(graph);
     let mut stats = LinkStats::default();
+    // 事件通道要先物化再连边:订阅引用的 src 就是通道本身,先连后建会让整条边丢。
+    materialize_event_channels(graph, references, &mut stats);
     for reference in references {
         if graph.node(&reference.src).is_none() {
             stats.missing += 1;
@@ -238,6 +241,14 @@ pub fn link_into(graph: &mut Graph, references: &[UnresolvedRef]) -> LinkStats {
         }
         let resolved = match canonical_reference_kind(reference) {
             Some(kind) => resolve_canonical(graph, kind, reference, &mut stats),
+            // 订阅边的目标允许直接写**消费者节点 ID**(内联回调没有可解析的名字),
+            // 命中就落边,没命中再退回普通符号解析。
+            None if reference.relation == Relation::SubscribesEvent
+                && graph.node(&reference.name).is_some() =>
+            {
+                stats.resolved += 1;
+                Some(reference.name.clone())
+            }
             None => linker.resolve(graph, reference, &mut stats),
         };
         if let Some(dst) = resolved
@@ -249,15 +260,63 @@ pub fn link_into(graph: &mut Graph, references: &[UnresolvedRef]) -> LinkStats {
     stats
 }
 
+/// 为源码里出现的事件通道物化占位节点(只补缺失的)。
+///
+/// 锚点确定性:优先取**字典序最小的发布方** `file:line`;没有发布方时取字典序最小的
+/// 消费方。这样孤儿消费者也能得到可核实的位置,而增量重建时不会因为文件处理顺序不同
+/// 让占位节点在两次构建间漂移。
+fn materialize_event_channels(
+    graph: &mut Graph,
+    references: &[UnresolvedRef],
+    stats: &mut LinkStats,
+) {
+    let mut anchors: BTreeMap<&str, (u8, &str, u32)> = BTreeMap::new();
+    for reference in references {
+        let (id, rank) = match reference.relation {
+            Relation::PublishesEvent => (reference.name.as_str(), 0u8),
+            Relation::SubscribesEvent => (reference.src.as_str(), 1u8),
+            _ => continue,
+        };
+        if !id.starts_with(EVENT_ID_PREFIX) || graph.node(id).is_some() {
+            continue;
+        }
+        let candidate = (rank, reference.file.as_str(), reference.line);
+        anchors
+            .entry(id)
+            .and_modify(|current| {
+                if candidate < *current {
+                    *current = candidate;
+                }
+            })
+            .or_insert(candidate);
+    }
+    for (id, (_, file, line)) in anchors {
+        let Some(node) = canonical_node(
+            NodeKind::EventChannel,
+            id,
+            file,
+            line,
+            canonical_placeholder_signature(NodeKind::EventChannel),
+        ) else {
+            stats.missing += 1;
+            continue;
+        };
+        graph.add_node(node);
+        stats.materialized += 1;
+    }
+}
+
 /// 这条引用是否指向规范中间节点(端点/表);是则返回目标节点种类。
 ///
-/// 只有 5 种跨端关系走这条通道:`handled_by` 的目标是处理函数,按普通符号解析。
+/// 只有 7 种跨端关系走这条通道:`handled_by` 的目标是处理函数,按普通符号解析。
 fn canonical_reference_kind(reference: &UnresolvedRef) -> Option<NodeKind> {
     match reference.relation {
         Relation::CallsEndpoint
         | Relation::ReadsTable
         | Relation::WritesTable
-        | Relation::ForeignKey => canonical_ref_kind(&reference.name),
+        | Relation::ForeignKey
+        | Relation::PublishesEvent
+        | Relation::SubscribesEvent => canonical_ref_kind(&reference.name),
         _ => None,
     }
 }

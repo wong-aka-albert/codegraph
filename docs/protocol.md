@@ -55,9 +55,10 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 
 ## 4. 工具
 
-共 **17 个**工具：`find_symbol`、`callers`、`callees`、`trace_path`、`impact`、`symbol_context`、
+共 **18 个**工具：`find_symbol`、`callers`、`callees`、`trace_path`、`impact`、`symbol_context`、
 `architecture`、`entry_flow`、`domain_model`、`query_contracts`、`query_tables`、
-`query_architecture_check`、`code_map`、`graph_stats`、`import_cycles`、`status`、`refresh`。
+`query_architecture_check`、`query_events`、`code_map`、`graph_stats`、`import_cycles`、`status`、
+`refresh`。
 除 `code_map` 返回文本外，其余都是 `content[0].text` 里的 JSON。
 
 ### 4.1 `find_symbol`
@@ -912,6 +913,70 @@ src — 5 files, 30 symbols
 - 聚类标签由**路径频次 + 度中心性**派生，不做语义猜测；`heterogeneous=true` 表示占优物理分组
   不足 60%（横跨多个 crate），此时不做错位诊断；
 - 错位候选只是「连向该域的权重严格大于连向自身物理分组」的提示，重构前请核对 `evidence`。
+
+### 4.18 `query_events`
+
+异步事件流的三段投影:发布方 → 事件通道 → 消费方。事实来自 `publishes_event`
+(生产者 → 通道)与 `subscribes_event`(通道 → 消费者)两条边;通道身份是规范 ID
+`event:<broker>:<topic>`,`<broker>` 只允许 `kafka`/`amqp`/`nats`/`redis`/`bus`。
+
+请求(全部通道):
+
+```json
+{ "name": "query_events", "arguments": { "limit": 100 } }
+```
+
+响应(`content[0].text` 是**单行紧凑 JSON**,节选):
+
+```json
+{
+  "summary": {
+    "total_channels": 2, "connected_count": 1, "unconsumed_count": 0,
+    "orphan_consumer_count": 1, "publisher_count": 1, "consumer_count": 2
+  },
+  "channels": [
+    {
+      "id": "event:kafka:order.created", "broker": "kafka", "topic": "order.created",
+      "label": "kafka:order.created", "health": "connected",
+      "file": "docs/asyncapi.json", "line": 5, "signature": "publish",
+      "publisher_count": 1, "consumer_count": 1
+    }
+  ],
+  "publishers": [{ "id": "src/publish.rs::send_order", "label": "send_order", "kind": "function", "file": "src/publish.rs", "line": 11 }],
+  "consumers": [{ "id": "web/consume.ts::wire", "label": "wire", "kind": "function", "file": "web/consume.ts", "line": 3 }],
+  "edges": [
+    { "from": "src/publish.rs::send_order", "to": "event:kafka:order.created", "relation": "publishes_event", "confidence": "INFERRED", "file": "src/publish.rs", "line": 12 }
+  ],
+  "truncated": false,
+  "hints": []
+}
+```
+
+参数:
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `broker` | 全部 | `kafka`/`amqp`/`nats`/`redis`/`bus`;单值、逗号串或数组 |
+| `health` | 全部 | `connected`/`unconsumed`/`orphan_consumer`;同样支持单值或数组 |
+| `topic_prefix` | — | topic 或展示名前缀(如 `order.`) |
+| `scope` | — | 发布方/消费方或通道定义所在文件与顶层分组前缀 |
+| `limit` | 100 | 通道数,收紧到 10–200 |
+| `hide_tests` | `true` | 过滤测试代码 |
+
+字段与口径:
+
+- `summary`/`channels` 是**过滤后、限量前**口径,所以 `summary.total_channels` 可能大于
+  `channels` 长度(此时 `truncated=true`);排序是 broker(`kafka`→`amqp`→`nats`→`redis`→
+  `bus`)→ topic → ID,截断时先丢什么完全可复现;
+- `health`:两侧都有真实边 = `connected`;只有发布方 = `unconsumed`(缺订阅者/事件已废弃);
+  只有消费方 = `orphan_consumer`(外部上游或遗留死订阅)。**两侧都没有真实边的通道不进结果**,
+  数量写进 `hints`,不伪造状态;
+- `signature` 为 `unresolved_event` 表示这是链接阶段物化的占位通道(代码里有发布/订阅,
+  仓库里没有 AsyncAPI 定义);AsyncAPI 声明的通道保留 `publish`/`subscribe` 方向;
+- `edges` 每条都带发布处/订阅处的 `file:line`;跨语言(Kafka Rust ↔ TS、AMQP Python ↔ Go 等)
+  按归一化 topic 精确汇合,不做名字相似度猜测;
+- 没有任何事件来源时返回全 0 + 说明支持的来源(AsyncAPI JSON、Kafka、RabbitMQ、NATS、
+  Redis Pub/Sub、显式事件总线),不是错误;本工具同样不返回 `structuredContent`。
 
 ## 5. 错误示例
 

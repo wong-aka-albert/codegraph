@@ -259,11 +259,18 @@ impl ExtractorRegistry {
 pub const ENDPOINT_ID_PREFIX: &str = "endpoint:";
 /// 「数据库表」规范 ID 的前缀。
 pub const TABLE_ID_PREFIX: &str = "table:";
+/// 「异步事件通道」规范 ID 的前缀。
+pub const EVENT_ID_PREFIX: &str = "event:";
+
+/// 允许出现在 `<broker>` 段的协议家族(禁止带入 SDK 名)。
+pub const EVENT_BROKERS: [&str; 5] = ["kafka", "amqp", "nats", "redis", "bus"];
 
 /// 只有调用方、仓库里找不到端点定义时物化占位节点的 `signature`(契约漂移)。
 pub const UNRESOLVED_ENDPOINT_SIGNATURE: &str = "unresolved_endpoint";
 /// 只有读写方、仓库里找不到 DDL/ORM 定义时物化占位节点的 `signature`(隐式表)。
 pub const IMPLICIT_TABLE_SIGNATURE: &str = "implicit_table";
+/// 只有发布/订阅方、仓库里没有 AsyncAPI 定义时物化占位节点的 `signature`(未声明事件)。
+pub const UNRESOLVED_EVENT_SIGNATURE: &str = "unresolved_event";
 
 /// 路径参数归一后的占位段。
 const CANONICAL_PARAM_SEGMENT: &str = "{param}";
@@ -284,6 +291,8 @@ pub enum ArtifactFileKind {
     Prisma,
     /// OpenAPI/Swagger JSON(文件名在白名单内)。
     OpenApiJson,
+    /// AsyncAPI JSON(`asyncapi*.json` / `*.asyncapi.json`),事件通道的权威定义。
+    AsyncApiJson,
 }
 
 impl ArtifactFileKind {
@@ -294,6 +303,7 @@ impl ArtifactFileKind {
             Self::Sql => "sql",
             Self::Prisma => "prisma",
             Self::OpenApiJson => "openapi",
+            Self::AsyncApiJson => "asyncapi",
         }
     }
 
@@ -302,7 +312,8 @@ impl ArtifactFileKind {
     /// 白名单(大小写不敏感):
     /// - 扩展名 `.proto` / `.sql` / `.prisma`;
     /// - `.json` 且文件名是 `openapi.json`、`swagger.json`、`openapi.*.json`、
-    ///   `*.openapi.json`、`swagger.*.json`、`*.swagger.json` 之一。
+    ///   `*.openapi.json`、`swagger.*.json`、`*.swagger.json`、
+    ///   `asyncapi.json`、`asyncapi.*.json`、`*.asyncapi.json` 之一。
     ///
     /// 因此 `openapi.yaml`、`myopenapi.json`、`package-lock.json` 都不会被认领。
     pub fn from_path(path: &str) -> Option<Self> {
@@ -321,8 +332,22 @@ impl ArtifactFileKind {
         if is_openapi_file_name(&lower) {
             return Some(Self::OpenApiJson);
         }
+        if is_asyncapi_file_name(&lower) {
+            return Some(Self::AsyncApiJson);
+        }
         None
     }
+}
+
+/// AsyncAPI 文件名白名单(入参已转小写)。
+fn is_asyncapi_file_name(lower: &str) -> bool {
+    let Some(stem) = lower.strip_suffix(".json") else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    stem == "asyncapi" || stem.ends_with(".asyncapi") || stem.starts_with("asyncapi.")
 }
 
 /// OpenAPI/Swagger 文件名白名单(入参已转小写)。
@@ -651,9 +676,80 @@ pub fn table_label_from_id(id: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// 归一化 Broker 到协议家族:`rdkafka`/`kafkajs`/`KafkaTemplate` 都是 `kafka`。
+///
+/// `<broker>` 段只允许 [`EVENT_BROKERS`] 里的五个值:把 SDK 名写进 ID 会让
+/// 「Rust `rdkafka` 发、TS `kafkajs` 收」这类同一条消息永远汇合不到一起。
+pub fn canonical_event_broker(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().trim_matches('"').to_ascii_lowercase();
+    let family = match lower.as_str() {
+        "kafka" | "rdkafka" | "kafkajs" | "confluent" | "confluent_kafka" | "aiokafka"
+        | "sarama" | "kafka-go" | "kafkatemplate" | "kafkalistener" => "kafka",
+        "amqp" | "rabbitmq" | "rabbit" | "pika" | "amqplib" | "rabbitlistener" => "amqp",
+        "nats" | "nats.io" | "natsclient" => "nats",
+        "redis" | "redispubsub" | "redis-py" | "ioredis" => "redis",
+        "bus" | "eventbus" | "event_bus" | "inprocess" | "in_process" => "bus",
+        other => EVENT_BROKERS
+            .iter()
+            .copied()
+            .find(|known| *known == other)?,
+    };
+    EVENT_BROKERS.iter().copied().find(|known| *known == family)
+}
+
+/// 归一化事件 topic/exchange/channel 名。
+///
+/// 规则:去引号与首尾空白、转小写,只保留字母数字与 `.` `_` `-` `:`。
+/// 含 `${...}`/`format!`/`*`/`#` 等动态拼接或通配模式的一律返回 `None`——
+/// 宁可漏边,也不把「未知 channel」造成一个假通道把两端硬连起来。
+pub fn canonical_event_topic(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '`' || c == char::from(39))
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+    {
+        return None;
+    }
+    if lower.trim_matches(['.', '_', '-', ':']).is_empty() {
+        return None;
+    }
+    Some(lower)
+}
+
+/// 规范化事件通道 ID:`event:<broker>:<canonical_topic>`。
+pub fn event_channel_id(broker: &str, topic: &str) -> Option<String> {
+    let broker = canonical_event_broker(broker)?;
+    let topic = canonical_event_topic(topic)?;
+    Some(format!("{EVENT_ID_PREFIX}{broker}:{topic}"))
+}
+
+/// 由规范事件 ID 派生展示名:`event:kafka:order.created` → `kafka:order.created`。
+pub fn event_label_from_id(id: &str) -> Option<String> {
+    let rest = id.strip_prefix(EVENT_ID_PREFIX)?;
+    let (broker, topic) = rest.split_once(':')?;
+    if broker.is_empty() || topic.is_empty() {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// 由规范事件 ID 取 topic 段:`event:kafka:order.created` → `order.created`。
+pub fn event_topic_from_id(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix(EVENT_ID_PREFIX)?;
+    let (_broker, topic) = rest.split_once(':')?;
+    (!topic.is_empty()).then_some(topic)
+}
+
 /// 规范引用(完整 ID)对应的中间节点种类。
 ///
-/// `endpoint:...` → [`NodeKind::ApiEndpoint`];`table:...` → [`NodeKind::DbTable`]。
+/// `endpoint:...` → [`NodeKind::ApiEndpoint`];`table:...` → [`NodeKind::DbTable`];
+/// `event:...` → [`NodeKind::EventChannel`]。
 /// 链接阶段靠它识别"这个引用要跨语言按 ID 精确汇合"。
 pub fn canonical_ref_kind(name: &str) -> Option<NodeKind> {
     if name
@@ -668,6 +764,9 @@ pub fn canonical_ref_kind(name: &str) -> Option<NodeKind> {
     {
         return Some(NodeKind::DbTable);
     }
+    if event_label_from_id(name).is_some() {
+        return Some(NodeKind::EventChannel);
+    }
     None
 }
 
@@ -676,6 +775,7 @@ pub fn canonical_placeholder_signature(kind: NodeKind) -> Option<&'static str> {
     match kind {
         NodeKind::ApiEndpoint => Some(UNRESOLVED_ENDPOINT_SIGNATURE),
         NodeKind::DbTable => Some(IMPLICIT_TABLE_SIGNATURE),
+        NodeKind::EventChannel => Some(UNRESOLVED_EVENT_SIGNATURE),
         _ => None,
     }
 }
@@ -685,6 +785,7 @@ pub fn canonical_label(kind: NodeKind, id: &str) -> Option<String> {
     match kind {
         NodeKind::ApiEndpoint => endpoint_label_from_id(id),
         NodeKind::DbTable => table_label_from_id(id),
+        NodeKind::EventChannel => event_label_from_id(id),
         _ => None,
     }
 }
@@ -944,6 +1045,72 @@ mod tests {
         assert_eq!(table_label_from_id(&id).as_deref(), Some("users"));
         assert_eq!(canonical_ref_kind(&id), Some(NodeKind::DbTable));
         assert_eq!(table_label_from_id("table:"), None);
+    }
+
+    #[test]
+    fn event_ids_normalize_broker_family_and_topic() {
+        // SDK 名归一到协议家族:同一 topic 必须精确汇合。
+        for raw in ["rdkafka", "kafkajs", "KafkaTemplate", "kafka"] {
+            assert_eq!(canonical_event_broker(raw), Some("kafka"), "raw={raw}");
+        }
+        for raw in ["RabbitMQ", "pika", "amqp"] {
+            assert_eq!(canonical_event_broker(raw), Some("amqp"), "raw={raw}");
+        }
+        assert_eq!(canonical_event_broker("nats"), Some("nats"));
+        assert_eq!(canonical_event_broker("redis"), Some("redis"));
+        assert_eq!(canonical_event_broker("eventBus"), Some("bus"));
+        assert_eq!(canonical_event_broker("sqs"), None);
+
+        assert_eq!(
+            event_channel_id("kafka", "Order.Created").as_deref(),
+            Some("event:kafka:order.created")
+        );
+        assert_eq!(
+            event_channel_id("rabbitmq", "  \"order.created\"  ").as_deref(),
+            Some("event:amqp:order.created")
+        );
+        // 动态拼接与通配一律不猜。
+        for topic in ["", "  ", "${TOPIC}", "order.*", "orders.#", "prefix_{id}"] {
+            assert_eq!(event_channel_id("kafka", topic), None, "topic={topic}");
+        }
+
+        let id = "event:kafka:order.created";
+        assert_eq!(
+            event_label_from_id(id).as_deref(),
+            Some("kafka:order.created")
+        );
+        assert_eq!(event_topic_from_id(id), Some("order.created"));
+        assert_eq!(canonical_ref_kind(id), Some(NodeKind::EventChannel));
+        assert_eq!(
+            canonical_label(NodeKind::EventChannel, id).as_deref(),
+            Some("kafka:order.created")
+        );
+        assert_eq!(
+            canonical_placeholder_signature(NodeKind::EventChannel),
+            Some(UNRESOLVED_EVENT_SIGNATURE)
+        );
+        assert_eq!(event_label_from_id("event:kafka:"), None);
+        assert_eq!(event_topic_from_id("table:users"), None);
+    }
+
+    #[test]
+    fn asyncapi_file_names_are_recognized_by_whitelist() {
+        assert_eq!(
+            ArtifactFileKind::from_path("docs/asyncapi.json"),
+            Some(ArtifactFileKind::AsyncApiJson)
+        );
+        assert_eq!(
+            ArtifactFileKind::from_path("api/orders.asyncapi.json"),
+            Some(ArtifactFileKind::AsyncApiJson)
+        );
+        assert_eq!(
+            ArtifactFileKind::from_path("asyncapi.prod.json"),
+            Some(ArtifactFileKind::AsyncApiJson)
+        );
+        for path in ["asyncapi.yaml", "myasyncapi.json", "package-lock.json"] {
+            assert_eq!(ArtifactFileKind::from_path(path), None, "path={path}");
+        }
+        assert_eq!(ArtifactFileKind::AsyncApiJson.as_str(), "asyncapi");
     }
 
     #[test]

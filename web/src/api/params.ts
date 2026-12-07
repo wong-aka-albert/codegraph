@@ -5,6 +5,7 @@ import type {
   ContractParams,
   DataModelParams,
   DomainParams,
+  EventsParams,
   FlowParams,
   ReflexionParams,
   Relation,
@@ -16,6 +17,9 @@ export const CONTRACT_RELATIONS: Relation[] = ["calls_endpoint", "handled_by"];
 
 /** 数据模型图只消费表关系的三条边;同理显式传入。 */
 export const DATA_MODEL_RELATIONS: Relation[] = ["reads_table", "writes_table", "foreign_key"];
+
+/** 事件流只消费两条事件边;`publishes_event` 与 `subscribes_event` 必须成对。 */
+export const EVENT_RELATIONS: Relation[] = ["publishes_event", "subscribes_event"];
 
 export function archParams(recipe: ViewRecipe): ArchParams {
   return {
@@ -102,6 +106,20 @@ export function reflexionParams(recipe: ViewRecipe): ReflexionParams {
     scope: recipe.reflexionScope,
     violations_only: recipe.reflexionViolationsOnly,
     limit: 200,
+  };
+}
+
+/** 异步事件流参数:协议家族/健康态空数组表示「全部」,与 core `EventsOptions` 相同。 */
+export function eventsParams(recipe: ViewRecipe): EventsParams {
+  return {
+    hide_tests: recipe.eventsHideTests,
+    extracted_only: recipe.filters.extracted_only,
+    relations: [...EVENT_RELATIONS],
+    brokers: [...recipe.eventsBrokers] as EventsParams["brokers"],
+    health: [...recipe.eventsHealth] as EventsParams["health"],
+    scope: recipe.eventsScope,
+    topic_prefix: recipe.eventsTopicPrefix,
+    limit: recipe.eventsLimit,
   };
 }
 

@@ -54,6 +54,8 @@ impl Default for AuditOptions {
                 Relation::ReadsTable,
                 Relation::WritesTable,
                 Relation::ForeignKey,
+                Relation::PublishesEvent,
+                Relation::SubscribesEvent,
             ],
             max_edges: 0,
             line_window: 2,
@@ -327,8 +329,84 @@ fn locate(graph: &Graph, edge: &Edge, lines: &[String], line_window: u32) -> boo
     match dst.kind {
         NodeKind::ApiEndpoint => window().any(|text| endpoint_matches(dst, text)),
         NodeKind::DbTable => window().any(|text| table_matches(dst, text)),
-        _ => window().any(|text| text.contains(dst.label.as_str())),
+        // 事件通道:发布边 dst 是通道,订阅边 src 才是通道,两边要核对的都是 topic。
+        NodeKind::EventChannel => window().any(|text| event_matches(dst, text, lines)),
+        _ => {
+            if edge.relation == Relation::SubscribesEvent
+                && let Some(channel) = graph.node(&edge.src)
+                && channel.kind == NodeKind::EventChannel
+            {
+                return window().any(|text| event_matches(channel, text, lines));
+            }
+            window().any(|text| text.contains(dst.label.as_str()))
+        }
     }
+}
+
+/// 事件通道与源码行的保守匹配。
+///
+/// 调用行通常写 topic 字面量(`send("order.created")`),但同文件顶层常量会先被折叠
+/// 成字面量值(`const ORDER_TOPIC: &str = "order.created"` → `.send(ORDER_TOPIC)`),
+/// 此时调用行只剩常量名。核对口径因此是二选一:
+/// 1. 行内直接出现 topic;或
+/// 2. 行内某个标识符,在**同文件**里有一行同时写了该标识符与等值字面量。
+///
+/// 跨文件常量、函数参数、环境变量一律核不出来——那类边本来也不该被折叠物化。
+#[cfg(feature = "fs")]
+fn event_matches(channel: &Node, text: &str, lines: &[String]) -> bool {
+    let Some(topic) = crate::extract::event_topic_from_id(&channel.id) else {
+        return false;
+    };
+    if text.to_ascii_lowercase().contains(topic) {
+        return true;
+    }
+    identifiers(text).any(|identifier| {
+        lines.iter().any(|declaration| {
+            contains_word(declaration, identifier)
+                && quoted_literals(declaration).any(|literal| literal.eq_ignore_ascii_case(topic))
+        })
+    })
+}
+
+/// 源码行里的标识符(≥3 字符且含字母,过滤掉数字与单字符噪声)。
+#[cfg(feature = "fs")]
+fn identifiers(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| word.len() >= 3 && word.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+/// 整词匹配:前后不能紧邻标识符字符,避免 `ORDER_TOPIC` 命中 `XORDER_TOPIC`。
+#[cfg(feature = "fs")]
+fn contains_word(text: &str, word: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(offset) = text[start..].find(word) {
+        let at = start + offset;
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        let boundary = |c: Option<char>| c.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if boundary(before) && boundary(after) {
+            return true;
+        }
+        start = at + word.len();
+    }
+    false
+}
+
+/// 行内所有字符串字面量的内容(引号不配对时丢弃尾部)。
+#[cfg(feature = "fs")]
+fn quoted_literals(text: &str) -> impl Iterator<Item = &str> {
+    let mut literals = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find(['"', '\'', '`']) {
+        let quote = rest.as_bytes()[open] as char;
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(quote) else {
+            break;
+        };
+        literals.push(&after[..close]);
+        rest = &after[close + 1..];
+    }
+    literals.into_iter()
 }
 
 /// 端点节点与源码行的保守匹配。

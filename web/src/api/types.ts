@@ -47,7 +47,8 @@ export type ViewKind =
   | "domain"
   | "contracts"
   | "data_model"
-  | "reflexion";
+  | "reflexion"
+  | "events";
 export type ContextSide = "inbound" | "focus" | "outbound";
 
 export interface GraphNode {
@@ -757,6 +758,80 @@ export interface ArchDraft {
   format: "toml";
 }
 
+export type EventBroker = "kafka" | "amqp" | "nats" | "redis" | "bus";
+export type EventChannelHealth = "connected" | "unconsumed" | "orphan_consumer";
+export type EventSide = "publisher" | "consumer";
+
+export interface EventsParams extends ViewFilters {
+  brokers: EventBroker[];
+  health: EventChannelHealth[];
+  scope: string | null;
+  topic_prefix: string | null;
+  limit: number;
+}
+
+export interface EventSummary {
+  total_channels: number;
+  connected_count: number;
+  unconsumed_count: number;
+  orphan_consumer_count: number;
+  publisher_count: number;
+  consumer_count: number;
+}
+
+export interface EventChannelCard {
+  id: string;
+  broker: EventBroker;
+  topic: string;
+  label: string;
+  health: EventChannelHealth;
+  file: string;
+  line: number;
+  signature?: string;
+  publisher_count: number;
+  consumer_count: number;
+}
+
+export interface EventContainer {
+  id: string;
+  label: string;
+  path: string;
+  channel_count: number;
+  party_count: number;
+}
+
+export interface EventPartyNode {
+  side: EventSide;
+  container_id: string;
+  id: string;
+  label: string;
+  kind: string;
+  file: string;
+  line: number;
+}
+
+export interface EventEdge {
+  src: string;
+  dst: string;
+  relation: "publishes_event" | "subscribes_event";
+  confidence: Confidence;
+  file?: string;
+  line: number;
+}
+
+/** Rust `EventsView` 的完整投影（视图 11）。 */
+export interface EventsView {
+  summary: EventSummary;
+  publisher_groups: EventContainer[];
+  consumer_groups: EventContainer[];
+  channels: EventChannelCard[];
+  parties: EventPartyNode[];
+  edges: EventEdge[];
+  truncated: boolean;
+  total_count: number;
+  hints: string[];
+}
+
 export interface Coverage {
   files: number;
   extracted: number;
@@ -870,6 +945,8 @@ export interface DataClient {
   reflexion(params: ReflexionParams): Promise<ReflexionResponse>;
   /** `codegraph.arch.toml` 草案（只读，不写磁盘）。 */
   archDraft(params: ClusterParams): Promise<ArchDraft>;
+  /** 异步事件流：发布方 → 通道 → 消费方三段投影；HTTP 与 WASM 同口径。 */
+  events(params: EventsParams): Promise<EventsView>;
   audit(): Promise<AuditOverlay>;
   impact(targets: string[], depth: number, limit: number): Promise<ImpactOverlay>;
   gitDiff(): Promise<GitDiff>;

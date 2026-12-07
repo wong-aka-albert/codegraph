@@ -1127,3 +1127,77 @@ kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5
   padding: 1px 5px; border: 1px solid var(--sem-external); border-radius: 4px;
   color: var(--sem-external); font-size: 10px; font-weight: 600;
 }
+
+/* ---------- 视图 11：异步事件流 ---------- */
+.events-view { height: 100%; display: flex; flex-direction: column; }
+.events-toolbar { flex-wrap: wrap; gap: 6px; row-gap: 4px; white-space: nowrap; }
+.events-toolbar > * { flex: none; }
+.events-toolbar .business-focus { flex: 1 1 auto; min-width: 120px; overflow: hidden; }
+.contract-summary .unconsumed { color: var(--sem-risk); }
+.contract-summary .orphan { color: var(--text-muted); }
+.events-legend .publishes { color: var(--sem-fn); }
+.events-legend .subscribes { color: var(--sem-trait); }
+.events-canvas { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
+.events-canvas > .view-message { margin: auto; }
+.events-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; max-width: 720px; text-align: center; }
+.events-empty strong { color: var(--text-primary); font-size: 13px; }
+.events-empty span { color: var(--text-secondary); font-size: 11.5px; line-height: 1.6; }
+.events-empty .muted { color: var(--text-muted); }
+
+.event-container {
+  width: 100%; height: 100%; border: 1px solid var(--border-subtle); border-radius: 12px;
+  background: var(--bg-container); overflow: hidden;
+}
+.event-container.publisher { border-left: 3px solid var(--sem-fn); }
+.event-container.consumer { border-right: 3px solid var(--sem-trait); }
+.event-container.bus { border-color: var(--accent); }
+.event-container-head {
+  display: flex; align-items: baseline; gap: 6px; padding: 7px 12px;
+  border-bottom: 1px solid var(--border-subtle); color: var(--text-muted);
+  font-size: 10px; font-weight: 700; letter-spacing: .05em;
+}
+.event-container-head strong {
+  color: var(--text-primary); font-size: 11.5px; font-weight: 600; letter-spacing: 0;
+  max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.event-container-head .tabular { margin-left: auto; font-weight: 400; letter-spacing: 0; }
+
+.event-party-card {
+  position: relative; width: 100%; height: 100%; display: flex; flex-direction: column; gap: 2px;
+  padding: 7px 10px; border: 1px solid var(--border-subtle); border-left-width: 3px;
+  border-radius: 6px; background: var(--bg-card); box-shadow: var(--card-shadow);
+  color: var(--text-primary); overflow: hidden;
+}
+.event-party-card.publisher { border-left-color: var(--sem-fn); }
+.event-party-card.consumer { border-left-color: var(--sem-trait); }
+.event-party-card.selected { border-color: var(--accent); }
+
+.event-channel-card {
+  position: relative; width: 100%; height: 100%; display: flex; flex-direction: column; gap: 3px;
+  padding: 8px 11px; border: 1px solid var(--border-subtle); border-left-width: 4px;
+  border-radius: 8px; background: var(--bg-card); box-shadow: var(--card-shadow);
+  color: var(--text-primary); overflow: hidden;
+}
+.event-channel-card.health-connected { border-left-color: var(--sem-trait); }
+.event-channel-card.health-unconsumed { border-left-color: var(--sem-risk); }
+.event-channel-card.health-orphan_consumer { border-left-color: var(--sem-external); }
+.event-channel-card.selected { border-color: var(--accent); }
+.event-broker { color: var(--accent); font-weight: 700; }
+.event-health { padding: 0 4px; border-radius: 3px; font-weight: 600; }
+.event-health.health-connected { color: var(--sem-trait); }
+.event-health.health-unconsumed { color: var(--sem-risk); }
+.event-health.health-orphan_consumer { color: var(--sem-external); }
+.event-channel-metrics { display: flex; gap: 8px; color: var(--text-secondary); font-size: 10.5px; }
+.event-channel-metrics .muted { color: var(--text-muted); }
+.event-channel-card .data-expand { margin-top: auto; align-self: flex-start; }
+
+.event-edge-publishes_event .elk-edge-label { color: var(--sem-fn); }
+.event-edge-subscribes_event .elk-edge-label { color: var(--sem-trait); }
+
+@media (max-width: 1180px) {
+  .events-legend > span:nth-child(3) { display: none; }
+}
+@media (max-width: 980px) {
+  .events-toolbar .business-focus strong { display: none; }
+  .events-toolbar .contract-summary { display: none; }
+}

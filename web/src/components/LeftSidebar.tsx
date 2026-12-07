@@ -10,6 +10,13 @@ import {
   healthOfFilter,
   toggleProtocol,
 } from "../views/contractsShared";
+import {
+  BROKER_LABELS,
+  EVENT_BROKER_PILLS,
+  EVENT_HEALTH_PILLS,
+  HEALTH_LABELS,
+  toggleEventValue,
+} from "../views/eventsShared";
 
 /** 跨边界关系的点名说明：按钮只放关系名，悬停给出人话。 */
 const RELATION_HINTS: Partial<Record<Relation, string>> = {
@@ -45,7 +52,8 @@ export function LeftSidebar(props: Props) {
     || props.recipe.view === "domain"
     || props.recipe.view === "contracts"
     || props.recipe.view === "data_model"
-    || props.recipe.view === "reflexion";
+    || props.recipe.view === "reflexion"
+    || props.recipe.view === "events";
   const groupPaths = nodes.filter((node) => node.kind === "group").map((node) => node.path);
   const roots = nodes.filter((node) => !node.parent);
   const childrenOf = (id: string) => nodes.filter((node) => node.parent === id);
@@ -355,6 +363,67 @@ export function LeftSidebar(props: Props) {
               <p className="sidebar-hint">
                 规则来自工作区根的 codegraph.arch.toml；缺失时画布给出 `codegraph arch init` 提示。
               </p>
+            </>
+          )}
+        </div>
+      )}
+      {props.recipe.view === "events" && (
+        <div className="filter-section business-controls">
+          <div className="section-title">事件流筛选</div>
+          {props.businessEmpty ? (
+            <p className="sidebar-hint">
+              当前工作区没有扫到异步事件；筛选在有事件通道后生效。
+            </p>
+          ) : (
+            <>
+              <div className="relation-filter" title="协议家族：只认这五类，SDK 名不参与 ID">
+                <span className="relation-label">协议</span>
+                {EVENT_BROKER_PILLS.map((broker) => (
+                  <button
+                    key={broker}
+                    className={props.recipe.eventsBrokers.includes(broker) ? "selected" : ""}
+                    onClick={() => props.onRecipe({
+                      ...props.recipe,
+                      eventsBrokers: toggleEventValue(props.recipe.eventsBrokers, broker),
+                    })}
+                  >{BROKER_LABELS[broker]}</button>
+                ))}
+              </div>
+              <div className="relation-filter" title="健康态：只看有发布方/有消费方的通道">
+                <span className="relation-label">健康</span>
+                {EVENT_HEALTH_PILLS.map((health) => (
+                  <button
+                    key={health}
+                    className={props.recipe.eventsHealth.includes(health) ? "selected" : ""}
+                    onClick={() => props.onRecipe({
+                      ...props.recipe,
+                      eventsHealth: toggleEventValue(props.recipe.eventsHealth, health),
+                    })}
+                  >{HEALTH_LABELS[health]}</button>
+                ))}
+              </div>
+              <TextFilter
+                label="topic 前缀"
+                value={props.recipe.eventsTopicPrefix}
+                placeholder="如 order."
+                clearable
+                onCommit={(prefix) => props.onRecipe({ ...props.recipe, eventsTopicPrefix: prefix })}
+              />
+              <TextFilter
+                label="作用域"
+                value={props.recipe.eventsScope}
+                placeholder="如 crates/orders"
+                clearable
+                onCommit={(scope) => props.onRecipe({ ...props.recipe, eventsScope: scope })}
+              />
+              <NumberFilter
+                label="通道上限"
+                value={props.recipe.eventsLimit}
+                min={10}
+                max={200}
+                onCommit={(limit) => props.onRecipe({ ...props.recipe, eventsLimit: limit })}
+              />
+              <p className="sidebar-hint">画布顶部只保留汇总、「展开执行流 →」与全局重置。</p>
             </>
           )}
         </div>

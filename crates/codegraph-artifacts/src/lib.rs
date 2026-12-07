@@ -35,6 +35,7 @@ mod builder;
 mod clients;
 mod data;
 mod embedded;
+mod events;
 mod mask;
 mod mcp;
 mod methods;
@@ -58,6 +59,7 @@ use codegraph_core::{
 };
 
 pub use data::DataExtractor;
+pub use events::EventExtractor;
 
 /// 2A 契约提取器。
 ///
@@ -88,7 +90,9 @@ impl ArtifactExtractor for ContractExtractor {
         match ArtifactFileKind::from_path(path)? {
             ArtifactFileKind::Proto => Some(ArtifactFileKind::Proto),
             ArtifactFileKind::OpenApiJson => Some(ArtifactFileKind::OpenApiJson),
-            ArtifactFileKind::Sql | ArtifactFileKind::Prisma => None,
+            ArtifactFileKind::Sql | ArtifactFileKind::Prisma | ArtifactFileKind::AsyncApiJson => {
+                None
+            }
         }
     }
 
@@ -96,9 +100,11 @@ impl ArtifactExtractor for ContractExtractor {
         match ArtifactFileKind::from_path(path) {
             Some(ArtifactFileKind::Proto) => Ok(proto::extract(path, source)),
             Some(ArtifactFileKind::OpenApiJson) => openapi::extract(path, source),
-            Some(ArtifactFileKind::Sql | ArtifactFileKind::Prisma) => Err(
-                CodeGraphError::Unsupported(format!("{path}: 2A 契约提取器不处理 SQL/Prisma")),
-            ),
+            Some(
+                ArtifactFileKind::Sql | ArtifactFileKind::Prisma | ArtifactFileKind::AsyncApiJson,
+            ) => Err(CodeGraphError::Unsupported(format!(
+                "{path}: 契约提取器不处理 SQL/Prisma/AsyncAPI"
+            ))),
             None => Err(CodeGraphError::Unsupported(format!(
                 "{path}: 不是契约制品文件"
             ))),
@@ -125,14 +131,15 @@ impl ArtifactExtractor for ContractExtractor {
     }
 }
 
-/// CLI 与 MCP 共用的制品提取器集合(`contracts` + `data`)。
+/// CLI 与 MCP 共用的制品提取器集合(`contracts` + `data` + `events`)。
 ///
 /// 两处宿主只应调用本函数,不要各自注册:注册名一旦分叉,增量缓存口径就会不一致。
-/// 注册集合(名字)进清单 `extractor` 字段,新增 `data` 会让旧缓存自然全量重建。
+/// 注册集合(名字)进清单 `extractor` 字段,新增 `data`/`events` 会让旧缓存自然全量重建。
 pub fn registry() -> ArtifactRegistry {
     let mut registry = ArtifactRegistry::new();
     registry.register(Box::new(ContractExtractor::new()));
     registry.register(Box::new(DataExtractor::new()));
+    registry.register(Box::new(EventExtractor::new()));
     registry
 }
 

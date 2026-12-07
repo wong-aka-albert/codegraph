@@ -25,7 +25,7 @@ export interface ViewCategoryMeta {
 
 export const VIEW_CATEGORIES: readonly ViewCategoryMeta[] = [
   { id: "structure", label: "模块结构", views: ["architecture", "dsm", "treemap", "reflexion"] },
-  { id: "flow", label: "调用流转", views: ["flow", "butterfly", "path"] },
+  { id: "flow", label: "调用流转", views: ["flow", "butterfly", "path", "events"] },
   { id: "domain", label: "领域与契约", views: ["domain", "contracts", "data_model"] },
 ];
 
@@ -34,6 +34,7 @@ export const VIEW_LABELS: Record<ViewKind, string> = {
   dsm: "DSM",
   treemap: "Treemap",
   reflexion: "域聚类与反射",
+  events: "异步事件流",
   flow: "执行流",
   butterfly: "蝴蝶流",
   path: "路径追踪",
@@ -48,6 +49,7 @@ export const VIEW_DESCRIPTIONS: Record<ViewKind, string> = {
   dsm: "模块 × 模块依赖矩阵与环路",
   treemap: "按代码体积铺排并着色依赖",
   reflexion: "确定性业务域聚类与 arch.toml 四态校验",
+  events: "发布方 → 事件通道 → 消费方的异步消息链路",
   flow: "从业务入口展开的有序调用",
   butterfly: "选中符号的上下游调用扇面",
   path: "两个符号之间的最短依赖链",
@@ -79,6 +81,7 @@ export function categoryOfView(view: ViewKind): ViewCategory {
     case "flow":
     case "butterfly":
     case "path":
+    case "events":
       return "flow";
     case "domain":
     case "contracts":

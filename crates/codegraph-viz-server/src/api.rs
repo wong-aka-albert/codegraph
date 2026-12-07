@@ -9,13 +9,13 @@ use codegraph_core::{
     ARCH_SPEC_FILE, ArchInitOptions, ArchOptions, ButterflyOptions, ClusterOptions, ContractHealth,
     ContractOptions, ContractProtocol, DEFAULT_CONTRACT_LIMIT, DEFAULT_DATA_LIMIT,
     DEFAULT_ERD_HOPS, DEFAULT_MODULE_FILES, DEFAULT_REFLEXION_LIMIT, DEFAULT_UNMAPPED_LIMIT,
-    DataModelOptions, DataViewMode, DomainOptions, DsmGranularity, DsmOptions, FilterOptions,
-    FlowLaneGranularity, FlowOptions, IndexStatus, NodeKind, QueryOptions, ReflexionOptions,
-    Relation, SymbolQuery, TreemapOptions, arch_init_draft, architecture_view, audit_overlay,
-    butterfly_view, cluster_view, contracts_view, contributing_links_for_endpoints,
-    data_model_view, detect_stale, display_path, domain_model_view, dsm_view, entry_flow_view,
-    find_arch_spec, impact_overlay, load_arch_spec, reflexion_view, resolve_target, search,
-    trace_paths, treemap_view,
+    DataModelOptions, DataViewMode, DomainOptions, DsmGranularity, DsmOptions, EventBroker,
+    EventChannelHealth, EventsOptions, FilterOptions, FlowLaneGranularity, FlowOptions,
+    IndexStatus, NodeKind, QueryOptions, ReflexionOptions, Relation, SymbolQuery, TreemapOptions,
+    arch_init_draft, architecture_view, audit_overlay, butterfly_view, cluster_view,
+    contracts_view, contributing_links_for_endpoints, data_model_view, detect_stale, display_path,
+    domain_model_view, dsm_view, entry_flow_view, events_view, find_arch_spec, impact_overlay,
+    load_arch_spec, reflexion_view, resolve_target, search, trace_paths, treemap_view,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -488,6 +488,29 @@ impl Bridge {
                     }),
                 ))
             }
+            ("GET", "/api/view/events") => {
+                let defaults = EventsOptions::default();
+                let view = events_view(
+                    &self.graph,
+                    &EventsOptions {
+                        filters: filters(&query, defaults.filters),
+                        brokers: event_brokers(&query)?,
+                        health: event_health(&query)?,
+                        scope: query
+                            .get("scope")
+                            .map(str::trim)
+                            .filter(|scope| !scope.is_empty())
+                            .map(str::to_string),
+                        topic_prefix: query
+                            .get("topic_prefix")
+                            .map(str::trim)
+                            .filter(|prefix| !prefix.is_empty())
+                            .map(str::to_string),
+                        limit: query.usize("limit", defaults.limit)?,
+                    },
+                );
+                Ok(ApiResponse::json(200, view))
+            }
             ("GET", "/api/overlay/audit") => Ok(ApiResponse::json(
                 200,
                 audit_overlay(&self.graph, &self.graph_file, &self.manifest),
@@ -675,6 +698,55 @@ impl Bridge {
             .map_err(|error| ApiError::new(500, format!("静态资源读取失败: {error}")))?;
         Ok(ApiResponse::bytes(200, mime(&canonical).to_string(), body))
     }
+}
+
+/// `brokers=kafka,bus` → 协议家族过滤;缺省为空(全部),未知值直接 400。
+fn event_brokers(query: &Query) -> Result<Vec<EventBroker>, ApiError> {
+    let Some(raw) = query.get("brokers") else {
+        return Ok(Vec::new());
+    };
+    let mut brokers = Vec::new();
+    for token in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        let broker = EventBroker::from_token(&token.to_ascii_lowercase())
+            .ok_or_else(|| ApiError::new(400, "brokers 仅支持 kafka/amqp/nats/redis/bus"))?;
+        brokers.push(broker);
+    }
+    brokers.sort();
+    brokers.dedup();
+    Ok(brokers)
+}
+
+/// `health=connected,unconsumed` → 事件通道健康态过滤;未知值直接 400。
+fn event_health(query: &Query) -> Result<Vec<EventChannelHealth>, ApiError> {
+    let Some(raw) = query.get("health") else {
+        return Ok(Vec::new());
+    };
+    let mut health = Vec::new();
+    for token in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        let state = match token.to_ascii_lowercase().as_str() {
+            "connected" => EventChannelHealth::Connected,
+            "unconsumed" => EventChannelHealth::Unconsumed,
+            "orphan_consumer" => EventChannelHealth::OrphanConsumer,
+            _ => {
+                return Err(ApiError::new(
+                    400,
+                    "health 仅支持 connected/unconsumed/orphan_consumer",
+                ));
+            }
+        };
+        health.push(state);
+    }
+    health.sort();
+    health.dedup();
+    Ok(health)
 }
 
 fn filters(query: &Query, mut defaults: FilterOptions) -> FilterOptions {
@@ -1018,6 +1090,8 @@ mod tests {
             ("GET", "/api/view/cluster?resolution=1", ""),
             ("GET", "/api/view/reflexion", ""),
             ("GET", "/api/arch/draft?resolution=1&min_cluster_size=2", ""),
+            // 追加在末尾:下标断言与顺序绑定,新端点不许挤动已有响应。
+            ("GET", "/api/view/events?limit=10", ""),
         ];
         let mut responses = Vec::new();
         for (method, path, body) in requests {
@@ -1613,6 +1687,146 @@ mod tests {
         let manifest = IndexManifest::new(&root, "rust");
         let bridge = Bridge::from_parts(graph_file, manifest, None).unwrap();
         (dir, bridge)
+    }
+
+    #[test]
+    fn events_api_serves_three_column_projection_and_filters() {
+        let dir = TempDir::new().unwrap();
+        let mut graph = Graph::new();
+        for (kind, id, file, line) in [
+            (
+                NodeKind::Function,
+                "crates/a/src/publish.rs::send_order",
+                "crates/a/src/publish.rs",
+                10,
+            ),
+            (
+                NodeKind::Function,
+                "crates/b/src/consume.rs::handle_order",
+                "crates/b/src/consume.rs",
+                20,
+            ),
+            (
+                NodeKind::Function,
+                "crates/c/src/consume.rs::on_cancel",
+                "crates/c/src/consume.rs",
+                30,
+            ),
+            (
+                NodeKind::EventChannel,
+                "event:kafka:order.created",
+                "docs/asyncapi.json",
+                4,
+            ),
+            (
+                NodeKind::EventChannel,
+                "event:kafka:order.cancelled",
+                "crates/c/src/consume.rs",
+                28,
+            ),
+        ] {
+            let mut node = Node {
+                id: id.into(),
+                label: if kind == NodeKind::EventChannel {
+                    "kafka:order.created".into()
+                } else {
+                    id.rsplit("::").next().unwrap_or(id).to_string()
+                },
+                kind,
+                file: file.into(),
+                line,
+                end_line: line,
+                signature: None,
+                language: None,
+            };
+            if kind == NodeKind::EventChannel {
+                node.label = id.strip_prefix("event:").unwrap_or(id).to_string();
+            }
+            graph.add_node(node);
+        }
+        for (src, dst, relation, file, line) in [
+            (
+                "crates/a/src/publish.rs::send_order",
+                "event:kafka:order.created",
+                Relation::PublishesEvent,
+                "crates/a/src/publish.rs",
+                12,
+            ),
+            (
+                "event:kafka:order.created",
+                "crates/b/src/consume.rs::handle_order",
+                Relation::SubscribesEvent,
+                "crates/b/src/consume.rs",
+                22,
+            ),
+            (
+                "event:kafka:order.cancelled",
+                "crates/c/src/consume.rs::on_cancel",
+                Relation::SubscribesEvent,
+                "crates/c/src/consume.rs",
+                32,
+            ),
+        ] {
+            graph.add_edge(Edge {
+                src: src.into(),
+                dst: dst.into(),
+                relation,
+                confidence: Confidence::Extracted,
+                file: Some(file.into()),
+                line,
+            });
+        }
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let graph_file = GraphFile::from_parts(&graph, &display_path(&root), Vec::new());
+        let manifest = IndexManifest::new(&root, "rust");
+        let bridge = Bridge::from_parts(graph_file, manifest, None).unwrap();
+        let server = bridge.spawn(0).unwrap();
+        let address = server.local_addr();
+
+        let (status, all) = request(address, "GET", "/api/view/events", "");
+        assert_eq!(status, 200, "{all}");
+        assert_eq!(all["summary"]["total_channels"], 2);
+        assert_eq!(all["summary"]["connected_count"], 1);
+        assert_eq!(all["summary"]["orphan_consumer_count"], 1);
+        assert_eq!(all["publisher_groups"].as_array().map(Vec::len), Some(1));
+        assert_eq!(all["consumer_groups"].as_array().map(Vec::len), Some(2));
+        // 通道按 broker → topic 排序:order.cancelled 在 order.created 之前。
+        assert_eq!(all["channels"][0]["id"], "event:kafka:order.cancelled");
+        assert_eq!(all["channels"][0]["health"], "orphan_consumer");
+        assert_eq!(all["channels"][1]["id"], "event:kafka:order.created");
+        assert_eq!(all["channels"][1]["health"], "connected");
+
+        let (status, filtered) = request(address, "GET", "/api/view/events?brokers=bus", "");
+        assert_eq!(status, 200);
+        assert_eq!(filtered["total_count"], 0);
+        assert!(
+            filtered["hints"][0]
+                .as_str()
+                .is_some_and(|hint| !hint.is_empty())
+        );
+
+        let (status, health) = request(
+            address,
+            "GET",
+            "/api/view/events?health=orphan_consumer",
+            "",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(health["total_count"], 1);
+        assert_eq!(health["channels"][0]["id"], "event:kafka:order.cancelled");
+
+        let (status, scoped) = request(address, "GET", "/api/view/events?scope=crates/b", "");
+        assert_eq!(status, 200);
+        assert_eq!(scoped["total_count"], 1);
+
+        for path in [
+            "/api/view/events?brokers=sqs",
+            "/api/view/events?health=broken",
+            "/api/view/events?limit=abc",
+        ] {
+            let (status, value) = request(address, "GET", path, "");
+            assert_eq!(status, 400, "{path}: {value}");
+        }
     }
 
     #[test]

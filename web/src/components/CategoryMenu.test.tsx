@@ -42,10 +42,11 @@ describe("大类锚定浮层", () => {
   it("当前子视图标为选中，其余条目仍是单 Tab 停留的 roving 焦点", () => {
     const html = markup("flow", "butterfly");
     const items = html.split('role="menuitemradio"').slice(1);
-    expect(items).toHaveLength(3);
-    expect(items.map((item) => item.includes('aria-checked="true"'))).toEqual([false, true, false]);
+    // 调用流转在第三阶段扩到 4 个子视图（新增 events）。
+    expect(items).toHaveLength(4);
+    expect(items.map((item) => item.includes('aria-checked="true"'))).toEqual([false, true, false, false]);
     expect((html.match(/tabindex="0"/g) ?? []).length).toBe(1);
-    expect((html.match(/tabindex="-1"/g) ?? []).length).toBe(2);
+    expect((html.match(/tabindex="-1"/g) ?? []).length).toBe(3);
     expect(items[1]).toContain("nav-menu-check");
   });
 

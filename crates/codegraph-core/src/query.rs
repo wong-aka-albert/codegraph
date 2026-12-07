@@ -392,6 +392,8 @@ pub const DEFAULT_IMPACT_RELATIONS: &[Relation] = &[
     Relation::ReadsTable,
     Relation::WritesTable,
     Relation::ForeignKey,
+    Relation::PublishesEvent,
+    Relation::SubscribesEvent,
 ];
 
 /// 符号检索:精确名 > 前缀 > 子串 > 多词命中 > 路径/签名命中。
@@ -2173,6 +2175,89 @@ mod tests {
         assert!(
             table_files.contains(&"src/repo.rs"),
             "改表必须波及读写方: {table_files:?}"
+        );
+    }
+
+    #[test]
+    fn event_relations_penetrate_impact_and_trace_across_languages() {
+        let mut graph = Graph::new();
+        graph.add_node(node(
+            "src/publish.rs::send",
+            "send",
+            NodeKind::Function,
+            "src/publish.rs",
+            10,
+        ));
+        graph.add_node(node(
+            "web/consume.ts::handle",
+            "handle",
+            NodeKind::Function,
+            "web/consume.ts",
+            20,
+        ));
+        graph.add_node(Node {
+            id: "event:kafka:order.created".into(),
+            label: "kafka:order.created".into(),
+            kind: NodeKind::EventChannel,
+            file: "docs/asyncapi.json".into(),
+            line: 4,
+            end_line: 4,
+            signature: Some("publish".into()),
+            language: None,
+        });
+        graph.add_edge(edge(
+            "src/publish.rs::send",
+            "event:kafka:order.created",
+            Relation::PublishesEvent,
+            12,
+        ));
+        graph.add_edge(edge(
+            "event:kafka:order.created",
+            "web/consume.ts::handle",
+            Relation::SubscribesEvent,
+            22,
+        ));
+
+        // 反向波及:改消费者 → 沿订阅边回到通道 → 再沿发布边回到发布方。
+        let impact = impact_many(
+            &graph,
+            &["web/consume.ts::handle".to_string()],
+            DEFAULT_IMPACT_RELATIONS,
+            &QueryOptions {
+                depth: 3,
+                limit: 20,
+                ..QueryOptions::default()
+            },
+        );
+        let files: Vec<&str> = impact.files.iter().map(|file| file.file.as_str()).collect();
+        assert!(files.contains(&"src/publish.rs"), "{impact:#?}");
+        assert!(
+            impact
+                .sites
+                .iter()
+                .any(|site| site.id == "src/publish.rs::send")
+        );
+
+        // 正向路径:发布方 → 通道 → 跨语言消费者。
+        let paths = trace_paths(
+            &graph,
+            &"src/publish.rs::send".to_string(),
+            &"web/consume.ts::handle".to_string(),
+            DEFAULT_IMPACT_RELATIONS,
+            &QueryOptions {
+                depth: 3,
+                limit: 10,
+                ..QueryOptions::default()
+            },
+        );
+        assert!(paths.reachable, "{paths:#?}");
+        assert!(
+            paths
+                .paths
+                .iter()
+                .flatten()
+                .any(|id| id == "event:kafka:order.created"),
+            "{paths:#?}"
         );
     }
 }

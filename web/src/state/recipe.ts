@@ -77,6 +77,18 @@ export interface ViewRecipe {
   reflexionViolationsOnly: boolean;
   /** 逻辑反射作用域（模块 ID 或文件路径前缀）。 */
   reflexionScope: string | null;
+  /** 事件流协议家族筛选；空数组表示全部。 */
+  eventsBrokers: Array<"kafka" | "amqp" | "nats" | "redis" | "bus">;
+  /** 事件通道健康态筛选；空数组表示全部。 */
+  eventsHealth: Array<"connected" | "unconsumed" | "orphan_consumer">;
+  /** 事件流作用域（发布方/消费方/通道定义位置前缀）。 */
+  eventsScope: string | null;
+  /** 事件 topic 前缀。 */
+  eventsTopicPrefix: string | null;
+  /** 通道预算（10..=200）。 */
+  eventsLimit: number;
+  /** 事件流独立隐藏测试开关；与 core `EventsOptions` 默认一致为 true。 */
+  eventsHideTests: boolean;
 }
 
 /** 源码直连关系：导入/调用/引用等，来自 AST 抽取。 */
@@ -187,6 +199,12 @@ export function defaultRecipe(): ViewRecipe {
     clusterMinSize: 2,
     reflexionViolationsOnly: false,
     reflexionScope: null,
+    eventsBrokers: [],
+    eventsHealth: [],
+    eventsScope: null,
+    eventsTopicPrefix: null,
+    eventsLimit: 100,
+    eventsHideTests: true,
   };
 }
 
@@ -222,5 +240,10 @@ export function normalizeRecipe(recipe: ViewRecipe): ViewRecipe {
     clusterResolution: Math.max(0.4, Math.min(2.5, Number.isFinite(recipe.clusterResolution) ? recipe.clusterResolution : 1)),
     clusterMinSize: Math.max(1, Math.min(1000, Math.round(recipe.clusterMinSize))),
     reflexionScope: recipe.reflexionScope?.trim() || null,
+    eventsBrokers: uniqueSorted(recipe.eventsBrokers),
+    eventsHealth: uniqueSorted(recipe.eventsHealth),
+    eventsScope: recipe.eventsScope?.trim() || null,
+    eventsTopicPrefix: recipe.eventsTopicPrefix?.trim() || null,
+    eventsLimit: Math.max(10, Math.min(200, Math.round(recipe.eventsLimit))),
   };
 }

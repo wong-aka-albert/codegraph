@@ -47,12 +47,14 @@ impl ArtifactExtractor for DataExtractor {
         Self::NAME
     }
 
-    /// 只认领 `.sql` 与 `.prisma`;`.proto`/OpenAPI 仍归契约提取器。
+    /// 只认领 `.sql` 与 `.prisma`;`.proto`/OpenAPI/AsyncAPI 归契约与事件提取器。
     fn detect_artifact(&self, path: &str) -> Option<ArtifactFileKind> {
         match ArtifactFileKind::from_path(path)? {
             ArtifactFileKind::Sql => Some(ArtifactFileKind::Sql),
             ArtifactFileKind::Prisma => Some(ArtifactFileKind::Prisma),
-            ArtifactFileKind::Proto | ArtifactFileKind::OpenApiJson => None,
+            ArtifactFileKind::Proto
+            | ArtifactFileKind::OpenApiJson
+            | ArtifactFileKind::AsyncApiJson => None,
         }
     }
 
@@ -60,9 +62,13 @@ impl ArtifactExtractor for DataExtractor {
         match ArtifactFileKind::from_path(path) {
             Some(ArtifactFileKind::Sql) => extract_sql(path, source),
             Some(ArtifactFileKind::Prisma) => Ok(orm::extract_prisma(path, source)),
-            Some(ArtifactFileKind::Proto | ArtifactFileKind::OpenApiJson) => Err(
-                CodeGraphError::Unsupported(format!("{path}: 数据提取器不处理契约制品")),
-            ),
+            Some(
+                ArtifactFileKind::Proto
+                | ArtifactFileKind::OpenApiJson
+                | ArtifactFileKind::AsyncApiJson,
+            ) => Err(CodeGraphError::Unsupported(format!(
+                "{path}: 数据提取器不处理契约制品"
+            ))),
             None => Err(CodeGraphError::Unsupported(format!(
                 "{path}: 不是数据制品文件"
             ))),

@@ -35,6 +35,8 @@ pub(crate) enum Handler<'a> {
     },
     /// 内联 handler(闭包/分发 arm):落到注册处所属函数,找不到才落到文件。
     Inline,
+    /// 注解下方的第一个函数/方法(Spring `@KafkaListener`/`@RabbitListener`/`@EventListener`)。
+    Next,
 }
 
 /// 单文件的契约分片构造器。
@@ -51,6 +53,8 @@ pub(crate) struct Builder<'a> {
     tables: BTreeSet<String>,
     table_uses: BTreeSet<(String, &'static str, String, u32)>,
     foreign_keys: BTreeSet<(String, String, u32)>,
+    events: BTreeSet<String>,
+    event_uses: BTreeSet<(String, &'static str, String, u32)>,
 }
 
 impl<'a> Builder<'a> {
@@ -69,6 +73,8 @@ impl<'a> Builder<'a> {
             tables: BTreeSet::new(),
             table_uses: BTreeSet::new(),
             foreign_keys: BTreeSet::new(),
+            events: BTreeSet::new(),
+            event_uses: BTreeSet::new(),
         }
     }
 
@@ -97,7 +103,12 @@ impl<'a> Builder<'a> {
     /// - 内联分发(闭包/表达式/分发 arm)落到注册处所属函数,找不到才落到文件节点。
     pub(crate) fn handled_by(&mut self, endpoint: &str, line: u32, handler: Handler<'_>) {
         let Handler::Named { qualifier, name } = handler else {
-            self.handled_edge(endpoint, line, self.owner(line));
+            let owner = if matches!(handler, Handler::Next) {
+                self.owner_after(line)
+            } else {
+                self.owner(line)
+            };
+            self.handled_edge(endpoint, line, owner);
             return;
         };
         if let Some(dst) = self.same_file_symbol(name) {
@@ -216,6 +227,105 @@ impl<'a> Builder<'a> {
             file: self.file.to_string(),
             line,
         });
+    }
+
+    /// 产出权威事件通道节点;同一 ID 只留第一次(AsyncAPI 定义方专用)。
+    ///
+    /// 与 [`Self::table_node`] 同口径:源码里的发布方/消费方只发引用,缺定义由链接阶段
+    /// 物化占位节点,避免多端互相覆盖。
+    pub(crate) fn event_channel(&mut self, id: &str, line: u32, signature: Option<&str>) -> bool {
+        if !self.events.insert(id.to_string()) {
+            return false;
+        }
+        let Some(node) = canonical_node(NodeKind::EventChannel, id, self.file, line, signature)
+        else {
+            self.events.remove(id);
+            return false;
+        };
+        self.nodes.push(node);
+        true
+    }
+
+    /// 发布事件:`函数/文件 --[publishes_event]--> event:<broker>:<topic>`。
+    ///
+    /// 通道可能还没被任何 AsyncAPI 定义,链接阶段会按"字典序首个发布方"物化占位。
+    pub(crate) fn publishes_event(&mut self, id: &str, line: u32) {
+        let src = self.owner(line);
+        let key = (
+            src.clone(),
+            Relation::PublishesEvent.as_str(),
+            id.to_string(),
+            line,
+        );
+        if !self.event_uses.insert(key) {
+            return;
+        }
+        self.unresolved.push(UnresolvedRef {
+            src,
+            relation: Relation::PublishesEvent,
+            name: id.to_string(),
+            qualifier: String::new(),
+            file: self.file.to_string(),
+            line,
+        });
+    }
+
+    /// 订阅事件:`event:<broker>:<topic> --[subscribes_event]--> 消费函数/文件`。
+    ///
+    /// 与其它引用相反:这里的 `src` 是规范通道(可能尚未存在),`name` 才是要解析的
+    /// 消费方符号。链接阶段先按"字典序首个发布方、否则首个消费方"物化通道,再按普通
+    /// 符号解析消费者——否则孤儿消费者(没有发布方)整条边会丢。
+    pub(crate) fn subscribes_event(&mut self, id: &str, line: u32, consumer: Handler<'_>) {
+        // 内联消费者直接把**节点 ID** 写成引用目标(链接阶段优先按 ID 命中),
+        // 具名回调才走"名字 + 限定路径"的普通符号解析。
+        let (name, qualifier): (String, String) = match consumer {
+            Handler::Named { name, qualifier } => (name.to_string(), qualifier.to_string()),
+            Handler::Inline => (self.owner(line), String::new()),
+            Handler::Next => (self.owner_after(line), String::new()),
+        };
+        let key = (
+            id.to_string(),
+            Relation::SubscribesEvent.as_str(),
+            name.to_string(),
+            line,
+        );
+        if !self.event_uses.insert(key) {
+            return;
+        }
+        self.unresolved.push(UnresolvedRef {
+            src: id.to_string(),
+            relation: Relation::SubscribesEvent,
+            name,
+            qualifier,
+            file: self.file.to_string(),
+            line,
+        });
+    }
+
+    /// 注解下方的第一个函数/方法(行号 ≥ `line` 的最小者),没有就退回 [`Self::owner`]。
+    ///
+    /// Spring 的 `@KafkaListener` 写在方法上方,注解行本身不属于任何函数;用"下方第一个"
+    /// 才能把消费者落到真实方法上,而不是落到类或文件。
+    pub(crate) fn owner_after(&self, line: u32) -> String {
+        let mut best: Option<&Node> = None;
+        for node in self.existing {
+            if node.file != self.file
+                || !matches!(node.kind, NodeKind::Function | NodeKind::Method)
+                || node.line < line
+            {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(current) => {
+                    (node.line, node.id.as_str()) < (current.line, current.id.as_str())
+                }
+            };
+            if better {
+                best = Some(node);
+            }
+        }
+        best.map_or_else(|| self.owner(line), |node| node.id.clone())
     }
 
     /// 最内层所属函数/方法;没有就落到文件节点。

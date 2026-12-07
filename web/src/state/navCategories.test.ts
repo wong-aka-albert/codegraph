@@ -27,7 +27,7 @@ function memoryStorage(initial: Record<string, string> = {}): StorageLike & { da
 }
 
 describe("顶栏三大类导航映射", () => {
-  it("10 个扁平视图恰好分到 3 个正交大类（模块结构 4 个，其余各 3 个）", () => {
+  it("11 个扁平视图恰好分到 3 个正交大类（模块结构 4 个、调用流转 4 个、领域 3 个）", () => {
     const expected: Record<ViewKind, string> = {
       architecture: "structure",
       dsm: "structure",
@@ -36,6 +36,7 @@ describe("顶栏三大类导航映射", () => {
       flow: "flow",
       butterfly: "flow",
       path: "flow",
+      events: "flow",
       domain: "domain",
       contracts: "domain",
       data_model: "domain",
@@ -49,14 +50,16 @@ describe("顶栏三大类导航映射", () => {
       "领域与契约",
     ]);
     for (const category of VIEW_CATEGORIES) {
-      expect(viewsOfCategory(category.id)).toHaveLength(category.id === "structure" ? 4 : 3);
+      expect(viewsOfCategory(category.id)).toHaveLength(
+        category.id === "domain" ? 3 : 4,
+      );
     }
     expect(Object.keys(VIEW_LABELS).sort()).toEqual(Object.keys(expected).sort());
   });
 
-  it("合法视图包含旧 7 个值、契约/数据模型与 reflexion，未知值一律拒绝", () => {
+  it("合法视图包含旧 7 个值、契约/数据模型、reflexion 与 events，未知值一律拒绝", () => {
     for (const view of [
-      "architecture", "dsm", "treemap", "flow", "butterfly", "path", "domain", "contracts", "data_model", "reflexion",
+      "architecture", "dsm", "treemap", "flow", "butterfly", "path", "domain", "contracts", "data_model", "reflexion", "events",
     ]) {
       expect(isViewKind(view)).toBe(true);
     }
@@ -112,7 +115,7 @@ describe("顶栏三大类导航映射", () => {
     expect(corrupted.get("domain")).toBeNull();
   });
 
-  it("浮层说明对 10 个子视图齐全且互不相同", () => {
+  it("浮层说明对 11 个子视图齐全且互不相同", () => {
     const kinds = Object.keys(VIEW_DESCRIPTIONS) as ViewKind[];
     expect(kinds.sort()).toEqual(Object.keys(VIEW_LABELS).sort());
     for (const view of kinds) {

@@ -17,6 +17,7 @@ mod contracts;
 mod data_model;
 mod domain;
 mod dsm;
+mod events;
 mod flow;
 mod overlay;
 mod reflexion;
@@ -49,6 +50,11 @@ pub use domain::{
     DomainTypeNode, domain_model_view,
 };
 pub use dsm::{DsmCell, DsmCycleBlock, DsmGranularity, DsmItem, DsmOptions, DsmView, dsm_view};
+pub use events::{
+    DEFAULT_EVENT_LIMIT, EventBroker, EventChannelCard, EventChannelHealth, EventContainer,
+    EventEdge, EventPartyNode, EventSide, EventSummary, EventsOptions, EventsView, MAX_EVENT_EDGES,
+    MAX_EVENT_LIMIT, MIN_EVENT_LIMIT, events_view,
+};
 pub use flow::{
     EntryCandidate, EntryFlowView, EntryKind, FlowEdgeKind, FlowLane, FlowLaneGranularity,
     FlowNode, FlowOptions, FlowStep, discover_entry_points, entry_flow_view,
@@ -96,6 +102,9 @@ impl Default for FilterOptions {
                 Relation::ReadsTable,
                 Relation::WritesTable,
                 Relation::ForeignKey,
+                // 异步事件:生产者 → 事件通道 → 消费者,缺任一条链路就断。
+                Relation::PublishesEvent,
+                Relation::SubscribesEvent,
             ],
         }
     }
@@ -138,6 +147,8 @@ pub enum ViewKind {
     DataModel,
     /// 业务域聚类与逻辑反射。
     Reflexion,
+    /// 异步事件流。
+    Events,
 }
 
 /// 契约协议(视图 8 的过滤口径)。
@@ -257,6 +268,16 @@ pub struct ViewRecipe {
     pub cluster_hide_isolated: bool,
     /// 聚类最小域文件数。
     pub cluster_min_size: usize,
+    /// 事件视图协议过滤(空 = 全部)。
+    pub events_brokers: Vec<EventBroker>,
+    /// 事件视图健康态过滤(空 = 全部)。
+    pub events_health: Vec<EventChannelHealth>,
+    /// 事件视图作用域过滤(文件路径/分组前缀)。
+    pub events_scope: Option<String>,
+    /// 事件视图 topic 前缀过滤。
+    pub events_topic_prefix: Option<String>,
+    /// 事件视图通道预算(10..=200)。
+    pub events_limit: usize,
     /// Audit Lens 开关。
     pub audit: bool,
     /// Blast Radius 开关。
@@ -293,6 +314,11 @@ impl Default for ViewRecipe {
             cluster_resolution: 1.0,
             cluster_hide_isolated: true,
             cluster_min_size: 2,
+            events_brokers: Vec::new(),
+            events_health: Vec::new(),
+            events_scope: None,
+            events_topic_prefix: None,
+            events_limit: DEFAULT_EVENT_LIMIT,
             audit: false,
             impact: false,
         }
@@ -317,6 +343,11 @@ impl ViewRecipe {
         }
         self.cluster_resolution = self.cluster_resolution.clamp(0.4, 2.5);
         self.cluster_min_size = self.cluster_min_size.min(1_000);
+        self.events_brokers.sort();
+        self.events_brokers.dedup();
+        self.events_health.sort();
+        self.events_health.dedup();
+        self.events_limit = self.events_limit.clamp(MIN_EVENT_LIMIT, MAX_EVENT_LIMIT);
     }
 }
 

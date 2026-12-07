@@ -11,9 +11,13 @@
  * recipe 变换全部来自 [`pathFromEntry`]/[`flowFromHandler`] 纯函数，条件不成立时返回 `null`。
  */
 
-import type { ContractPartyNode } from "../api/types";
+import type { ContractPartyNode, EventPartyNode } from "../api/types";
 import type { ViewRecipe } from "../state/recipe";
-import { flowFromHandler, pathFromEntry } from "../state/viewShortcuts";
+import {
+  flowFromEventConsumer,
+  flowFromHandler,
+  pathFromEntry,
+} from "../state/viewShortcuts";
 
 interface FlowToPathProps {
   recipe: ViewRecipe;
@@ -47,6 +51,26 @@ export function ContractToFlowAction({ recipe, handler, onRecipe }: ContractToFl
       type="button"
       className="view-action"
       title={`以 ${handler.label} 为入口展开执行流`}
+      onClick={() => onRecipe(next)}
+    >展开执行流 →</button>
+  );
+}
+
+interface EventToFlowProps {
+  recipe: ViewRecipe;
+  consumer: EventPartyNode | null;
+  onRecipe(recipe: ViewRecipe): void;
+}
+
+/** 事件流选中消费方函数时,在工具栏显示「展开执行流 →」。 */
+export function EventToFlowAction({ recipe, consumer, onRecipe }: EventToFlowProps) {
+  const next = flowFromEventConsumer(recipe, consumer);
+  if (!next || !consumer) return null;
+  return (
+    <button
+      type="button"
+      className="view-action"
+      title={`以 ${consumer.label} 为入口展开执行流`}
       onClick={() => onRecipe(next)}
     >展开执行流 →</button>
   );

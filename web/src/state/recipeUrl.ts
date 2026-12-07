@@ -1,9 +1,17 @@
 import { ALL_RELATIONS, defaultRecipe, normalizeRecipe, type ViewRecipe } from "./recipe";
-import type { ContractHealth, ContractProtocol, Relation } from "../api/types";
+import type {
+  ContractHealth,
+  ContractProtocol,
+  EventBroker,
+  EventChannelHealth,
+  Relation,
+} from "../api/types";
 import { isViewKind } from "./navCategories";
 
 const CONTRACT_PROTOCOLS: readonly ContractProtocol[] = ["http", "rpc", "mcp"];
 const CONTRACT_HEALTH: readonly ContractHealth[] = ["connected", "dangling_client", "orphan_server"];
+const EVENT_BROKERS: readonly EventBroker[] = ["kafka", "amqp", "nats", "redis", "bus"];
+const EVENT_HEALTH: readonly EventChannelHealth[] = ["connected", "unconsumed", "orphan_consumer"];
 
 function listValue<T extends string>(raw: string | null, allowed: readonly T[]): T[] {
   if (raw === null) return [];
@@ -77,6 +85,12 @@ export function serializeRecipe(recipe: ViewRecipe): string {
   params.set("cluster_min_size", String(normalized.clusterMinSize));
   params.set("reflexion_violations", normalized.reflexionViolationsOnly ? "1" : "0");
   if (normalized.reflexionScope) params.set("reflexion_scope", normalized.reflexionScope);
+  params.set("event_brokers", normalized.eventsBrokers.join(","));
+  params.set("event_health", normalized.eventsHealth.join(","));
+  if (normalized.eventsScope) params.set("event_scope", normalized.eventsScope);
+  if (normalized.eventsTopicPrefix) params.set("event_topic_prefix", normalized.eventsTopicPrefix);
+  params.set("event_limit", String(normalized.eventsLimit));
+  params.set("event_hide_tests", normalized.eventsHideTests ? "1" : "0");
   return params.toString();
 }
 
@@ -145,5 +159,15 @@ export function parseRecipe(hash: string): ViewRecipe {
     clusterMinSize: numberValue(params.get("cluster_min_size"), defaults.clusterMinSize),
     reflexionViolationsOnly: boolValue(params.get("reflexion_violations"), defaults.reflexionViolationsOnly),
     reflexionScope: params.get("reflexion_scope") || null,
+    eventsBrokers: params.has("event_brokers")
+      ? listValue(params.get("event_brokers"), EVENT_BROKERS)
+      : [...defaults.eventsBrokers],
+    eventsHealth: params.has("event_health")
+      ? listValue(params.get("event_health"), EVENT_HEALTH)
+      : [...defaults.eventsHealth],
+    eventsScope: params.get("event_scope") || null,
+    eventsTopicPrefix: params.get("event_topic_prefix") || null,
+    eventsLimit: numberValue(params.get("event_limit"), defaults.eventsLimit),
+    eventsHideTests: boolValue(params.get("event_hide_tests"), defaults.eventsHideTests),
   });
 }
