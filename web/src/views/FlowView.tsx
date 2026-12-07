@@ -4,6 +4,7 @@ import type { DataClient, EntryFlowView, PathEdge } from "../api/types";
 import type { InspectorNode } from "../components/ui";
 import { shortPath } from "../components/ui";
 import { CanvasLegend } from "../components/CanvasLegend";
+import { FLOW_LEGEND_ITEMS } from "../components/legendItems";
 import { useData } from "../hooks/useData";
 import type { ViewRecipe } from "../state/recipe";
 import { FlowTimeline } from "./FlowTimeline";
@@ -84,13 +85,8 @@ export function FlowView({ client, recipe, onRecipe, onNode, onEdge }: Props) {
       <div className="entry-flow-content">
         <CanvasLegend
           title="调用图例"
-          items={[
-            { swatch: "solid", label: "实线 = 源码直连" },
-            { swatch: "dashed", label: "虚线 = 跨文件解析" },
-            { swatch: "cycle", color: "var(--sem-risk)", label: "↺ = 递归 / 环回" },
-            { swatch: "text", symbol: "↗", color: "var(--sem-fn)", label: "↗ = 已在前面步骤展开" },
-            { swatch: "diamond", color: "var(--text-muted)", label: "◆ = 公共工具停展" },
-          ]}
+          items={FLOW_LEGEND_ITEMS}
+          placement={recipe.flowMode === "timeline" ? "below-header" : "top-right"}
         />
         {recipe.flowMode === "timeline"
           ? <FlowTimeline data={data} onEdge={onEdge} />

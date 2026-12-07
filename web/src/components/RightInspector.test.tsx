@@ -74,16 +74,29 @@ describe("右侧检视器：源码 | 引用 双标签与跨视图枢纽", () => 
     expect(html).not.toContain(">wasm<");
   });
 
-  it("非可执行符号没有「追踪执行流」；容器节点没有任何符号动作", () => {
+  it("非可执行符号没有「追踪执行流」；容器节点降级成只读度数且不给空引用页", () => {
     const struct = markup({ type: "node", node: node({ kind: "struct", in_degree: 1 }) }, handlers);
     expect(struct).toContain("聚焦蝴蝶流");
     expect(struct).not.toContain("追踪执行流");
     expect(struct).toContain("结构体");
 
-    const group = markup({ type: "node", node: node({ id: "group:crates", kind: "group" }) }, handlers);
+    const group = markup({ type: "node", node: node({ id: "group:crates", kind: "group", in_degree: 4, out_degree: 2 }) }, handlers);
     expect(group).not.toContain('class="inspector-actions"');
     expect(group).not.toContain("聚焦蝴蝶流");
     expect(group).not.toContain("查看爆炸半径");
+    // 没有符号级引用：不渲染空「引用」标签，度数只读，并给出跨组依赖的指引。
+    expect(group).not.toContain('class="inspector-tabs"');
+    expect(group).not.toContain("引用 (");
+    expect(group).toContain('class="degree-static"');
+    expect(group).not.toContain('class="degree-pill-btn"');
+    expect(group).toContain("跨组依赖请点画布上的聚合边查看明细");
+  });
+
+  it("搜索命中的节点没有度数时不先摆一个 0", () => {
+    const html = markup({ type: "node", node: node() }, handlers);
+    expect(html).not.toContain("入度 0");
+    expect(html).not.toContain("出度 0");
+    expect(html).not.toContain('class="degree-cards');
   });
 
   it("边模式不显示双标签，直接列出全部关系证据", () => {

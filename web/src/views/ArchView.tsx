@@ -18,8 +18,9 @@ import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogo
 import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
 import { auditCount, buildOverlaySpotlight, impactClass, impactDepth, impactLabel } from "./overlayStyle";
 import { useElkLayout } from "../layout/useElkLayout";
-import { kindIcon, semanticCategory, shortPath, type InspectorNode } from "../components/ui";
+import { kindIcon, nodeKindLabel, semanticCategory, shortPath, type InspectorNode } from "../components/ui";
 import { CanvasLegend } from "../components/CanvasLegend";
+import { ARCH_LEGEND_ITEMS } from "../components/legendItems";
 
 type LodLevel = "macro" | "mid" | "micro";
 
@@ -81,7 +82,7 @@ function ArchCard({ data, selected }: NodeProps<CardNode>) {
       <Handle type="target" position={targetPos} />
       <div className="container-header">
         <div className="card-kicker">
-          <span>{kindIcon(node.kind)} {node.kind}</span>
+          <span>{kindIcon(node.kind)} {nodeKindLabel(node.kind)}</span>
           <span className="tabular">L{node.topo_layer}</span>
         </div>
         <div className="arch-card-title">
@@ -294,24 +295,14 @@ export function ArchView({ data, loading, error, audit, impact, onNode, onToggle
             onEdge(
               archEdge.src,
               archEdge.dst,
-              `Contributing Links · ${archEdge.src} → ${archEdge.dst}`,
+              `聚合依赖 · ${archEdge.src} → ${archEdge.dst}`,
               archEdge.sample_callsites,
             );
           }
         }}
       >
         <Background gap={24} size={1} color="var(--grid-dot)" />
-        <CanvasLegend
-          title="架构图例"
-          items={[
-            { swatch: "text", symbol: "→", label: "A → B = A 依赖 B" },
-            { swatch: "solid", label: "实线 = 源码直连" },
-            { swatch: "dashed", label: "虚线 = 跨边界（接口 / 表 / 事件）" },
-            { swatch: "solid", color: "var(--sem-fn)", label: "橙色 = 选中出边" },
-            { swatch: "solid", color: "var(--sem-trait)", label: "青色 = 选中入边" },
-            { swatch: "cycle", color: "var(--sem-risk)", label: "红色 = 循环依赖" },
-          ]}
-        />
+        <CanvasLegend title="架构图例" items={ARCH_LEGEND_ITEMS} />
         <Controls showInteractive={false} />
         {showMiniMap && (
           <MiniMap

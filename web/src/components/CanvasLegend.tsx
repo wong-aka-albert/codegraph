@@ -20,12 +20,17 @@ interface Props {
   items: readonly LegendItem[];
   defaultOpen?: boolean;
   title?: string;
+  /**
+   * 定位：默认贴画布右上角。
+   * `below-header` 把角标压到带粘性表头的画布（执行流泳道头 78px）下方，避免叠压。
+   */
+  placement?: "top-right" | "below-header";
 }
 
-export function CanvasLegend({ items, defaultOpen = false, title = "图例" }: Props) {
+export function CanvasLegend({ items, defaultOpen = false, title = "图例", placement = "top-right" }: Props) {
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <div className="canvas-legend">
+    <div className={`canvas-legend${placement === "below-header" ? " below-header" : ""}`}>
       <button
         type="button"
         className={`canvas-legend-toggle${open ? " open" : ""}`}

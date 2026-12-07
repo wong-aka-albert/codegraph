@@ -42,7 +42,7 @@ import type {
   PathEdge,
 } from "../api/types";
 import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
-import { kindIcon, shortPath, type InspectorNode } from "../components/ui";
+import { kindIcon, relationShortLabel, shortPath, type InspectorNode } from "../components/ui";
 import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
 import { useData } from "../hooks/useData";
 import {
@@ -441,8 +441,8 @@ export function ContractsView({
       />
       {data.endpoints.length > 0 && (
         <div className="contracts-legend">
-          <span className="calls">→ calls_endpoint · 客户端发起</span>
-          <span className="handled">→ handled_by · 路由绑定</span>
+          <span className="calls">→ {relationShortLabel("calls_endpoint")} · 客户端发起</span>
+          <span className="handled">→ {relationShortLabel("handled_by")} · 路由绑定</span>
           <span>左=调用方模块 · 中=契约端点 · 右=处理方模块</span>
           <span className="tabular">活跃 {contractActiveNodeCount(data)} 节点</span>
         </div>
@@ -453,8 +453,8 @@ export function ContractsView({
         ) : data.endpoints.length === 0 ? (
           <div className="view-message">
             {hasContractFilters(recipe)
-              ? "当前协议/健康态/作用域过滤下没有端点；可重置筛选或放宽 scope。"
-              : "当前索引未发现接口契约：请确认已用 EXTRACTOR_VERSION 8 重新索引，且仓库包含 HTTP 路由、MCP 工具、.proto 或 OpenAPI 定义。"}
+              ? "当前协议/健康态/作用域过滤下没有端点；可重置筛选或放宽作用域。"
+              : "当前索引未发现接口契约：请确认已用最新索引重新生成，且仓库包含 HTTP 路由、MCP 工具、.proto 或 OpenAPI 定义。"}
           </div>
         ) : layout.loading ? (
           <div className="view-message"><span className="spinner" />正在布局三段契约图…</div>

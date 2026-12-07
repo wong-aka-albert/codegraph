@@ -64,6 +64,8 @@
 /* 入/出度是可点的：点一下直接看引用清单，而不是两个死数字 */
 .degree-pill-btn { flex: 1; padding: 6px; border: 1px solid var(--border-subtle); border-radius: 4px; background: var(--bg-canvas); color: var(--text-secondary); font: inherit; font-size: 11.5px; cursor: pointer; }
 .degree-pill-btn:hover { border-color: var(--accent); color: var(--accent); }
+/* 容器/分组节点没有符号级引用：同一个数字位降级成只读胶囊，不做点击跳转。 */
+.degree-static { flex: 1; padding: 6px; border: 1px dashed var(--border-subtle); border-radius: 4px; background: transparent; text-align: center; color: var(--text-muted); font-size: 11.5px; }
 .inspector-tabs { flex: none; display: flex; gap: 4px; padding: 6px 12px 0; border-top: 1px solid var(--border-subtle); }
 .inspector-tabs button { border: 1px solid transparent; border-bottom: 2px solid transparent; border-radius: 5px 5px 0 0; background: none; color: var(--text-muted); font: inherit; font-size: 12px; padding: 4px 10px; cursor: pointer; }
 .inspector-tabs button:hover { color: var(--text-primary); background: var(--bg-hover); }
@@ -88,7 +90,16 @@
 .source-action:hover { border-color: var(--accent); background: var(--accent-bg); }
 .source-action.active { border-color: var(--accent); background: var(--accent-bg); }
 .source-viewer pre.wrap-lines { white-space: pre-wrap; word-break: break-word; }
-.source-viewer pre.wrap-lines code { white-space: pre-wrap; }
+/* 每个源码行是 flex + min-width: max-content（不折行时撑开横向滚动）；
+   折行模式必须把这两层都放开，否则 <pre> 上的 white-space 被行内 min-width 顶死。 */
+.source-viewer pre.wrap-lines .source-line { min-width: 0; }
+.source-viewer pre.wrap-lines .source-line code {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .source-viewer pre { flex: 1; min-height: 0; margin: 0; padding: 6px 0; overflow: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.6; }
 .source-viewer.compact pre { flex: none; max-height: 200px; }
 .source-more-btn { position: sticky; left: 0; width: 100%; display: block; border: 0; border-top: 1px dashed var(--border-subtle); border-bottom: 1px dashed var(--border-subtle); background: var(--bg-shell); color: var(--accent); padding: 7px 12px; font-family: inherit; font-size: 11.5px; text-align: center; cursor: pointer; }

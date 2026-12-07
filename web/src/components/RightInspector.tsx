@@ -116,6 +116,9 @@ export function RightInspector({
   const activeLineRef = useRef<HTMLDivElement>(null);
   const shouldScrollToTargetRef = useRef(false);
   const selectedNode = value?.type === "node" ? value.node : null;
+  const selectedNodeId = selectedNode?.id ?? null;
+  /** 容器/虚拟分组没有符号级上下文，1 跳查询直接跳过。 */
+  const contextQueryable = selectedNode !== null && canQuerySymbolContext(selectedNode);
   const file = sourceRequest?.file ?? selectedNode?.file ?? null;
   const line = sourceRequest?.line ?? selectedNode?.line ?? 0;
   const endLine = sourceRequest ? sourceRequest.line : (selectedNode?.end_line ?? line);
@@ -176,9 +179,9 @@ export function RightInspector({
   }, [value]);
 
   // 节点模式顺手拉完整 1 跳上下游：视图内的过滤与 Top N 折叠不该改变「这个符号连了谁」。
+  // 依赖只吃「选中节点 id + 是否可查」：重复点同一个节点不会再重发一次 butterfly。
   useEffect(() => {
-    const node = value?.type === "node" ? value.node : null;
-    if (!node || !canQuerySymbolContext(node)) {
+    if (!selectedNodeId || !contextQueryable) {
       contextReqIdRef.current += 1;
       setContextEdges([]);
       setContextError(null);
@@ -191,7 +194,7 @@ export function RightInspector({
     setContextError(null);
     void client
       .butterfly({
-        target: node.id,
+        target: selectedNodeId,
         hops_in: 1,
         hops_out: 1,
         limit: 40,
@@ -215,7 +218,7 @@ export function RightInspector({
     return () => {
       active = false;
     };
-  }, [client, value]);
+  }, [client, contextQueryable, selectedNodeId]);
 
   const loadEarlier = async () => {
     if (!file || !source || source.start <= 1 || loadingMore) return;
@@ -286,8 +289,16 @@ export function RightInspector({
     ? splitNodeReferences(selectedNode.id, contextEdges)
     : { inbound: [] as PathEdge[], outbound: [] as PathEdge[] };
   const referenceCount = references.inbound.length + references.outbound.length;
-  const canContext = selectedNode !== null && canQuerySymbolContext(selectedNode);
+  const canContext = contextQueryable;
   const canTrace = selectedNode !== null && isExecutableSymbol(selectedNode.kind);
+  /**
+   * 1 跳上下文**真的拿到边**之后，顶部入/出度改用同一份计数，和「引用 (N)」标签一致；
+   * 还没拿到（加载中/失败/确实没有 1 跳边）时退回节点自带的度数，绝不先摆一个 0。
+   */
+  const contextReady = canContext && !contextLoading && !contextError && contextEdges.length > 0;
+  const degreeIn = contextReady ? references.inbound.length : selectedNode?.in_degree;
+  const degreeOut = contextReady ? references.outbound.length : selectedNode?.out_degree;
+  const showDegrees = degreeIn !== undefined || degreeOut !== undefined;
   /** 源码标签页的标题：定义片段不再重复长路径，命中证据仍标「命中源码」。 */
   const sourceHeading = source
     ? !evidenceMode && selectedNode && selectedNode.file === source.file
@@ -406,10 +417,19 @@ export function RightInspector({
           {selectedNode.parent_scope && <div className="scope-card">作用域 · {selectedNode.parent_scope}</div>}
           {selectedNode.file && <div className="location-card tabular">{selectedNode.file}:{selectedNode.line}–{selectedNode.end_line}</div>}
           {selectedNode.signature && <pre className="signature-card">{selectedNode.signature}</pre>}
-          {(selectedNode.in_degree !== undefined || selectedNode.out_degree !== undefined) && (
+          {showDegrees && (
             <div className="degree-cards tabular">
-              <button type="button" className="degree-pill-btn" onClick={() => setTab("refs")}>入度 {selectedNode.in_degree ?? 0}</button>
-              <button type="button" className="degree-pill-btn" onClick={() => setTab("refs")}>出度 {selectedNode.out_degree ?? 0}</button>
+              {canContext ? (
+                <>
+                  <button type="button" className="degree-pill-btn" onClick={() => setTab("refs")}>入度 {degreeIn ?? 0}</button>
+                  <button type="button" className="degree-pill-btn" onClick={() => setTab("refs")}>出度 {degreeOut ?? 0}</button>
+                </>
+              ) : (
+                <>
+                  <span className="degree-static">入度 {degreeIn ?? 0}</span>
+                  <span className="degree-static">出度 {degreeOut ?? 0}</span>
+                </>
+              )}
             </div>
           )}
           {actions.length > 0 && (
@@ -417,6 +437,11 @@ export function RightInspector({
               {actions.map((action) => (
                 <button key={action.label} type="button" onClick={action.run}>{action.label}</button>
               ))}
+            </div>
+          )}
+          {selectedNode && !canContext && (
+            <div className="context-filter-hint">
+              这是模块/目录分组节点，没有符号级引用；跨组依赖请点画布上的聚合边查看明细。
             </div>
           )}
         </div>
@@ -437,7 +462,7 @@ export function RightInspector({
           {value.links.length === 0 && <div className="empty-state">此聚合边没有位置证据。</div>}
         </div>
       )}
-      {selectedNode && (
+      {canContext && (
         <div className="inspector-tabs" role="tablist" aria-label="源码与引用">
           <button
             type="button"
@@ -455,10 +480,10 @@ export function RightInspector({
           >引用 ({referenceCount})</button>
         </div>
       )}
-      {value?.type !== "edge" && (selectedNode === null || tab === "source") && sourcePreview}
-      {selectedNode && tab === "refs" && (
+      {value?.type !== "edge" && (selectedNode === null || !canContext || tab === "source") && sourcePreview}
+      {selectedNode && canContext && tab === "refs" && (
         <div className="reference-list">
-          {(selectedNode.in_degree ?? 0) + (selectedNode.out_degree ?? 0) > 0 && (
+          {showDegrees && (
             <div className="context-filter-hint">
               此处展示完整 1 跳上下游引用（不受当前视图过滤或 Top N 折叠影响）。
             </div>

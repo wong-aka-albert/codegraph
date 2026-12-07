@@ -22,7 +22,7 @@ import { defaultRecipe, migrateLegacyRecipe, normalizeRecipe, type ViewRecipe } 
 import { parseRecipe, serializeRecipe } from "./state/recipeUrl";
 import { ArchView, inspectorFromArch } from "./views/ArchView";
 import { pickAutoExpandGroup } from "./views/archAutoExpand";
-import { ButterflyView, inspectorFromContext } from "./views/ButterflyView";
+import { ButterflyView } from "./views/ButterflyView";
 import { DsmView } from "./views/DsmView";
 import { PathView } from "./views/PathView";
 import { TreemapView } from "./views/TreemapView";
@@ -315,7 +315,9 @@ function Workbench({ client }: { client: DataClient }) {
     commit(parseRecipe(text.includes("://") ? new URL(text).hash : text));
   };
   const chooseSearch = (hit: SymbolHit) => {
-    chooseNode(inspectorFromContext({
+    // 搜索命中只有语法树信息，没有 1 跳上下文：不硬填 0，交给检视器按真实上下文回填，
+    // 否则顶部「入度 0 / 出度 0」会和「引用 (19)」自相矛盾。
+    chooseNode({
       id: hit.id,
       label: hit.label,
       kind: hit.kind,
@@ -323,11 +325,7 @@ function Workbench({ client }: { client: DataClient }) {
       line: hit.line,
       end_line: hit.end_line,
       ...(hit.signature ? { signature: hit.signature } : {}),
-      in_degree: 0,
-      out_degree: 0,
-      side: "focus",
-      depth: 0,
-    }));
+    });
     if (recipe.view === "flow") {
       commit({ ...recipe, view: "flow", focus: hit.id });
     } else if (
@@ -413,11 +411,13 @@ function Workbench({ client }: { client: DataClient }) {
     return () => window.removeEventListener("keydown", keyboard);
   }, [commit, navigate, recipe]);
 
+  /** 拖拽条轨道宽必须与 `.pane-resizer` 的 width 一致（6px），否则鼠标命中区与视觉差 2px。 */
+  const RESIZER_TRACK = "6px";
   const gridStyle = {
     gridTemplateColumns: [
-      leftOpen ? `${leftWidth}px 4px` : "",
+      leftOpen ? `${leftWidth}px ${RESIZER_TRACK}` : "",
       "minmax(320px, 1fr)",
-      rightOpen ? `4px ${rightWidth}px` : "",
+      rightOpen ? `${RESIZER_TRACK} ${rightWidth}px` : "",
     ].filter(Boolean).join(" "),
   };
 

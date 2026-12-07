@@ -13,8 +13,9 @@ import type {
 } from "../api/types";
 import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
 import type { InspectorNode } from "../components/ui";
-import { kindIcon, shortPath } from "../components/ui";
+import { kindIcon, nodeKindLabel, shortPath } from "../components/ui";
 import { CanvasLegend } from "../components/CanvasLegend";
+import { DOMAIN_LEGEND_ITEMS } from "../components/legendItems";
 import { LayoutFitController } from "./dataModelFit";
 import { useInteractiveGraph, layoutSignature } from "../hooks/useInteractiveGraph";
 import { useData } from "../hooks/useData";
@@ -68,7 +69,7 @@ function TypeCard({ data, selected }: NodeProps<TypeCardNode>) {
   return (
     <div className={`symbol-card domain-type-card role-${node.role} ${node.is_external_to_scope ? "external-scope" : ""} ${selected ? "selected" : ""}`}>
       <Handle type="target" position={Position.Left} />
-      <div className="card-kicker"><span>{kindIcon(node.kind)} {node.kind}</span><span className={`domain-role role-${node.role}`}>{domainRoleLabel(node.role)}</span></div>
+      <div className="card-kicker"><span>{kindIcon(node.kind)} {nodeKindLabel(node.kind)}</span><span className={`domain-role role-${node.role}`}>{domainRoleLabel(node.role)}</span></div>
       <div className="symbol-title"><strong title={node.label}>{node.label}</strong>{node.is_external_to_scope && <span className="kind-badge">外部</span>}</div>
       <div className="card-path" title={`${node.file}:${node.line}`}>{shortPath(node.file, 38)}:{node.line}</div>
       <div className="card-metrics tabular"><span>字段 {node.field_out_count}</span><span>实现 {node.impl_count}</span><span>方法 {node.method_count}</span><span>↓{node.in_degree} ↑{node.out_degree}</span></div>
@@ -215,17 +216,12 @@ export function DomainView({ client, recipe, onNode, onEdge }: Props) {
         >重置</button>
       </div>
       {data.fallback_from_references && (
-        <div className="domain-fallback" role="status">当前索引未包含 has_field，正在以类型间 references 降级展示。请重新索引以区分字段组合与签名引用。</div>
+        <div className="domain-fallback" role="status">当前索引未包含字段组合关系，正在以类型间引用降级展示。请重新索引以区分字段组合与签名引用。</div>
       )}
       <div className="domain-canvas">
         <CanvasLegend
           title="领域关系"
-          items={[
-            { swatch: "diamond", color: "var(--sem-struct)", label: "◆ 字段组合" },
-            { swatch: "hollow", color: "var(--sem-trait)", label: "△ 接口实现" },
-            { swatch: "hollow", color: "var(--sem-mod)", label: "△ 类型继承" },
-            { swatch: "text", symbol: "⋯", label: "⋯ 签名引用" },
-          ]}
+          items={DOMAIN_LEGEND_ITEMS}
         />
         {overBudget ? (
           <div className="view-message error">活跃节点 {domainActiveNodeCount(data)} 超过 {DOMAIN_NODE_BUDGET} 护栏；请缩小 scope 或保持降噪。</div>
@@ -260,7 +256,7 @@ export function DomainView({ client, recipe, onNode, onEdge }: Props) {
             onEdgeClick={(_, edge) => {
               interaction.selectEdge(edge.id);
               const domain = edge.data as (DomainEdge & RoutedEdgeData) | undefined;
-              if (domain) onEdge(`领域关系 · ${domain.kind} · ${domain.src} → ${domain.dst}`, domain.sample_locations);
+              if (domain) onEdge(`领域关系 · ${domainEdgeLabel(domain.kind)} · ${domain.src} → ${domain.dst}`, domain.sample_locations);
             }}
           >
             <Background gap={24} size={1} color="var(--grid-dot)" />

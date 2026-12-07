@@ -28,4 +28,11 @@ describe("画布只读图例", () => {
     expect(html).toContain("红色 = 循环依赖");
     expect(html).toContain("↺");
   });
+
+  it("泳道/粘性表头场景可以用 below-header 下移角标", () => {
+    const html = renderToStaticMarkup(
+      <CanvasLegend items={items} title="调用图例" placement="below-header" />,
+    );
+    expect(html).toContain('class="canvas-legend below-header"');
+  });
 });

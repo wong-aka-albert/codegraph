@@ -44,7 +44,7 @@ import type {
   ViewKind,
 } from "../api/types";
 import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
-import { kindIcon, shortPath, type InspectorNode } from "../components/ui";
+import { kindIcon, relationShortLabel, shortPath, type InspectorNode } from "../components/ui";
 import { useData } from "../hooks/useData";
 import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
 import {
@@ -533,14 +533,14 @@ export function DataModelView({
         <div className="data-model-legend">
           {erd ? (
             <>
-              <span className="fk">◇ foreign_key · 子表 → 父表</span>
+              <span className="fk">◇ {relationShortLabel("foreign_key")} · 子表 → 父表</span>
               <span>焦点 {data.focus_table ?? "自动"} · {data.erd_hops} 跳局部切片</span>
             </>
           ) : (
             <>
-              <span className="writes">━▶ writes_table · 写入方 → 表</span>
-              <span className="reads">╌▶ reads_table · 读取方 → 表</span>
-              <span className="fk">◇ foreign_key · 子表 → 父表</span>
+              <span className="writes">━▶ {relationShortLabel("writes_table")} · 写入方 → 表</span>
+              <span className="reads">╌▶ {relationShortLabel("reads_table")} · 读取方 → 表</span>
+              <span className="fk">◇ {relationShortLabel("foreign_key")} · 子表 → 父表</span>
               <span>左=业务模块读写方 · 右=数据表</span>
             </>
           )}

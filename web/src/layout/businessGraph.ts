@@ -70,7 +70,12 @@ export function isCompactDomainOverview(data: Pick<DomainModelView, "scope" | "n
 /** 领域类型按分组或文件形成一层复合容器，边挂在最低共同祖先。 */
 export function domainLayoutGraph(data: Pick<DomainModelView, "scope" | "containers" | "nodes" | "edges">): ElkNode {
   const compact = isCompactDomainOverview(data);
-  const root: ElkNode = { id: "root", children: [] };
+  const root: ElkNode = {
+    id: "root",
+    children: [],
+    // 根图横纵比：模块容器默认会排成一根很高的竖列，首屏适配缩放被迫压得很小。
+    layoutOptions: { "elk.aspectRatio": "1.6", "elk.spacing.nodeNode": "52" },
+  };
   const containers = new Map<string, ElkNode>();
   const nodeContainers = new Map<string, string>();
   for (const container of data.containers) {
