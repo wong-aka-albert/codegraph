@@ -38,8 +38,8 @@ use serde_json::{Value, json};
 use crate::service::GraphService;
 
 use super::{
-    ToolError, add_notes, argument_tokens, graph, hints, json_text, optional_text, optional_usize,
-    resolve, strict_text_argument,
+    ToolError, add_notes, argument_tokens, graph, hints, json_enveloped, optional_text,
+    optional_usize, resolve, strict_text_argument,
 };
 
 pub(super) fn architecture(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
@@ -74,7 +74,7 @@ pub(super) fn architecture(service: &GraphService, args: &Value) -> Result<Value
             .filter(|note| note.contains("索引已过期"))
             .collect();
         add_notes(&mut result, &stale_notes);
-        return Ok(json_text(result));
+        return Ok(json_enveloped(service, result));
     }
 
     let expanded_containers: Vec<String> = match args.get("expanded") {
@@ -168,7 +168,7 @@ pub(super) fn architecture(service: &GraphService, args: &Value) -> Result<Value
         .filter(|note| note.contains("索引已过期"))
         .collect();
     add_notes(&mut result, &stale_notes);
-    Ok(json_text(result))
+    Ok(json_enveloped(service, result))
 }
 
 pub(super) fn entry_flow(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
@@ -217,10 +217,13 @@ pub(super) fn entry_flow(service: &GraphService, args: &Value) -> Result<Value, 
         let view = entry_flow_view(&graph, None, &options);
         let mut hints = hints(service, false, None);
         hints.push("传入 candidates[].id 作为 entry 可展开执行流；也可用任意函数/方法 ID。".into());
-        return Ok(json_text(json!({
-            "candidates": view.candidates,
-            "hints": hints,
-        })));
+        return Ok(json_enveloped(
+            service,
+            json!({
+                "candidates": view.candidates,
+                "hints": hints,
+            }),
+        ));
     };
 
     let target = resolve(&graph, requested)?;
@@ -284,7 +287,7 @@ pub(super) fn entry_flow(service: &GraphService, args: &Value) -> Result<Value, 
             )));
         }
     }
-    Ok(json_text(result))
+    Ok(json_enveloped(service, result))
 }
 
 pub(super) fn domain_model(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
@@ -389,16 +392,19 @@ pub(super) fn domain_model(service: &GraphService, args: &Value) -> Result<Value
     if view.nodes.is_empty() && view.scope.is_some() {
         hints.push("scope 未命中任何类型；请使用顶层分组路径，如 crates/codegraph-core。".into());
     }
-    Ok(json_text(json!({
-        "scope": view.scope,
-        "total_type_count": view.total_type_count,
-        "truncated": view.truncated,
-        "fallback": view.fallback_from_references,
-        "nodes": nodes,
-        "edges": edges,
-        "isolated_count": view.isolated_types.len(),
-        "hints": hints,
-    })))
+    Ok(json_enveloped(
+        service,
+        json!({
+            "scope": view.scope,
+            "total_type_count": view.total_type_count,
+            "truncated": view.truncated,
+            "fallback": view.fallback_from_references,
+            "nodes": nodes,
+            "edges": edges,
+            "isolated_count": view.isolated_types.len(),
+            "hints": hints,
+        }),
+    ))
 }
 
 /// 单个端点每侧最多返回的参与方数量(紧凑输出预算)。
@@ -499,12 +505,15 @@ pub(super) fn query_contracts(service: &GraphService, args: &Value) -> Result<Va
             view.summary.orphan_server_count
         ));
     }
-    Ok(json_text(json!({
-        "summary": view.summary,
-        "endpoints": endpoints,
-        "truncated": view.truncated || trimmed,
-        "hints": hints,
-    })))
+    Ok(json_enveloped(
+        service,
+        json!({
+            "summary": view.summary,
+            "endpoints": endpoints,
+            "truncated": view.truncated || trimmed,
+            "hints": hints,
+        }),
+    ))
 }
 
 /// 每张表每侧最多列出的读写参与方数量(紧凑输出预算)。
@@ -634,16 +643,19 @@ pub(super) fn query_tables(service: &GraphService, args: &Value) -> Result<Value
             ownership.summary.implicit_count
         ));
     }
-    Ok(json_text(json!({
-        "summary": {
-            "total_tables": ownership.summary.total_tables,
-            "shared_write_count": ownership.summary.shared_write_count,
-            "implicit_count": ownership.summary.implicit_count,
-        },
-        "tables": tables,
-        "truncated": truncated,
-        "hints": hints,
-    })))
+    Ok(json_enveloped(
+        service,
+        json!({
+            "summary": {
+                "total_tables": ownership.summary.total_tables,
+                "shared_write_count": ownership.summary.shared_write_count,
+                "implicit_count": ownership.summary.implicit_count,
+            },
+            "tables": tables,
+            "truncated": truncated,
+            "hints": hints,
+        }),
+    ))
 }
 
 fn parties_by_id(view: &DataModelView) -> BTreeMap<&str, &DataPartyNode> {
@@ -883,30 +895,36 @@ pub(super) fn query_architecture_check(
             "标签由路径频次与度中心性派生,不做语义猜测;错位候选只表示「耦合强于自身物理分组」,重构前请核对 evidence 的 file:line。"
                 .into(),
         );
-        return Ok(json_text(json!({
-            "mode": "cluster",
-            "summary": view.summary,
-            "clusters": clusters,
-            "edges": edges,
-            "isolated_files": view.isolated_files,
-            "hints": notes,
-        })));
+        return Ok(json_enveloped(
+            service,
+            json!({
+                "mode": "cluster",
+                "summary": view.summary,
+                "clusters": clusters,
+                "edges": edges,
+                "isolated_files": view.isolated_files,
+                "hints": notes,
+            }),
+        ));
     }
 
     let root = service.root();
     let Some(path) = find_arch_spec(Path::new(&root)) else {
-        return Ok(json_text(json!({
-            "mode": "reflexion",
-            "configured": false,
-            "config_path": "codegraph.arch.toml",
-            "summary": Value::Null,
-            "divergences": [],
-            "absent": [],
-            "unmapped": [],
-            "hints": [format!(
-                "工作区 {root} 没有 codegraph.arch.toml;先运行 `codegraph arch init` 生成草案,或改用 mode=\"cluster\""
-            )],
-        })));
+        return Ok(json_enveloped(
+            service,
+            json!({
+                "mode": "reflexion",
+                "configured": false,
+                "config_path": "codegraph.arch.toml",
+                "summary": Value::Null,
+                "divergences": [],
+                "absent": [],
+                "unmapped": [],
+                "hints": [format!(
+                    "工作区 {root} 没有 codegraph.arch.toml;先运行 `codegraph arch init` 生成草案,或改用 mode=\"cluster\""
+                )],
+            }),
+        ));
     };
     let spec = load_arch_spec(&path).map_err(|error| ToolError::invalid(error.to_string()))?;
     let view = reflexion_view(
@@ -978,18 +996,21 @@ pub(super) fn query_architecture_check(
             "结果已到 limit({limit}),请用 scope/violations_only 收窄。"
         ));
     }
-    Ok(json_text(json!({
-        "mode": "reflexion",
-        "configured": true,
-        "config_path": "codegraph.arch.toml",
-        "summary": view.summary,
-        "modules": view.modules,
-        "divergences": divergences,
-        "absent": absent,
-        "unmapped": unmapped,
-        "truncated": view.truncated,
-        "hints": notes,
-    })))
+    Ok(json_enveloped(
+        service,
+        json!({
+            "mode": "reflexion",
+            "configured": true,
+            "config_path": "codegraph.arch.toml",
+            "summary": view.summary,
+            "modules": view.modules,
+            "divergences": divergences,
+            "absent": absent,
+            "unmapped": unmapped,
+            "truncated": view.truncated,
+            "hints": notes,
+        }),
+    ))
 }
 
 /// `export_diagram`:把 11 个视图里的任意一个导成 Mermaid / D2 / LikeC4 文本。
@@ -1052,15 +1073,18 @@ pub(super) fn export_diagram(service: &GraphService, args: &Value) -> Result<Val
     };
     let document = export_view(&graph, &graph_file, view, &request, &options, spec.as_ref())
         .map_err(ToolError::invalid)?;
-    Ok(json_text(json!({
-        "format": document.format.as_str(),
-        "view": document.view.as_str(),
-        "dsl": document.content,
-        "truncated": document.truncated,
-        "node_count": document.node_count,
-        "edge_count": document.edge_count,
-        "hints": document.hints,
-    })))
+    Ok(json_enveloped(
+        service,
+        json!({
+            "format": document.format.as_str(),
+            "view": document.view.as_str(),
+            "dsl": document.content,
+            "truncated": document.truncated,
+            "node_count": document.node_count,
+            "edge_count": document.edge_count,
+            "hints": document.hints,
+        }),
+    ))
 }
 
 pub(super) fn query_events(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
@@ -1152,15 +1176,18 @@ pub(super) fn query_events(service: &GraphService, args: &Value) -> Result<Value
             "结果已到 limit({limit}),请用 broker/health/topic_prefix/scope 收窄。"
         ));
     }
-    Ok(json_text(json!({
-        "summary": view.summary,
-        "channels": channels,
-        "publishers": party(EventSide::Publisher),
-        "consumers": party(EventSide::Consumer),
-        "edges": edges,
-        "truncated": view.truncated,
-        "hints": notes,
-    })))
+    Ok(json_enveloped(
+        service,
+        json!({
+            "summary": view.summary,
+            "channels": channels,
+            "publishers": party(EventSide::Publisher),
+            "consumers": party(EventSide::Consumer),
+            "edges": edges,
+            "truncated": view.truncated,
+            "hints": notes,
+        }),
+    ))
 }
 
 /// `brokers` 接受单值或数组,取值与 [`EventBroker::as_str`] 一致。

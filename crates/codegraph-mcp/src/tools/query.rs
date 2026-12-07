@@ -20,9 +20,10 @@
 use std::collections::{BTreeSet, HashSet};
 
 use codegraph_core::{
-    ContextSide, DEFAULT_IMPACT_RELATIONS, Node, NodeKind, QueryOptions, Relation, SymbolQuery,
-    callees, callers, code_map as core_code_map, impact_many, import_cycles as core_import_cycles,
-    search, symbol_context as core_symbol_context, trace_paths,
+    CallSite, ContextSide, DEFAULT_IMPACT_RELATIONS, Graph, Node, NodeKind, QueryOptions, Relation,
+    SymbolQuery, callees, callers, code_map as core_code_map, impact_many,
+    import_cycles as core_import_cycles, search, symbol_context as core_symbol_context,
+    trace_paths,
 };
 use serde_json::{Value, json};
 
@@ -30,9 +31,48 @@ use crate::micro;
 use crate::service::GraphService;
 
 use super::{
-    ToolError, WalkDirection, add_notes, graph, hints, json_text, optional_usize, required_str,
-    resolve, ui_json_text,
+    EnvelopeContext, ResponseFormat, ToolError, WalkDirection, add_notes, attach_envelope, graph,
+    hints, json_text, optional_usize, parse_format, required_str, resolve, ui_json_text,
+    unresolved_sample,
 };
+
+/// `detailed` 模式给已序列化的命中条目补定义范围与语言(全部来自图内节点)。
+fn annotate_detailed(graph: &Graph, entries: &mut [Value]) {
+    for entry in entries {
+        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        let Some(node) = graph.node(&id) else {
+            continue;
+        };
+        let Some(object) = entry.as_object_mut() else {
+            continue;
+        };
+        object.insert("end_line".into(), json!(node.end_line));
+        if let Some(language) = &node.language {
+            object.insert("language".into(), json!(language));
+        }
+    }
+}
+
+/// 生产代码优先的稳定排序键:测试文件排在后面(`false < true`),桶内保持原顺序。
+fn production_key(site: &CallSite) -> bool {
+    Node::file(&site.node_file).is_test_heuristic()
+}
+
+/// `detailed` 模式下把目标文件的未解析引用样本挂进结果。
+fn attach_unresolved_refs(service: &GraphService, result: &mut Value, file: Option<&str>) {
+    let Some(file) = file.filter(|file| !file.is_empty()) else {
+        return;
+    };
+    let refs = unresolved_sample(service, file, 10);
+    if refs.is_empty() {
+        return;
+    }
+    if let Some(object) = result.as_object_mut() {
+        object.insert("unresolved_refs".into(), Value::Array(refs));
+    }
+}
 
 pub(super) fn find_symbol(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
     let text = required_str(args, "query")?;
@@ -57,6 +97,15 @@ pub(super) fn find_symbol(service: &GraphService, args: &Value) -> Result<Value,
     if hits.is_empty() || file_only {
         add_notes(&mut result, &hints(service, file_only, None));
     }
+    attach_envelope(
+        service,
+        &mut result,
+        EnvelopeContext {
+            zero_callers: false,
+            target_file: None,
+            target_lang: None,
+        },
+    );
     Ok(json_text(result))
 }
 
@@ -68,6 +117,7 @@ pub(super) fn walk(
     let symbol = required_str(args, "symbol")?;
     let depth = optional_usize(args, "depth", 1);
     let limit = optional_usize(args, "limit", 30);
+    let format = parse_format(args)?;
     let graph = graph(service)?;
     let target = resolve(&graph, symbol)?;
     let options = QueryOptions {
@@ -75,12 +125,24 @@ pub(super) fn walk(
         limit,
         ..Default::default()
     };
-    let sites = match direction {
+    let mut sites = match direction {
         WalkDirection::Callers => callers(&graph, &target, &options),
         WalkDirection::Callees => callees(&graph, &target, &options),
     };
-    let mut result = json!({ "target": target, "sites": sites });
-    let target_lang = graph.node(&target).and_then(|n| n.language.as_deref());
+    // 生产代码优先:测试里的调用方排在后面,桶内保持 core 原有的深度/文件/行顺序。
+    sites.sort_by_key(production_key);
+    let target_node = graph.node(&target);
+    let target_file = target_node
+        .map(|node| node.file.as_str())
+        .filter(|file| !file.is_empty());
+    let target_lang = target_node.and_then(|node| node.language.as_deref());
+    let mut site_values = json!(sites);
+    if format == ResponseFormat::Detailed
+        && let Some(entries) = site_values.as_array_mut()
+    {
+        annotate_detailed(&graph, entries);
+    }
+    let mut result = json!({ "target": target, "sites": site_values });
     if sites.is_empty() {
         let mut notes = hints(service, false, target_lang);
         if let Some(file) = graph
@@ -105,6 +167,18 @@ pub(super) fn walk(
             )],
         );
     }
+    if format == ResponseFormat::Detailed {
+        attach_unresolved_refs(service, &mut result, target_file);
+    }
+    attach_envelope(
+        service,
+        &mut result,
+        EnvelopeContext {
+            zero_callers: direction == WalkDirection::Callers && sites.is_empty(),
+            target_file,
+            target_lang,
+        },
+    );
     Ok(ui_json_text(
         match direction {
             WalkDirection::Callers => "callers",
@@ -155,6 +229,18 @@ pub(super) fn trace_path(service: &GraphService, args: &Value) -> Result<Value, 
         let lang = graph.node(&from).and_then(|n| n.language.as_deref());
         add_notes(&mut value, &hints(service, false, lang));
     }
+    attach_envelope(
+        service,
+        &mut value,
+        EnvelopeContext {
+            zero_callers: false,
+            target_file: graph
+                .node(&from)
+                .map(|node| node.file.as_str())
+                .filter(|file| !file.is_empty()),
+            target_lang: graph.node(&from).and_then(|node| node.language.as_deref()),
+        },
+    );
     Ok(ui_json_text("trace_path", args, &graph, &value))
 }
 
@@ -176,6 +262,7 @@ pub(super) fn impact(service: &GraphService, args: &Value) -> Result<Value, Tool
     }
     let depth = optional_usize(args, "depth", 2);
     let limit = optional_usize(args, "limit", 50);
+    let format = parse_format(args)?;
     let hide_tests = args
         .get("hide_tests")
         .and_then(Value::as_bool)
@@ -215,6 +302,8 @@ pub(super) fn impact(service: &GraphService, args: &Value) -> Result<Value, Tool
             .files
             .retain(|file| !Node::file(&file.file).is_test_heuristic());
     }
+    // 生产代码优先:测试调用方排在后面,桶内保持 core 原有的排序。
+    result.sites.sort_by_key(production_key);
     let target_files: BTreeSet<&str> = resolved
         .iter()
         .filter_map(|id| graph.node(id).map(|node| node.file.as_str()))
@@ -229,6 +318,11 @@ pub(super) fn impact(service: &GraphService, args: &Value) -> Result<Value, Tool
         && let Some(object) = value.as_object_mut()
     {
         object.insert("unresolved_in_targets".into(), json!(unresolved_in_targets));
+    }
+    if format == ResponseFormat::Detailed
+        && let Some(entries) = value.get_mut("sites").and_then(Value::as_array_mut)
+    {
+        annotate_detailed(&graph, entries);
     }
     let site_count = value
         .get("sites")
@@ -248,6 +342,31 @@ pub(super) fn impact(service: &GraphService, args: &Value) -> Result<Value, Tool
             )],
         );
     }
+    let files_empty = value
+        .get("files")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if format == ResponseFormat::Detailed {
+        let file = resolved
+            .first()
+            .and_then(|id| graph.node(id))
+            .map(|node| node.file.clone())
+            .filter(|file| !file.is_empty());
+        attach_unresolved_refs(service, &mut value, file.as_deref());
+    }
+    attach_envelope(
+        service,
+        &mut value,
+        EnvelopeContext {
+            zero_callers: files_empty,
+            target_file: resolved
+                .first()
+                .and_then(|id| graph.node(id))
+                .map(|node| node.file.as_str())
+                .filter(|file| !file.is_empty()),
+            target_lang,
+        },
+    );
     Ok(ui_json_text("impact", args, &graph, &value))
 }
 
@@ -260,6 +379,7 @@ pub(super) fn symbol_context(service: &GraphService, args: &Value) -> Result<Val
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let limit = optional_usize(args, "limit", 40).clamp(1, 100);
+    let format = parse_format(args)?;
     let relation_filter: Option<HashSet<Relation>> = match args.get("relations") {
         None | Some(Value::Null) => None,
         Some(Value::Array(values)) if values.is_empty() => None,
@@ -436,9 +556,30 @@ pub(super) fn symbol_context(service: &GraphService, args: &Value) -> Result<Val
             json!({ "count": unresolved.len(), "sample": sample }),
         );
     }
+    if format == ResponseFormat::Detailed {
+        for side in ["inbound", "outbound"] {
+            if let Some(entries) = result.get_mut(side).and_then(Value::as_array_mut) {
+                annotate_detailed(&graph, entries);
+            }
+        }
+        attach_unresolved_refs(service, &mut result, Some(focus.file.as_str()));
+    }
+    let zero_callers = result
+        .get("inbound")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
     let target_lang = graph.node(&target).and_then(|n| n.language.as_deref());
     let notes = hints(service, false, target_lang);
     add_notes(&mut result, &notes);
+    attach_envelope(
+        service,
+        &mut result,
+        EnvelopeContext {
+            zero_callers,
+            target_file: Some(focus.file.as_str()).filter(|file| !file.is_empty()),
+            target_lang,
+        },
+    );
     Ok(json_text(result))
 }
 
@@ -458,7 +599,16 @@ pub(super) fn code_map(service: &GraphService, args: &Value) -> Result<Value, To
 
 pub(super) fn graph_stats(service: &GraphService) -> Result<Value, ToolError> {
     let graph = graph(service)?;
-    let stats = serde_json::to_value(graph.stats()).map_err(ToolError::internal)?;
+    let mut stats = serde_json::to_value(graph.stats()).map_err(ToolError::internal)?;
+    attach_envelope(
+        service,
+        &mut stats,
+        EnvelopeContext {
+            zero_callers: false,
+            target_file: None,
+            target_lang: None,
+        },
+    );
     Ok(json_text(stats))
 }
 
@@ -466,16 +616,44 @@ pub(super) fn import_cycles(service: &GraphService, args: &Value) -> Result<Valu
     let max = optional_usize(args, "max", 20);
     let graph = graph(service)?;
     let cycles = core_import_cycles(&graph, max);
-    Ok(json_text(json!({ "cycles": cycles })))
+    let mut value = json!({ "cycles": cycles });
+    attach_envelope(
+        service,
+        &mut value,
+        EnvelopeContext {
+            zero_callers: false,
+            target_file: None,
+            target_lang: None,
+        },
+    );
+    Ok(json_text(value))
 }
 
 pub(super) fn status(service: &GraphService) -> Result<Value, ToolError> {
-    let status = serde_json::to_value(service.status()).map_err(ToolError::internal)?;
+    let mut status = serde_json::to_value(service.status()).map_err(ToolError::internal)?;
+    attach_envelope(
+        service,
+        &mut status,
+        EnvelopeContext {
+            zero_callers: false,
+            target_file: None,
+            target_lang: None,
+        },
+    );
     Ok(json_text(status))
 }
 
 pub(super) fn refresh(service: &GraphService) -> Result<Value, ToolError> {
     let status = service.reload().map_err(ToolError::internal)?;
-    let status = serde_json::to_value(status).map_err(ToolError::internal)?;
+    let mut status = serde_json::to_value(status).map_err(ToolError::internal)?;
+    attach_envelope(
+        service,
+        &mut status,
+        EnvelopeContext {
+            zero_callers: false,
+            target_file: None,
+            target_lang: None,
+        },
+    );
     Ok(json_text(status))
 }

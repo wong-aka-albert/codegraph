@@ -74,6 +74,22 @@ impl ToolError {
             message: error.to_string(),
         }
     }
+
+    /// 工作区尚未建索引:`NotFound` 不是故障,要给下一步动作而不是 `isError: true`。
+    fn graph_missing(message: impl Into<String>) -> Self {
+        Self {
+            code: "GRAPH_MISSING".into(),
+            message: message.into(),
+        }
+    }
+
+    /// 业务层可恢复状态(未建索引 / 未命中 / 符号歧义)不应以 `isError: true` 触发宿主弃用。
+    pub fn is_recoverable(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "NOT_FOUND" | "AMBIGUOUS" | "GRAPH_MISSING"
+        )
+    }
 }
 
 impl std::fmt::Display for ToolError {
@@ -106,7 +122,13 @@ pub fn definitions() -> Value {
                 "properties": {
                     "symbol": { "type": "string", "description": "符号名、节点 ID 或路径" },
                     "depth": { "type": "integer", "minimum": 1, "maximum": 4, "default": 1 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 30 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 30 },
+                    "format": {
+                        "type": "string",
+                        "enum": ["concise", "detailed"],
+                        "default": "concise",
+                        "description": "输出粒度：concise 为紧凑摘要（默认），detailed 额外附带节点 end_line、language 及文件内未解析引用（最多 10 条）"
+                    }
                 },
                 "required": ["symbol"]
             }
@@ -119,7 +141,13 @@ pub fn definitions() -> Value {
                 "properties": {
                     "symbol": { "type": "string", "description": "符号名、节点 ID 或路径" },
                     "depth": { "type": "integer", "minimum": 1, "maximum": 4, "default": 1 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 30 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 30 },
+                    "format": {
+                        "type": "string",
+                        "enum": ["concise", "detailed"],
+                        "default": "concise",
+                        "description": "输出粒度：concise 为紧凑摘要（默认），detailed 额外附带节点 end_line、language 及文件内未解析引用（最多 10 条）"
+                    }
                 },
                 "required": ["symbol"]
             }
@@ -166,6 +194,12 @@ pub fn definitions() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "可选:是否从结果中过滤测试代码"
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["concise", "detailed"],
+                        "default": "concise",
+                        "description": "输出粒度：concise 为紧凑摘要（默认），detailed 额外附带节点 end_line、language 及文件内未解析引用（最多 10 条）"
                     }
                 },
                 "required": []
@@ -186,7 +220,13 @@ pub fn definitions() -> Value {
                         "description": "可选:过滤边关系(calls/references/has_field/implements/inherits/imports/uses)"
                     },
                     "hide_tests": { "type": "boolean", "default": false, "description": "可选:是否隐藏测试邻域" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 40 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 40 },
+                    "format": {
+                        "type": "string",
+                        "enum": ["concise", "detailed"],
+                        "default": "concise",
+                        "description": "输出粒度：concise 为紧凑摘要（默认），detailed 额外附带节点 end_line、language 及文件内未解析引用（最多 10 条）"
+                    }
                 },
                 "required": ["symbol"]
             }
@@ -382,13 +422,111 @@ pub fn definitions() -> Value {
     ]);
     for tool in definitions.as_array_mut().into_iter().flatten() {
         let name = tool["name"].as_str().unwrap_or_default();
-        if micro::UI_TOOLS.contains(&name)
-            && let Some(object) = tool.as_object_mut()
-        {
-            object.insert("_meta".into(), micro::definition_meta());
+        let ui_tool = micro::UI_TOOLS.contains(&name);
+        if let Some(object) = tool.as_object_mut() {
+            if ui_tool {
+                object.insert("_meta".into(), micro::definition_meta());
+            }
+            // 19 个工具都不写工作区源码:`refresh` 只把磁盘图文件重载进内存,
+            // 所以统一标只读 + 幂等 + 非破坏 + 不开外部世界。
+            object.insert(
+                "annotations".into(),
+                json!({
+                    "readOnlyHint": true,
+                    "idempotentHint": true,
+                    "destructiveHint": false,
+                    "openWorldHint": false
+                }),
+            );
         }
     }
     definitions
+}
+
+/// 首轮精简核心面暴露的 9 个高正交工具名。
+pub const CORE_TOOLS: [&str; 9] = [
+    "find_symbol",
+    "symbol_context",
+    "impact",
+    "trace_path",
+    "code_map",
+    "query_contracts",
+    "query_tables",
+    "query_architecture_check",
+    "status",
+];
+
+/// MCP `tools/list` 暴露的工具档位。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Toolset {
+    /// 首轮精简核心面(9 个高正交工具,控 Schema token 预算)。
+    Core,
+    /// 全量 19 个工具(默认库行为,兼容历史客户端)。
+    #[default]
+    Full,
+}
+
+/// 按档位返回 `tools/list` 的工具数组;顺序始终跟随 [`definitions`] 的声明顺序。
+///
+/// 档位只收敛 `tools/list`,不限制 `tools/call`:旧 Prompt 与内嵌微视图仍可调度全部工具。
+pub fn definitions_for(toolset: Toolset) -> Value {
+    let all = definitions();
+    match toolset {
+        Toolset::Full => all,
+        Toolset::Core => Value::Array(
+            all.as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter(|tool| {
+                            tool["name"]
+                                .as_str()
+                                .is_some_and(|name| CORE_TOOLS.contains(&name))
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+    }
+}
+
+/// `tools/call` 的统一响应包装:可恢复状态转 `isError: false` 并给出下一步动作。
+///
+/// 未建索引 / 符号未命中 / 符号多义都是"这次没问到",不是服务坏了。用
+/// `isError: true` 回它们会让 agent 判定工具不可用而整体放弃,所以这里换成
+/// `status` + `code` + `next_step` 的引导体。
+pub fn call_response(service: &GraphService, name: &str, args: &Value) -> Value {
+    match call(service, name, args) {
+        Ok(value) => value,
+        Err(error) if error.is_recoverable() => {
+            let (status, next_step) = match error.code.as_str() {
+                "NOT_FOUND" => (
+                    "not_found",
+                    "先调用 find_symbol 按短名/文件片段搜索;若目标属于字符串配置或未覆盖语言,请改用 grep/rg。",
+                ),
+                "AMBIGUOUS" => (
+                    "ambiguous",
+                    "从 message 列出的候选中复制完整节点 ID(`<file>::<scope>::<name>`),重新调用本工具。",
+                ),
+                _ => (
+                    "graph_missing",
+                    "工作区尚未生成图索引:在终端执行 `codegraph index .` 后重试(当前可先用 grep/read 继续)。",
+                ),
+            };
+            let payload = json!({
+                "status": status,
+                "code": &error.code,
+                "message": &error.message,
+                "next_step": next_step,
+            });
+            match serde_json::to_string(&payload) {
+                Ok(text) => protocol::text_result(text, false),
+                Err(_) => protocol::text_result(error.to_string(), false),
+            }
+        }
+        Err(error) => protocol::text_result(error.to_string(), true),
+    }
 }
 
 /// 调度一次工具调用。
@@ -458,9 +596,175 @@ fn check_arguments(name: &str, args: &Value) -> Result<(), ToolError> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WalkDirection {
+pub(super) enum WalkDirection {
     Callers,
     Callees,
+}
+
+/// 工具响应的粒度。
+///
+/// `Concise` 是默认紧凑摘要(单行、省 token);`Detailed` 追加节点定义范围
+/// (`end_line` / `language`)与目标文件内的未解析引用,**仍然只读图内字段与
+/// `GraphService` 已持有的清单,不读磁盘源码**。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ResponseFormat {
+    /// 紧凑摘要。
+    #[default]
+    Concise,
+    /// 附带定义范围与文件内未解析引用。
+    Detailed,
+}
+
+/// 解析可选的 `format` 参数;未知取值直接报参数错误(静默回落会让调用方以为拿到了明细)。
+pub(super) fn parse_format(args: &Value) -> Result<ResponseFormat, ToolError> {
+    match strict_text_argument(args, "format")?.as_deref() {
+        None | Some("concise") => Ok(ResponseFormat::Concise),
+        Some("detailed") => Ok(ResponseFormat::Detailed),
+        Some(other) => Err(ToolError::invalid(format!(
+            "format 仅支持 concise 或 detailed;收到 {other}"
+        ))),
+    }
+}
+
+/// [`attach_envelope`] 的调用侧事实:工具自己知道"零调用方"与目标文件/语言,
+/// 信封只负责把它们翻译成统一的诚实度字段。
+pub(super) struct EnvelopeContext<'a> {
+    /// 本次结果是"没找到调用方"这类可能被误读成"可以安全删除"的结论。
+    pub zero_callers: bool,
+    /// 目标节点所在文件(用于汇报该文件内的未解析引用数)。
+    pub target_file: Option<&'a str>,
+    /// 目标节点语言(用于只汇报该语言的覆盖率缺口)。
+    pub target_lang: Option<&'a str>,
+}
+
+/// 给工具结果挂上 `freshness` 新鲜度、静态盲区警示与未解析引用计数。
+///
+/// 只追加缺失字段:已有同名字段(例如 `symbol_context` 自己的
+/// `unresolved_in_file{count,sample}`)不会被覆盖;已有 `note`/`notes` 也只在
+/// 后面并入新提示,不替换业务原文。
+pub(super) fn attach_envelope(
+    service: &GraphService,
+    result: &mut Value,
+    ctx: EnvelopeContext<'_>,
+) {
+    let status = service.status();
+    let stale = status.index.stale.as_ref();
+    let stale_changed = stale.map_or(0, |report| report.changed);
+    let stale_removed = stale.map_or(0, |report| report.removed);
+    let state = if stale.is_some_and(|report| report.is_stale()) {
+        "stale"
+    } else {
+        match status.index.state {
+            codegraph_core::IndexState::Ready => "ready",
+            codegraph_core::IndexState::Missing => "missing",
+            codegraph_core::IndexState::Failed => "failed",
+        }
+    };
+    if let Some(object) = result.as_object_mut() {
+        object.insert(
+            "freshness".into(),
+            json!({
+                "state": state,
+                "stale_changed": stale_changed,
+                "stale_removed": stale_removed,
+            }),
+        );
+        if ctx.zero_callers {
+            object.insert(
+                "blindspot_warning".into(),
+                Value::String(
+                    "静态分析未找到调用方，但不构成可安全删除的充分证明；动态分发、宏展开、反射、字符串调用或未覆盖语言请辅以 grep 核验。"
+                        .into(),
+                ),
+            );
+        }
+        if let Some(file) = ctx.target_file.filter(|file| !file.is_empty()) {
+            let unresolved = service.unresolved_in_file(file).len();
+            if unresolved > 0 && !object.contains_key("unresolved_in_file") {
+                object.insert("unresolved_in_file".into(), json!(unresolved));
+            }
+        }
+    }
+    let extra_notes = hints(service, false, ctx.target_lang);
+    append_notes(result, &extra_notes);
+}
+
+/// 视图/治理类工具的统一出口:先挂信封再序列化成单行 JSON。
+///
+/// 视图工具的返回体本来就是整块 `json!({...})`,统一走这里可以保证
+/// 8 个视图工具都带同一份 `freshness`,不会漏掉某条早退分支。
+pub(super) fn json_enveloped(service: &GraphService, mut payload: Value) -> Value {
+    attach_envelope(
+        service,
+        &mut payload,
+        EnvelopeContext {
+            zero_callers: false,
+            target_file: None,
+            target_lang: None,
+        },
+    );
+    json_text(payload)
+}
+
+/// 目标文件内的未解析/多义引用样本(`detailed` 模式用;只读清单,不读源码)。
+pub(super) fn unresolved_sample(service: &GraphService, file: &str, max: usize) -> Vec<Value> {
+    if file.is_empty() {
+        return Vec::new();
+    }
+    service
+        .unresolved_in_file(file)
+        .iter()
+        .take(max)
+        .map(|item| {
+            json!({
+                "name": item.name,
+                "relation": item.relation,
+                "line": item.line,
+            })
+        })
+        .collect()
+}
+
+/// 把提示并进结果:保留已有 `note`/`notes` 原文顺序,按出现顺序去重。
+fn append_notes(result: &mut Value, extra: &[String]) {
+    if extra.is_empty() {
+        return;
+    }
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    let mut merged: Vec<String> = Vec::new();
+    match object.get("note") {
+        Some(Value::String(only)) => merged.push(only.clone()),
+        Some(_) => {}
+        None => {}
+    }
+    if let Some(Value::Array(notes)) = object.get("notes") {
+        for note in notes {
+            if let Some(text) = note.as_str() {
+                merged.push(text.to_string());
+            }
+        }
+    }
+    for note in extra {
+        merged.push(note.clone());
+    }
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    merged.retain(|note| seen.insert(note.clone()));
+    object.remove("note");
+    object.remove("notes");
+    match merged.len() {
+        0 => {}
+        1 => {
+            object.insert("note".into(), Value::String(merged.remove(0)));
+        }
+        _ => {
+            object.insert(
+                "notes".into(),
+                Value::Array(merged.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -569,7 +873,11 @@ fn export_diagram_tool(service: &GraphService, args: &Value) -> Result<Value, To
 /// 空结果时附带的口径提示:索引过期 / 相关语言未被抽取。
 ///
 /// 传入 `target_lang` 时只汇报该目标自身的未覆盖语言，避免查已抽取的 TS/Rust 时误报无关的 shell 覆盖率。
-fn hints(service: &GraphService, file_only: bool, target_lang: Option<&str>) -> Vec<String> {
+pub(super) fn hints(
+    service: &GraphService,
+    file_only: bool,
+    target_lang: Option<&str>,
+) -> Vec<String> {
     let status = service.status();
     let mut notes = Vec::new();
     if let Some(stale) = status.index.stale.as_ref()
@@ -607,7 +915,7 @@ fn hints(service: &GraphService, file_only: bool, target_lang: Option<&str>) -> 
 }
 
 /// 把提示拼进结果:单条用 `note`,多条用 `notes`。
-fn add_notes(result: &mut Value, notes: &[String]) {
+pub(super) fn add_notes(result: &mut Value, notes: &[String]) {
     if let Some(object) = result.as_object_mut() {
         match notes {
             [] => {}
@@ -629,7 +937,7 @@ fn add_notes(result: &mut Value, notes: &[String]) {
 }
 
 /// 读取「单值或字符串数组」参数;缺省为空。
-fn argument_tokens(args: &Value, key: &str) -> Result<Vec<String>, ToolError> {
+pub(super) fn argument_tokens(args: &Value, key: &str) -> Result<Vec<String>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::String(token)) => Ok(split_tokens(token)),
@@ -650,7 +958,7 @@ fn argument_tokens(args: &Value, key: &str) -> Result<Vec<String>, ToolError> {
 }
 
 /// 逗号分隔兼容:`protocol: "http,mcp"` 与 `["http","mcp"]` 等价。
-fn split_tokens(value: &str) -> Vec<String> {
+pub(super) fn split_tokens(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
@@ -659,7 +967,7 @@ fn split_tokens(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn optional_text(args: &Value, key: &str) -> Option<String> {
+pub(super) fn optional_text(args: &Value, key: &str) -> Option<String> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -668,7 +976,7 @@ fn optional_text(args: &Value, key: &str) -> Option<String> {
 }
 
 /// 可选字符串参数:类型不对直接报参数错误(静默忽略会让调用方以为过滤生效了)。
-fn strict_text_argument(args: &Value, key: &str) -> Result<Option<String>, ToolError> {
+pub(super) fn strict_text_argument(args: &Value, key: &str) -> Result<Option<String>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => {
@@ -679,11 +987,15 @@ fn strict_text_argument(args: &Value, key: &str) -> Result<Option<String>, ToolE
     }
 }
 
-fn graph(service: &GraphService) -> Result<Arc<Graph>, ToolError> {
-    service.graph().map_err(ToolError::internal)
+pub(super) fn graph(service: &GraphService) -> Result<Arc<Graph>, ToolError> {
+    service.graph().map_err(|error| match &error {
+        // 未建索引是常态入口(agent 第一次调用还没 index),要可恢复而不是内部错误。
+        codegraph_core::CodeGraphError::NotFound(_) => ToolError::graph_missing(error.to_string()),
+        _ => ToolError::internal(&error),
+    })
 }
 
-fn resolve(graph: &Graph, value: &str) -> Result<String, ToolError> {
+pub(super) fn resolve(graph: &Graph, value: &str) -> Result<String, ToolError> {
     resolve_target(graph, value).map_err(|error| {
         let mut message = error.to_string();
         match error {
@@ -721,17 +1033,17 @@ fn resolve(graph: &Graph, value: &str) -> Result<String, ToolError> {
     })
 }
 
-fn json_text(value: Value) -> Value {
+pub(super) fn json_text(value: Value) -> Value {
     let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
     protocol::text_result(text, false)
 }
 
-fn ui_json_text(name: &str, args: &Value, graph: &Graph, value: &Value) -> Value {
+pub(super) fn ui_json_text(name: &str, args: &Value, graph: &Graph, value: &Value) -> Value {
     let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".into());
     micro::attach_text(name, args, graph, value, text)
 }
 
-fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+pub(super) fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -739,7 +1051,7 @@ fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
         .ok_or_else(|| ToolError::invalid(format!("缺少参数 {key}(非空字符串)")))
 }
 
-fn optional_usize(args: &Value, key: &str, default: usize) -> usize {
+pub(super) fn optional_usize(args: &Value, key: &str, default: usize) -> usize {
     args.get(key)
         .and_then(Value::as_u64)
         .map(|value| value as usize)
@@ -762,7 +1074,7 @@ fn check_root(service: &GraphService, args: &Value) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn normalize_path(path: &str) -> String {
+pub(super) fn normalize_path(path: &str) -> String {
     let mut value = path.replace('\\', "/");
     while value.ends_with('/') {
         value.pop();

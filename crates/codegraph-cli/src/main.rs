@@ -30,7 +30,7 @@ use codegraph_core::{
     find_arch_spec, impact_many, import_cycles, load_arch_spec, reflexion_view, resolve_target,
     search,
 };
-use codegraph_mcp::{GraphService, McpServer};
+use codegraph_mcp::{GraphService, McpServer, Toolset};
 use codegraph_rust::RustExtractor;
 use codegraph_viz_server::Bridge;
 
@@ -215,6 +215,9 @@ enum Command {
         /// 不读 `.gitignore`。
         #[arg(long)]
         no_gitignore: bool,
+        /// 向模型暴露的工具档位:`core`(默认 9 个高正交工具)或 `full`(全量 19 个)。
+        #[arg(long, value_enum, default_value_t = McpToolset::Core)]
+        toolset: McpToolset,
     },
     /// 架构治理:`codegraph.arch.toml` 四态校验与草案生成。
     Arch {
@@ -238,6 +241,24 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         dev_ui: Option<PathBuf>,
     },
+}
+
+/// `codegraph mcp --toolset` 的档位。
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum McpToolset {
+    /// 9 个高频正交工具(推荐默认,压缩首轮 Schema 上下文)。
+    Core,
+    /// 全量 19 个工具。
+    Full,
+}
+
+impl From<McpToolset> for Toolset {
+    fn from(value: McpToolset) -> Self {
+        match value {
+            McpToolset::Core => Toolset::Core,
+            McpToolset::Full => Toolset::Full,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -312,6 +333,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             exclude,
             include,
             no_gitignore,
+            toolset,
         } => mcp(
             &graph,
             root,
@@ -322,6 +344,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 include,
                 no_gitignore,
             },
+            toolset.into(),
         ),
         Command::Viz {
             graph,
@@ -974,6 +997,7 @@ fn mcp(
     auto_index: bool,
     watch: Option<u64>,
     scan: ScanOptions,
+    toolset: Toolset,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let root = root.or_else(|| infer_root(graph_path));
     let mut options = IndexOptions::default();
@@ -993,14 +1017,15 @@ fn mcp(
 
     let service = Arc::new(GraphService::open(graph_path)?);
     eprintln!(
-        "codegraph-mcp: graph={} state={:?} stale={:?}",
+        "codegraph-mcp: graph={} state={:?} stale={:?} toolset={:?}",
         display_path(graph_path),
         service.status().index.state,
         service
             .status()
             .index
             .stale
-            .map(|stale| stale.changed + stale.removed)
+            .map(|stale| stale.changed + stale.removed),
+        toolset
     );
 
     if let (Some(root), Some(interval)) = (root, watch) {
@@ -1013,7 +1038,7 @@ fn mcp(
         );
     }
 
-    McpServer::new(service).run_stdio()?;
+    McpServer::with_toolset(service, toolset).run_stdio()?;
     Ok(())
 }
 

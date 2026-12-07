@@ -1519,3 +1519,319 @@ fn not_found_with_file_prefix_suggests_file_symbols() {
         error.message
     );
 }
+
+#[test]
+fn core_toolset_exposes_9_tools_within_budget() {
+    let tools = definitions_for(Toolset::Core);
+    let names: Vec<&str> = tools
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    // 档位只做过滤,顺序必须跟随 definitions() 的声明顺序(不是 CORE_TOOLS 的书写顺序)。
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    let mut expected = CORE_TOOLS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(sorted, expected, "core 档位只暴露 9 个高正交工具");
+    let full = definitions();
+    let declared: Vec<&str> = full
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut cursor = 0usize;
+    for name in &names {
+        let found = declared[cursor..]
+            .iter()
+            .position(|candidate| candidate == name)
+            .map(|offset| cursor + offset);
+        cursor = found.unwrap_or_else(|| panic!("{name} 不在声明顺序里"));
+    }
+    for tool in tools.as_array().into_iter().flatten() {
+        assert_eq!(
+            tool["annotations"]["readOnlyHint"], true,
+            "{} 应标只读",
+            tool["name"]
+        );
+        assert_eq!(
+            tool["annotations"]["idempotentHint"], true,
+            "{} 应标幂等",
+            tool["name"]
+        );
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+    }
+    let bytes = serde_json::to_string(&tools)
+        .expect("core 档位可序列化")
+        .len();
+    assert!(bytes < 16_000, "core 档位 schema 超过 16 KB: {bytes}");
+}
+
+#[test]
+fn full_toolset_exposes_19_tools_with_annotations() {
+    let tools = definitions_for(Toolset::Full);
+    let all = tools.as_array().expect("工具数组");
+    assert_eq!(all.len(), 19, "full 档位保留全部工具");
+    for tool in all {
+        assert_eq!(
+            tool["annotations"]["readOnlyHint"], true,
+            "{} 应标只读",
+            tool["name"]
+        );
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+    }
+    // Full 与默认 definitions() 同构:档位只过滤,不改写条目。
+    assert_eq!(tools, definitions());
+    // 顺序以声明顺序为准,不是按名字排序。
+    assert_eq!(all[0]["name"], "find_symbol");
+}
+
+/// 一个带调用边 + 未解析引用的真实图文件服务(`detailed` 模式需要 `unresolved` 清单)。
+fn service_with_unresolved() -> (tempfile::TempDir, GraphService) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut graph = Graph::new();
+    graph.add_node(Node::file("src/lib.rs"));
+    graph.add_node(Node {
+        id: "src/lib.rs::run".into(),
+        label: "run".into(),
+        kind: NodeKind::Function,
+        file: "src/lib.rs".into(),
+        line: 3,
+        end_line: 7,
+        signature: Some("fn run()".into()),
+        language: Some("rust".into()),
+    });
+    graph.add_node(Node {
+        id: "src/lib.rs::main".into(),
+        label: "main".into(),
+        kind: NodeKind::Function,
+        file: "src/lib.rs".into(),
+        line: 1,
+        end_line: 2,
+        signature: Some("fn main()".into()),
+        language: Some("rust".into()),
+    });
+    graph.add_edge(Edge {
+        src: "src/lib.rs::main".into(),
+        dst: "src/lib.rs::run".into(),
+        relation: Relation::Calls,
+        confidence: Confidence::Extracted,
+        file: Some("src/lib.rs".into()),
+        line: 2,
+    });
+    let unresolved = vec![codegraph_core::UnresolvedRef {
+        src: "src/lib.rs::run".into(),
+        relation: Relation::Calls,
+        name: "missing_fn".into(),
+        qualifier: String::new(),
+        file: "src/lib.rs".into(),
+        line: 9,
+    }];
+    let root = codegraph_core::display_path(&std::fs::canonicalize(dir.path()).unwrap());
+    let graph_path = dir.path().join(".codegraph/graph.json");
+    std::fs::create_dir_all(graph_path.parent().unwrap()).unwrap();
+    GraphFile::from_parts(&graph, &root, unresolved)
+        .save_atomic(&graph_path)
+        .unwrap();
+    (dir, GraphService::open(&graph_path).unwrap())
+}
+
+#[test]
+fn envelope_reports_freshness_and_stale_counts() {
+    let (dir, service) = unbaked_service();
+    let status = call(&service, "status", &json!({})).unwrap();
+    let parsed: Value = serde_json::from_str(&text(&status)).unwrap();
+    assert_eq!(parsed["freshness"]["state"], "ready", "{parsed}");
+    assert_eq!(parsed["freshness"]["stale_changed"], 0);
+    assert_eq!(parsed["freshness"]["stale_removed"], 0);
+
+    // 源码变化后同一个信封要翻成 stale,并给出变更/删除计数。
+    std::fs::write(
+        dir.path().join("app.py"),
+        "def run():\n    pass\n\ndef added():\n    pass\n",
+    )
+    .unwrap();
+    service.refresh_stale();
+    // 空 registry 只产文件节点:这里以文件为目标,验证信封与查询结果无关。
+    let callers = call(&service, "callers", &json!({ "symbol": "app.py" })).unwrap();
+    let parsed: Value = serde_json::from_str(&text(&callers)).unwrap();
+    assert_eq!(parsed["freshness"]["state"], "stale", "{parsed}");
+    assert!(
+        parsed["freshness"]["stale_changed"].as_u64().unwrap_or(0) >= 1,
+        "{parsed}"
+    );
+
+    // 视图类工具也要带信封。
+    let arch = call(&service, "architecture", &json!({ "limit": 5 })).unwrap();
+    let parsed: Value = serde_json::from_str(&text(&arch)).unwrap();
+    assert_eq!(parsed["freshness"]["state"], "stale");
+    assert!(parsed["freshness"].get("stale_removed").is_some());
+}
+
+#[test]
+fn zero_callers_emits_blindspot_warning() {
+    // `runner` 没有任何调用方:静态零调用方不能被读成"可以安全删除"。
+    let callers = call(
+        &service(),
+        "callers",
+        &json!({ "symbol": "src/lib.rs::runner" }),
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&text(&callers)).unwrap();
+    assert_eq!(callers["isError"], false);
+    assert_eq!(parsed["sites"].as_array().map(Vec::len), Some(0));
+    assert!(
+        parsed["blindspot_warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("不构成可安全删除的充分证明")),
+        "{parsed}"
+    );
+
+    let context = call(
+        &service(),
+        "symbol_context",
+        &json!({ "symbol": "src/lib.rs::runner" }),
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&text(&context)).unwrap();
+    assert!(parsed["blindspot_warning"].is_string(), "{parsed}");
+    // 有调用方的符号不应被误挂盲区警示。
+    let run = call(&service(), "callers", &json!({ "symbol": "run" })).unwrap();
+    let parsed: Value = serde_json::from_str(&text(&run)).unwrap();
+    assert!(parsed.get("blindspot_warning").is_none(), "{parsed}");
+}
+
+#[test]
+fn detailed_format_includes_end_line_and_unresolved_refs() {
+    let (_dir, service) = service_with_unresolved();
+    let concise = call(&service, "symbol_context", &json!({ "symbol": "run" })).unwrap();
+    let parsed: Value = serde_json::from_str(&text(&concise)).unwrap();
+    assert!(
+        parsed.get("unresolved_refs").is_none(),
+        "concise 默认不膨胀: {parsed}"
+    );
+    assert_eq!(parsed["inbound"][0]["label"], "main");
+    assert!(parsed["inbound"][0].get("end_line").is_none());
+
+    let detailed = call(
+        &service,
+        "symbol_context",
+        &json!({ "symbol": "run", "format": "detailed" }),
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&text(&detailed)).unwrap();
+    assert_eq!(parsed["inbound"][0]["end_line"], 2, "{parsed}");
+    assert_eq!(parsed["inbound"][0]["language"], "rust", "{parsed}");
+    assert_eq!(
+        parsed["unresolved_refs"][0]["name"], "missing_fn",
+        "{parsed}"
+    );
+    assert_eq!(parsed["unresolved_refs"][0]["line"], 9);
+
+    // walk 系列同样支持 detailed,并且只认这两个取值。
+    let walk = call(
+        &service,
+        "callers",
+        &json!({ "symbol": "run", "format": "detailed" }),
+    )
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&text(&walk)).unwrap();
+    assert_eq!(parsed["sites"][0]["end_line"], 2, "{parsed}");
+    assert!(parsed["unresolved_refs"].is_array(), "{parsed}");
+
+    let error = call(
+        &service,
+        "callers",
+        &json!({ "symbol": "run", "format": "xml" }),
+    )
+    .expect_err("未知粒度要报参数错误");
+    assert_eq!(error.code, "INVALID_ARGUMENT");
+    assert!(error.message.contains("concise"), "{}", error.message);
+}
+
+#[test]
+fn callers_prioritizes_production_over_tests() {
+    let mut graph = Graph::new();
+    graph.add_node(Node::file("src/lib.rs"));
+    graph.add_node(Node {
+        id: "src/lib.rs::run".into(),
+        label: "run".into(),
+        kind: NodeKind::Function,
+        file: "src/lib.rs".into(),
+        line: 3,
+        end_line: 4,
+        signature: Some("fn run()".into()),
+        language: Some("rust".into()),
+    });
+    // 测试文件按文件名排在前面:不排序的话它会先出现。
+    graph.add_node(Node {
+        id: "a/check_test.rs::check".into(),
+        label: "check".into(),
+        kind: NodeKind::Function,
+        file: "a/check_test.rs".into(),
+        line: 5,
+        end_line: 6,
+        signature: Some("fn check()".into()),
+        language: Some("rust".into()),
+    });
+    graph.add_node(Node {
+        id: "z/app.rs::handler".into(),
+        label: "handler".into(),
+        kind: NodeKind::Function,
+        file: "z/app.rs".into(),
+        line: 40,
+        end_line: 41,
+        signature: Some("fn handler()".into()),
+        language: Some("rust".into()),
+    });
+    for (src, file, line) in [
+        ("a/check_test.rs::check", "a/check_test.rs", 1u32),
+        ("z/app.rs::handler", "z/app.rs", 40u32),
+    ] {
+        graph.add_edge(Edge {
+            src: src.into(),
+            dst: "src/lib.rs::run".into(),
+            relation: Relation::Calls,
+            confidence: Confidence::Extracted,
+            file: Some(file.into()),
+            line,
+        });
+    }
+    let service = GraphService::from_graph(graph, "/repo");
+    let result = call(&service, "callers", &json!({ "symbol": "src/lib.rs::run" })).unwrap();
+    let parsed: Value = serde_json::from_str(&text(&result)).unwrap();
+    let labels: Vec<&str> = parsed["sites"]
+        .as_array()
+        .map(|sites| {
+            sites
+                .iter()
+                .filter_map(|site| site["label"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        labels,
+        vec!["handler", "check"],
+        "生产代码调用方必须排在测试之前"
+    );
+
+    // impact 同一口径。
+    let impact = call(&service, "impact", &json!({ "target": "src/lib.rs::run" })).unwrap();
+    let parsed: Value = serde_json::from_str(&text(&impact)).unwrap();
+    let labels: Vec<&str> = parsed["sites"]
+        .as_array()
+        .map(|sites| {
+            sites
+                .iter()
+                .filter_map(|site| site["label"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(labels, vec!["handler", "check"]);
+}

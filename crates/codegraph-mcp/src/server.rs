@@ -1,13 +1,15 @@
 //! MCP stdio server:NDJSON JSON-RPC 2.0 循环。
 //!
 //! 本文件包含:
-//! - [`McpServer`] —持有一个 [`GraphService`],处理 `initialize`/`ping`/
+//! - [`McpServer`] —持有一个 [`GraphService`] 与 [`Toolset`],处理 `initialize`/`ping`/
 //!   `tools/list`/`tools/call`;
+//! - [`McpServer::with_toolset`] —按档位收敛 `tools/list`(调用面仍是全部工具);
 //! - [`McpServer::run_stdio`] —从 stdin 逐行读请求、向 stdout 写响应;
 //! - [`McpServer::handle_value`] —纯函数式的单请求处理,便于单测。
 //!
 //! 边界:stdout 只写协议帧;所有诊断/日志走 stderr。工具执行失败用
-//! `result.isError=true` 表达,协议错误才用 JSON-RPC `error`。
+//! `result.isError=true` 表达,协议错误才用 JSON-RPC `error`;未建索引/未命中/多义
+//! 这三类可恢复状态由 [`tools::call_response`] 转成 `isError=false` 的引导体。
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use serde_json::{Value, json};
 use crate::protocol;
 use crate::resources;
 use crate::service::GraphService;
-use crate::tools;
+use crate::tools::{self, Toolset};
 
 /// 单行请求上限(防止异常客户端让 server 无限吃内存)。
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -25,12 +27,29 @@ const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// 一个 MCP server 实例。
 pub struct McpServer {
     service: Arc<GraphService>,
+    toolset: Toolset,
 }
 
 impl McpServer {
-    /// 绑定图服务。
+    /// 绑定图服务;默认暴露全量 19 个工具。
     pub fn new(service: Arc<GraphService>) -> Self {
-        Self { service }
+        Self {
+            service,
+            toolset: Toolset::Full,
+        }
+    }
+
+    /// 绑定图服务并按档位收敛 `tools/list`。
+    ///
+    /// 档位只影响首轮暴露的工具数组;`tools/call` 仍允许调度全部 19 个工具,
+    /// 保护旧 Prompt 与内嵌微视图的内部调用。
+    pub fn with_toolset(service: Arc<GraphService>, toolset: Toolset) -> Self {
+        Self { service, toolset }
+    }
+
+    /// 当前工具档位(诊断/测试用)。
+    pub fn toolset(&self) -> Toolset {
+        self.toolset
     }
 
     /// 图服务(测试/宿主嵌入用)。
@@ -67,7 +86,7 @@ impl McpServer {
             }
             "tools/list" => Some(protocol::success(
                 id,
-                json!({ "tools": tools::definitions() }),
+                json!({ "tools": tools::definitions_for(self.toolset) }),
             )),
             "tools/call" => {
                 let name = params
@@ -78,10 +97,7 @@ impl McpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let result = match tools::call(&self.service, name, &arguments) {
-                    Ok(result) => result,
-                    Err(error) => protocol::text_result(error.to_string(), true),
-                };
+                let result = tools::call_response(&self.service, name, &arguments);
                 Some(protocol::success(id, result))
             }
             _ => Some(protocol::error(id, -32601, format!("未知方法: {method}"))),
@@ -172,6 +188,27 @@ mod tests {
         McpServer::new(Arc::new(GraphService::from_graph(graph, "/repo")))
     }
 
+    /// 两个不同文件里的同名函数:用来验证 AMBIGUOUS 的可恢复引导。
+    fn ambiguous_server() -> McpServer {
+        let mut graph = Graph::new();
+        for (id, file) in [
+            ("a/src/lib.rs::run", "a/src/lib.rs"),
+            ("b/src/lib.rs::run", "b/src/lib.rs"),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: "run".into(),
+                kind: NodeKind::Function,
+                file: file.into(),
+                line: 3,
+                end_line: 4,
+                signature: Some("fn run()".into()),
+                language: Some("rust".into()),
+            });
+        }
+        McpServer::new(Arc::new(GraphService::from_graph(graph, "/repo")))
+    }
+
     #[test]
     fn initializes_and_lists_tools() {
         let server = server();
@@ -243,6 +280,111 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(missing["result"]["isError"], true);
+    }
+
+    /// `tools/call` 的文本内容(引导体是 JSON 字符串)。
+    fn call_text(server: &McpServer, name: &str, arguments: Value) -> (Value, Value) {
+        let response = server
+            .handle_value(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .expect("tools/call 有响应");
+        assert_eq!(response["error"], Value::Null, "不应是协议错误: {response}");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        (response["result"]["isError"].clone(), parsed)
+    }
+
+    #[test]
+    fn recoverable_errors_return_is_error_false_guidance() {
+        // 未建索引:GRAPH_MISSING 要给下一步动作。
+        let missing = tempfile::tempdir().expect("临时目录");
+        let unindexed = McpServer::new(Arc::new(
+            GraphService::open(missing.path().join("graph.json")).expect("缺失图也能起服务"),
+        ));
+        let (is_error, payload) = call_text(&unindexed, "find_symbol", json!({"query": "run"}));
+        assert_eq!(is_error, false, "未建索引不应触发 isError: {payload}");
+        assert_eq!(payload["status"], "graph_missing");
+        assert_eq!(payload["code"], "GRAPH_MISSING");
+        assert!(
+            payload["next_step"]
+                .as_str()
+                .is_some_and(|step| step.contains("codegraph index")),
+            "{payload}"
+        );
+
+        // 未命中:NOT_FOUND 引导先 find_symbol 或改 grep。
+        let server = server();
+        let (is_error, payload) = call_text(&server, "callers", json!({"symbol": "nope"}));
+        assert_eq!(is_error, false, "未命中不应触发 isError: {payload}");
+        assert_eq!(payload["status"], "not_found");
+        assert_eq!(payload["code"], "NOT_FOUND");
+        assert!(
+            payload["next_step"]
+                .as_str()
+                .is_some_and(|s| s.contains("find_symbol"))
+        );
+
+        // 重名:AMBIGUOUS 引导复制完整节点 ID。
+        let (is_error, payload) =
+            call_text(&ambiguous_server(), "callers", json!({"symbol": "run"}));
+        assert_eq!(is_error, false, "重名不应触发 isError: {payload}");
+        assert_eq!(payload["status"], "ambiguous");
+        assert_eq!(payload["code"], "AMBIGUOUS");
+        assert!(
+            payload["next_step"]
+                .as_str()
+                .is_some_and(|step| step.contains("节点 ID")),
+            "{payload}"
+        );
+    }
+
+    #[test]
+    fn invalid_argument_keeps_is_error_true() {
+        let server = server();
+        // 必填缺失。
+        let (is_error, _) = call_text(&server, "find_symbol", json!({}));
+        assert_eq!(is_error, true);
+        // 未知参数(不静默忽略,直接拒绝)。
+        let (is_error, payload) =
+            call_text(&server, "find_symbol", json!({"query": "run", "path": "x"}));
+        assert_eq!(is_error, true, "{payload}");
+    }
+
+    #[test]
+    fn core_toolset_still_dispatches_full_tools_on_call() {
+        let server = McpServer::with_toolset(
+            Arc::new(GraphService::from_graph(
+                {
+                    let mut graph = Graph::new();
+                    graph.add_node(Node::file("src/lib.rs"));
+                    graph
+                },
+                "/repo",
+            )),
+            Toolset::Core,
+        );
+        let listed = server
+            .handle_value(&json!({"jsonrpc": "2.0", "id": 30, "method": "tools/list"}))
+            .expect("tools/list 有响应");
+        assert_eq!(listed["result"]["tools"].as_array().map(Vec::len), Some(9));
+
+        // core 档位只收敛 tools/list,调用面仍是全部 19 个工具。
+        for (name, arguments) in [
+            ("graph_stats", json!({})),
+            ("architecture", json!({"limit": 5})),
+            ("export_diagram", json!({"view": "architecture"})),
+        ] {
+            let (is_error, payload) = call_text(&server, name, arguments);
+            assert_eq!(is_error, false, "{name} 在 core 档位应可调度: {payload}");
+        }
+        assert_eq!(server.toolset(), Toolset::Core);
     }
 
     #[test]
