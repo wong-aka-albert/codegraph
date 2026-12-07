@@ -1,0 +1,1200 @@
+//! 视图、治理与导出类 MCP 工具实现(8 个)。
+//!
+//! 本文件包含(按工具名):
+//! - [`architecture`] —模块/分层拓扑与两模块间精确引用证据;
+//! - [`entry_flow`] —业务入口执行顺序泳道;
+//! - [`domain_model`] —预算化领域类型视图;
+//! - [`query_contracts`] —接口契约与两端联通/漂移;
+//! - [`query_tables`] —数据表读写所有权与外键;
+//! - [`query_architecture_check`] —架构聚类与规则反射违规;
+//! - [`query_events`] —事件主题发布/订阅健康度;
+//! - [`export_diagram`] —Mermaid/D2/LikeC4 导出。
+//!
+//! 私有装配辅助(都只读图内字段):
+//! - 契约: `MAX_CONTRACT_PARTIES_PER_SIDE`、`push_contract_party`、`contract_protocols`、
+//!   `contract_health`;
+//! - 数据表: `MAX_TABLE_PARTIES`、`MAX_TABLE_FOREIGN_KEYS`、`parties_by_id`、`table_parties`、
+//!   `table_foreign_keys`;
+//! - 事件: `event_brokers`、`event_health`。
+//!
+//! 入口契约与分发臂留在 `tools.rs`;本文件不得读磁盘源码,也不得实现图算法
+//! (视图投影一律走 `codegraph_core::*_view`)。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use codegraph_core::{
+    ArchOptions, ClusterOptions, ContractHealth, ContractOptions, ContractPartyNode,
+    ContractProtocol, ContractSide, DataModelEdge, DataModelOptions, DataModelView, DataPartyNode,
+    DataTableNode, DataViewMode, DomainOptions, EventBroker, EventChannelHealth, EventSide,
+    EventsOptions, ExportFormat, ExportRequest, ExportView, ExportViewOptions, FilterOptions,
+    FlowLaneGranularity, FlowOptions, GraphFile, NodeKind, ReflexionOptions, ReflexionState,
+    Relation, architecture_view, cluster_view, contracts_view, contributing_links_for_endpoints,
+    data_model_view, domain_model_view, entry_flow_view, events_view, export_view, find_arch_spec,
+    load_arch_spec, reflexion_view,
+};
+use serde_json::{Value, json};
+
+use crate::service::GraphService;
+
+use super::{
+    ToolError, add_notes, argument_tokens, graph, hints, json_text, optional_text, optional_usize,
+    resolve, strict_text_argument,
+};
+
+pub(super) fn architecture(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let src = args
+        .get("src")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let dst = args
+        .get("dst")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = optional_usize(args, "limit", 50).clamp(1, 200);
+    let graph = graph(service)?;
+
+    if src.is_some() || dst.is_some() {
+        let (Some(src), Some(dst)) = (src, dst) else {
+            return Err(ToolError::invalid("src 与 dst 需成对传入"));
+        };
+        let links = contributing_links_for_endpoints(&graph, src, dst, limit);
+        let truncated = links.len() >= limit;
+        let mut result = json!({
+            "src": src,
+            "dst": dst,
+            "total": links.len(),
+            "links": links,
+            "truncated": truncated,
+        });
+        let stale_notes: Vec<String> = hints(service, false, None)
+            .into_iter()
+            .filter(|note| note.contains("索引已过期"))
+            .collect();
+        add_notes(&mut result, &stale_notes);
+        return Ok(json_text(result));
+    }
+
+    let expanded_containers: Vec<String> = match args.get("expanded") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .ok_or_else(|| ToolError::invalid("expanded 必须是字符串数组"))
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?
+            .into_iter()
+            .collect(),
+        Some(_) => return Err(ToolError::invalid("expanded 必须是字符串数组")),
+    };
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let reduce = args.get("reduce").and_then(Value::as_bool).unwrap_or(false);
+    let view = architecture_view(
+        &graph,
+        &ArchOptions {
+            filters: FilterOptions {
+                hide_tests,
+                ..Default::default()
+            },
+            expanded_containers,
+            reduce,
+            expand_cross_edges: false,
+        },
+    );
+    let truncated = view.nodes.len() > limit || view.edges.len() > limit;
+    let groups: Vec<Value> = view
+        .nodes
+        .iter()
+        .take(limit)
+        .map(|node| {
+            json!({
+                "id": node.id,
+                "label": node.label,
+                "path": node.path,
+                "kind": node.kind,
+                "topo_layer": node.topo_layer,
+                "file_count": node.file_count,
+                "symbol_count": node.symbol_count,
+                "loc": node.loc,
+                "in_degree": node.in_degree,
+                "out_degree": node.out_degree,
+                "has_cycle": node.has_cycle,
+            })
+        })
+        .collect();
+    let edges: Vec<Value> = view
+        .edges
+        .iter()
+        .take(limit)
+        .map(|edge| {
+            let samples: Vec<&codegraph_core::PathEdge> =
+                edge.sample_callsites.iter().take(3).collect();
+            json!({
+                "src": edge.src,
+                "dst": edge.dst,
+                "ref_count": edge.ref_count,
+                "relation_counts": edge.relation_counts,
+                "is_feedback_cycle": edge.is_feedback_cycle,
+                "sample_callsites": samples,
+            })
+        })
+        .collect();
+    let isolated_groups: Vec<Value> = view
+        .isolated_groups
+        .iter()
+        .map(|node| {
+            json!({
+                "path": node.path,
+                "file_count": node.file_count,
+            })
+        })
+        .collect();
+    let mut result = json!({
+        "groups": groups,
+        "edges": edges,
+        "isolated_groups": isolated_groups,
+        "truncated": truncated,
+    });
+    let stale_notes: Vec<String> = hints(service, false, None)
+        .into_iter()
+        .filter(|note| note.contains("索引已过期"))
+        .collect();
+    add_notes(&mut result, &stale_notes);
+    Ok(json_text(result))
+}
+
+pub(super) fn entry_flow(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let lane_granularity = match args
+        .get("lane_granularity")
+        .and_then(Value::as_str)
+        .unwrap_or("group")
+    {
+        "group" => FlowLaneGranularity::Group,
+        "file" => FlowLaneGranularity::File,
+        other => {
+            return Err(ToolError::invalid(format!(
+                "lane_granularity 只接受 group/file，收到 {other}"
+            )));
+        }
+    };
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let options = FlowOptions {
+        filters: FilterOptions {
+            hide_tests,
+            relations: vec![Relation::Calls],
+            ..Default::default()
+        },
+        lane_granularity,
+        max_depth: optional_usize(args, "max_depth", 4).clamp(1, 8),
+        max_steps: optional_usize(args, "max_steps", 60).clamp(10, 200),
+        max_nodes: 80,
+        max_visited: 5_000,
+        collapse_same_lane: args
+            .get("collapse_same_lane")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        collapse_fanout_over: optional_usize(args, "collapse_fanout_over", 25),
+    };
+    let graph = graph(service)?;
+    let requested = args
+        .get("entry")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let Some(requested) = requested else {
+        let view = entry_flow_view(&graph, None, &options);
+        let mut hints = hints(service, false, None);
+        hints.push("传入 candidates[].id 作为 entry 可展开执行流；也可用任意函数/方法 ID。".into());
+        return Ok(json_text(json!({
+            "candidates": view.candidates,
+            "hints": hints,
+        })));
+    };
+
+    let target = resolve(&graph, requested)?;
+    if !matches!(
+        graph.node(&target).map(|node| node.kind),
+        Some(NodeKind::Function | NodeKind::Method)
+    ) {
+        return Err(ToolError::invalid("entry_flow 只接受函数或方法作为入口"));
+    }
+    let target_lang = graph
+        .node(&target)
+        .and_then(|node| node.language.as_deref());
+    let view = entry_flow_view(&graph, Some(&target), &options);
+    let utility_stops: Vec<Value> = view
+        .nodes
+        .iter()
+        .filter(|node| node.is_utility)
+        .map(|node| {
+            json!({
+                "id": node.id,
+                "label": node.label,
+                "file": node.file,
+                "line": node.line,
+            })
+        })
+        .collect();
+    let steps: Vec<Value> = view
+        .steps
+        .iter()
+        .map(|step| {
+            json!({
+                "i": step.step_index,
+                "depth": step.depth,
+                "src": step.src,
+                "dst": step.dst,
+                "kind": step.edge_kind,
+                "conf": step.confidence,
+                "file": step.file,
+                "line": step.line,
+            })
+        })
+        .collect();
+    let no_steps = steps.is_empty();
+    let mut result = json!({
+        "entry": view.entry,
+        "lanes": view.lanes,
+        "steps": steps,
+        "utility_stops": utility_stops,
+        "truncated": view.truncated,
+        "truncate_reason": view.truncate_reason,
+        "hints": hints(service, false, target_lang),
+    });
+    if no_steps && let Some(file) = graph.node(&target).map(|node| node.file.as_str()) {
+        let unresolved = service.unresolved_in_file(file);
+        if !unresolved.is_empty()
+            && let Some(values) = result["hints"].as_array_mut()
+        {
+            values.push(json!(format!(
+                "入口文件 {file} 有 {} 条未解析/多义引用；空步骤建议用 grep/read 核实",
+                unresolved.len()
+            )));
+        }
+    }
+    Ok(json_text(result))
+}
+
+pub(super) fn domain_model(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let scope = args
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let options = DomainOptions {
+        filters: FilterOptions {
+            hide_tests,
+            // references 同时服务显式签名边和旧索引 fallback；核心决定是否投影。
+            relations: vec![
+                Relation::HasField,
+                Relation::Implements,
+                Relation::Inherits,
+                Relation::References,
+            ],
+            ..Default::default()
+        },
+        scope,
+        limit: optional_usize(args, "limit", 50).clamp(10, 150),
+        hide_isolated: args
+            .get("hide_isolated")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        hide_scaffolding: args
+            .get("hide_scaffolding")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        include_signature_refs: args
+            .get("include_signature_refs")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        // MCP 输出面保持既有口径：第三方目录降噪只作用于工作台首屏。
+        hide_third_party: false,
+    };
+    let graph = graph(service)?;
+    let view = domain_model_view(&graph, &options);
+    let nodes: Vec<Value> = view
+        .nodes
+        .iter()
+        .map(|node| {
+            json!({
+                "id": node.id,
+                "label": node.label,
+                "kind": node.kind,
+                "role": node.role,
+                "file": node.file,
+                "line": node.line,
+                "end_line": node.end_line,
+                "group": node.group,
+                "method_count": node.method_count,
+                "methods": node.sample_methods,
+                "field_out_count": node.field_out_count,
+                "impl_count": node.impl_count,
+                "in_degree": node.in_degree,
+                "out_degree": node.out_degree,
+                "is_external_to_scope": node.is_external_to_scope,
+            })
+        })
+        .collect();
+    let edges: Vec<Value> = view
+        .edges
+        .iter()
+        .map(|edge| {
+            let sample = edge.sample_locations.first();
+            let source = graph.node(&edge.src);
+            let sample_file = sample
+                .and_then(|site| site.file.as_deref())
+                .or_else(|| source.map(|node| node.file.as_str()));
+            let sample_line = sample
+                .map(|site| site.line)
+                .filter(|line| *line > 0)
+                .or_else(|| source.map(|node| node.line))
+                .unwrap_or(0);
+            json!({
+                "src": edge.src,
+                "dst": edge.dst,
+                "kind": edge.kind,
+                "count": edge.count,
+                "confidence": edge.confidence,
+                "sample_file": sample_file,
+                "sample_line": sample_line,
+            })
+        })
+        .collect();
+    let mut hints = hints(service, false, None);
+    if view.fallback_from_references {
+        hints.push(
+            "索引没有 has_field；本次以 references 降级。请重新 index 后再解释字段组合。".into(),
+        );
+    }
+    if view.truncated {
+        hints.push("结果已到 limit；请用 scope 缩小范围或提高 limit。".into());
+    }
+    if view.nodes.is_empty() && view.scope.is_some() {
+        hints.push("scope 未命中任何类型；请使用顶层分组路径，如 crates/codegraph-core。".into());
+    }
+    Ok(json_text(json!({
+        "scope": view.scope,
+        "total_type_count": view.total_type_count,
+        "truncated": view.truncated,
+        "fallback": view.fallback_from_references,
+        "nodes": nodes,
+        "edges": edges,
+        "isolated_count": view.isolated_types.len(),
+        "hints": hints,
+    })))
+}
+
+/// 单个端点每侧最多返回的参与方数量(紧凑输出预算)。
+pub(super) const MAX_CONTRACT_PARTIES_PER_SIDE: usize = 12;
+
+pub(super) fn query_contracts(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let options = ContractOptions {
+        filters: FilterOptions {
+            hide_tests: args
+                .get("hide_tests")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            relations: vec![Relation::CallsEndpoint, Relation::HandledBy],
+            ..FilterOptions::default()
+        },
+        protocols: contract_protocols(args)?,
+        health: contract_health(args)?,
+        scope: optional_text(args, "scope"),
+        path_prefix: optional_text(args, "path_prefix"),
+        limit: optional_usize(args, "limit", 40).clamp(10, 200),
+    };
+    let graph = graph(service)?;
+    let view = contracts_view(&graph, &options);
+    // 参与方按 (id, side) 去重;边与参与方都由核心投影给出,工具不再自己扫图。
+    let mut parties: BTreeMap<(&str, ContractSide), &ContractPartyNode> = BTreeMap::new();
+    for party in &view.parties {
+        parties.insert((party.id.as_str(), party.side), party);
+    }
+    let mut trimmed = false;
+    let mut endpoints = Vec::with_capacity(view.endpoints.len());
+    for card in &view.endpoints {
+        let mut callers = Vec::new();
+        let mut handlers = Vec::new();
+        let mut caller_seen: BTreeSet<String> = BTreeSet::new();
+        let mut handler_seen: BTreeSet<String> = BTreeSet::new();
+        for edge in &view.edges {
+            match edge.relation {
+                Relation::CallsEndpoint if edge.dst == card.id => push_contract_party(
+                    &mut callers,
+                    &mut caller_seen,
+                    parties
+                        .get(&(edge.src.as_str(), ContractSide::Client))
+                        .copied(),
+                    &mut trimmed,
+                ),
+                Relation::HandledBy if edge.src == card.id => push_contract_party(
+                    &mut handlers,
+                    &mut handler_seen,
+                    parties
+                        .get(&(edge.dst.as_str(), ContractSide::Server))
+                        .copied(),
+                    &mut trimmed,
+                ),
+                _ => {}
+            }
+        }
+        endpoints.push(json!({
+            "id": card.id,
+            "protocol": card.protocol,
+            "label": card.label,
+            "health": card.health,
+            "file": card.file,
+            "line": card.line,
+            "caller_count": card.caller_count,
+            "handler_count": card.handler_count,
+            "callers": callers,
+            "handlers": handlers,
+        }));
+    }
+
+    let mut hints = hints(service, false, None);
+    if view.truncated {
+        hints.push(format!(
+            "结果已到 limit({});请用 protocol/health/path_prefix/scope 缩小范围或提高 limit。",
+            options.limit
+        ));
+    }
+    if trimmed {
+        hints.push(format!(
+            "单端点的调用方/处理方每侧最多列 {MAX_CONTRACT_PARTIES_PER_SIDE} 条;caller_count/handler_count 是去重后的完整数量。"
+        ));
+    }
+    if view.summary.total_endpoints == 0 {
+        hints.push(
+            "没有匹配的接口契约端点:确认索引包含路由/HTTP 客户端/.proto/MCP 工具注册(需要制品提取器参与索引),或放宽 protocol/health/path_prefix/scope 过滤。"
+                .into(),
+        );
+    }
+    if view.summary.dangling_client_count > 0 {
+        hints.push(format!(
+            "{} 个端点只有调用方(契约漂移):调用侧路径在仓库里找不到对应路由定义,通常是接口改名或删路由后的残留调用。",
+            view.summary.dangling_client_count
+        ));
+    }
+    if view.summary.orphan_server_count > 0 {
+        hints.push(format!(
+            "{} 个端点没有站内调用方:可能是外部消费端或孤立接口,改动前先确认调用方在仓库外。",
+            view.summary.orphan_server_count
+        ));
+    }
+    Ok(json_text(json!({
+        "summary": view.summary,
+        "endpoints": endpoints,
+        "truncated": view.truncated || trimmed,
+        "hints": hints,
+    })))
+}
+
+/// 每张表每侧最多列出的读写参与方数量(紧凑输出预算)。
+pub(super) const MAX_TABLE_PARTIES: usize = 12;
+/// 每张表最多列出的外键数量(紧凑输出预算)。
+pub(super) const MAX_TABLE_FOREIGN_KEYS: usize = 12;
+
+/// `query_tables`:数据表读写所有权(+ 可选单表 1 跳外键邻域)。
+///
+/// 事实全部来自核心投影:所有权用 [`DataViewMode::Ownership`](1 表或多表),
+/// 外键邻域用 [`DataViewMode::Erd`](只在 `table` 给出时跑一次,1 跳)。工具只做
+/// 紧凑化(去重 / 限量 / 位置平铺),不再自己扫图或补边。
+pub(super) fn query_tables(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let table = strict_text_argument(args, "table")?;
+    let scope = strict_text_argument(args, "scope")?;
+    let shared_writes_only = args
+        .get("shared_writes_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let limit = optional_usize(args, "limit", 40).clamp(10, 200);
+    let graph = graph(service)?;
+    let options = DataModelOptions {
+        filters: FilterOptions {
+            hide_tests,
+            relations: vec![
+                Relation::ReadsTable,
+                Relation::WritesTable,
+                Relation::ForeignKey,
+            ],
+            ..FilterOptions::default()
+        },
+        mode: DataViewMode::Ownership,
+        focus_table: table.clone(),
+        scope: scope.clone(),
+        shared_writes_only,
+        erd_hops: 1,
+        limit,
+    };
+    let ownership = data_model_view(&graph, &options);
+    // 单表查询额外取 1 跳外键邻域:邻表只用来给外键入口定位,不塞进 tables。
+    let neighborhood = table.as_ref().map(|_| {
+        data_model_view(
+            &graph,
+            &DataModelOptions {
+                mode: DataViewMode::Erd,
+                ..options.clone()
+            },
+        )
+    });
+    let mut locations: BTreeMap<&str, &DataTableNode> = BTreeMap::new();
+    for node in ownership
+        .tables
+        .iter()
+        .chain(neighborhood.iter().flat_map(|view| view.tables.iter()))
+    {
+        locations.entry(node.id.as_str()).or_insert(node);
+    }
+    let fk_edges: &[DataModelEdge] = match &neighborhood {
+        Some(view) => &view.edges,
+        None => &ownership.edges,
+    };
+    let parties = parties_by_id(&ownership);
+
+    let mut trimmed = false;
+    let mut tables = Vec::with_capacity(ownership.tables.len());
+    for node in &ownership.tables {
+        let (readers, readers_cut) =
+            table_parties(&parties, &ownership.edges, &node.id, Relation::ReadsTable);
+        let (writers, writers_cut) =
+            table_parties(&parties, &ownership.edges, &node.id, Relation::WritesTable);
+        let (foreign_keys, keys_cut) = table_foreign_keys(fk_edges, &locations, &node.id);
+        trimmed |= readers_cut || writers_cut || keys_cut;
+        tables.push(json!({
+            "id": node.id,
+            "label": node.label,
+            "ownership_status": node.ownership_status,
+            "writer_groups": node.writer_groups,
+            "readers": readers,
+            "writers": writers,
+            "foreign_keys": foreign_keys,
+            "file": node.file,
+            "line": node.line,
+        }));
+    }
+
+    let truncated =
+        ownership.truncated || neighborhood.as_ref().is_some_and(|view| view.truncated) || trimmed;
+    let mut hints = hints(service, false, None);
+    for hint in ownership
+        .hints
+        .iter()
+        .chain(neighborhood.iter().flat_map(|view| view.hints.iter()))
+    {
+        if !hints.contains(hint) {
+            hints.push(hint.clone());
+        }
+    }
+    if ownership.summary.total_tables == 0 {
+        hints.push(
+            "没有匹配的数据表:确认索引包含 .sql DDL/迁移、Diesel/Prisma/SQLAlchemy Schema 或源码嵌入式 SQL 读写(需要制品提取器 data),或放宽 table/scope/shared_writes_only。"
+                .into(),
+        );
+    }
+    if truncated {
+        hints.push(format!(
+            "结果已到 limit({limit});请用 table/scope/shared_writes_only 缩小范围或提高 limit。"
+        ));
+    }
+    if trimmed {
+        hints.push(format!(
+            "单表每侧最多列 {MAX_TABLE_PARTIES} 个读写方、{MAX_TABLE_FOREIGN_KEYS} 条外键;完整数量看该表的读/写边总数。"
+        ));
+    }
+    if ownership.summary.shared_write_count > 0 {
+        hints.push(format!(
+            "{} 张表被 2 个及以上顶层业务分组共写:这些模块之间没有调用/导入边也会通过表结构互相波及,改表字段前先看 writer_groups。",
+            ownership.summary.shared_write_count
+        ));
+    }
+    if ownership.summary.implicit_count > 0 {
+        hints.push(format!(
+            "{} 张表只有读写、没有 DDL/ORM 定义(隐式表):迁移里可能出现别的表名或该表由外部系统维护,改动前先确认归属。",
+            ownership.summary.implicit_count
+        ));
+    }
+    Ok(json_text(json!({
+        "summary": {
+            "total_tables": ownership.summary.total_tables,
+            "shared_write_count": ownership.summary.shared_write_count,
+            "implicit_count": ownership.summary.implicit_count,
+        },
+        "tables": tables,
+        "truncated": truncated,
+        "hints": hints,
+    })))
+}
+
+fn parties_by_id(view: &DataModelView) -> BTreeMap<&str, &DataPartyNode> {
+    view.parties
+        .iter()
+        .map(|party| (party.id.as_str(), party))
+        .collect()
+}
+
+/// 一张表某一侧的读写参与方(按 ID 去重,`file:line` 取读写发生处)。
+fn table_parties(
+    parties: &BTreeMap<&str, &DataPartyNode>,
+    edges: &[DataModelEdge],
+    table: &str,
+    relation: Relation,
+) -> (Vec<Value>, bool) {
+    let mut seen: BTreeMap<&str, &DataModelEdge> = BTreeMap::new();
+    for edge in edges {
+        if edge.relation == relation && edge.dst == table {
+            // 边已由核心投影稳定排序:同一定义保留最靠前的读写处。
+            seen.entry(edge.src.as_str()).or_insert(edge);
+        }
+    }
+    let mut list = Vec::with_capacity(seen.len().min(MAX_TABLE_PARTIES));
+    let mut trimmed = false;
+    for (id, edge) in seen {
+        if list.len() >= MAX_TABLE_PARTIES {
+            trimmed = true;
+            break;
+        }
+        let party = parties.get(id);
+        list.push(json!({
+            "id": id,
+            "label": party.map_or(id, |party| party.label.as_str()),
+            "kind": party.map(|party| party.kind),
+            "file": edge.file,
+            "line": edge.line,
+        }));
+    }
+    (list, trimmed)
+}
+
+/// 一张表的外键入口:对端表的位置 + 外键定义处,方向永远 `父/子` 明确。
+fn table_foreign_keys(
+    edges: &[DataModelEdge],
+    locations: &BTreeMap<&str, &DataTableNode>,
+    table: &str,
+) -> (Vec<Value>, bool) {
+    let mut list = Vec::new();
+    let mut trimmed = false;
+    for edge in edges {
+        if edge.relation != Relation::ForeignKey {
+            continue;
+        }
+        let (other, direction) = if edge.src == table {
+            (edge.dst.as_str(), "parent")
+        } else if edge.dst == table {
+            (edge.src.as_str(), "child")
+        } else {
+            continue;
+        };
+        if list.len() >= MAX_TABLE_FOREIGN_KEYS {
+            trimmed = true;
+            break;
+        }
+        let location = locations.get(other);
+        list.push(json!({
+            "id": other,
+            "label": location.map_or(other, |node| node.label.as_str()),
+            "direction": direction,
+            "file": location.map(|node| node.file.clone()),
+            "line": location.map(|node| node.line),
+            "via_file": edge.file,
+            "via_line": edge.line,
+        }));
+    }
+    (list, trimmed)
+}
+
+/// 追加一个调用方/处理方,按 ID 去重并受每侧预算约束。
+fn push_contract_party(
+    list: &mut Vec<Value>,
+    seen: &mut BTreeSet<String>,
+    party: Option<&ContractPartyNode>,
+    trimmed: &mut bool,
+) {
+    let Some(party) = party else {
+        return;
+    };
+    if !seen.insert(party.id.clone()) {
+        return;
+    }
+    if list.len() >= MAX_CONTRACT_PARTIES_PER_SIDE {
+        *trimmed = true;
+        return;
+    }
+    list.push(json!({
+        "id": party.id,
+        "label": party.label,
+        "kind": party.kind,
+        "file": party.file,
+        "line": party.line,
+    }));
+}
+
+/// `protocol` 接受单值或数组(与 `impact` 的 target/targets 风格一致)。
+fn contract_protocols(args: &Value) -> Result<Vec<ContractProtocol>, ToolError> {
+    let mut protocols = Vec::new();
+    for token in argument_tokens(args, "protocol")? {
+        protocols.push(match token.to_ascii_lowercase().as_str() {
+            "http" => ContractProtocol::Http,
+            "rpc" => ContractProtocol::Rpc,
+            "mcp" => ContractProtocol::Mcp,
+            _ => {
+                return Err(ToolError::invalid(format!(
+                    "protocol 仅支持 http/rpc/mcp;收到 {token}"
+                )));
+            }
+        });
+    }
+    protocols.sort();
+    protocols.dedup();
+    Ok(protocols)
+}
+
+/// `health` 接受单值或数组,取值与 [`ContractHealth`] 的序列化值一致。
+fn contract_health(args: &Value) -> Result<Vec<ContractHealth>, ToolError> {
+    let mut health = Vec::new();
+    for token in argument_tokens(args, "health")? {
+        health.push(match token.to_ascii_lowercase().as_str() {
+            "connected" => ContractHealth::Connected,
+            "dangling_client" => ContractHealth::DanglingClient,
+            "orphan_server" => ContractHealth::OrphanServer,
+            _ => {
+                return Err(ToolError::invalid(format!(
+                    "health 仅支持 connected/dangling_client/orphan_server;收到 {token}"
+                )));
+            }
+        });
+    }
+    health.sort();
+    health.dedup();
+    Ok(health)
+}
+
+/// `query_architecture_check`:业务域聚类 / 逻辑反射四态校验。
+///
+/// 事实全部来自核心投影([`cluster_view`]/[`reflexion_view`]);工具只做紧凑化
+/// (去重、限量、位置平铺),规则文件从服务根目录读取(`codegraph.arch.toml`)。
+pub(super) fn query_architecture_check(
+    service: &GraphService,
+    args: &Value,
+) -> Result<Value, ToolError> {
+    let mode = strict_text_argument(args, "mode")?.unwrap_or_else(|| "cluster".to_string());
+    if !matches!(mode.as_str(), "cluster" | "reflexion") {
+        return Err(ToolError::invalid("mode 仅支持 cluster/reflexion"));
+    }
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let limit = optional_usize(args, "limit", 60).clamp(1, 500);
+    let filters = FilterOptions {
+        hide_tests,
+        ..FilterOptions::default()
+    };
+    let graph = graph(service)?;
+
+    if mode == "cluster" {
+        let resolution = match args.get("resolution") {
+            None | Some(Value::Null) => 1.0,
+            Some(value) => value
+                .as_f64()
+                .ok_or_else(|| ToolError::invalid("resolution 必须是数字"))?,
+        };
+        let view = cluster_view(
+            &graph,
+            &ClusterOptions {
+                filters,
+                resolution,
+                hide_isolated: args
+                    .get("hide_isolated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                min_cluster_size: optional_usize(args, "min_cluster_size", 2).clamp(1, 1_000),
+                max_files: 12,
+                limit,
+                max_iterations: 20,
+            },
+        );
+        let clusters: Vec<Value> = view
+            .clusters
+            .iter()
+            .map(|cluster| {
+                json!({
+                    "id": cluster.id,
+                    "label": cluster.label,
+                    "file_count": cluster.file_count,
+                    "dominant_group": cluster.dominant_group,
+                    "cohesion": cluster.cohesion,
+                    "coupling": cluster.coupling,
+                    "misplaced_count": cluster.misplaced_count,
+                    "top_file": cluster.top_file,
+                    "files": cluster.files.iter().map(|file| json!({
+                        "file": file.file,
+                        "weight": file.weight,
+                    })).collect::<Vec<_>>(),
+                    "misplaced": cluster.misplaced_files.iter().map(|misplaced| json!({
+                        "file": misplaced.file,
+                        "group": misplaced.group,
+                        "to_cluster_weight": misplaced.to_cluster_weight,
+                        "to_group_weight": misplaced.to_group_weight,
+                        "evidence": misplaced.evidence.iter().map(|edge| json!({
+                            "file": edge.file,
+                            "line": edge.line,
+                            "relation": edge.relation.as_str(),
+                        })).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let edges: Vec<Value> = view
+            .edges
+            .iter()
+            .map(|edge| {
+                json!({
+                    "from": edge.src,
+                    "to": edge.dst,
+                    "ref_count": edge.ref_count,
+                    "relations": edge.relation_counts,
+                })
+            })
+            .collect();
+        let mut notes = hints(service, false, None);
+        notes.extend(view.hints.iter().cloned());
+        notes.push(
+            "标签由路径频次与度中心性派生,不做语义猜测;错位候选只表示「耦合强于自身物理分组」,重构前请核对 evidence 的 file:line。"
+                .into(),
+        );
+        return Ok(json_text(json!({
+            "mode": "cluster",
+            "summary": view.summary,
+            "clusters": clusters,
+            "edges": edges,
+            "isolated_files": view.isolated_files,
+            "hints": notes,
+        })));
+    }
+
+    let root = service.root();
+    let Some(path) = find_arch_spec(Path::new(&root)) else {
+        return Ok(json_text(json!({
+            "mode": "reflexion",
+            "configured": false,
+            "config_path": "codegraph.arch.toml",
+            "summary": Value::Null,
+            "divergences": [],
+            "absent": [],
+            "unmapped": [],
+            "hints": [format!(
+                "工作区 {root} 没有 codegraph.arch.toml;先运行 `codegraph arch init` 生成草案,或改用 mode=\"cluster\""
+            )],
+        })));
+    };
+    let spec = load_arch_spec(&path).map_err(|error| ToolError::invalid(error.to_string()))?;
+    let view = reflexion_view(
+        &graph,
+        &spec,
+        &ReflexionOptions {
+            filters,
+            scope: strict_text_argument(args, "scope")?,
+            violations_only: args
+                .get("violations_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            limit,
+            max_files: 8,
+            max_unmapped: 100,
+        },
+    );
+    let divergences: Vec<Value> = view
+        .edges
+        .iter()
+        .filter(|edge| edge.state == ReflexionState::Divergent)
+        .map(|edge| {
+            json!({
+                "from": edge.src,
+                "to": edge.dst,
+                "reason": edge.reason,
+                "ref_count": edge.ref_count,
+                "relations": edge.relation_counts,
+                "evidence": edge.sample_callsites.iter().map(|sample| json!({
+                    "file": sample.file,
+                    "line": sample.line,
+                    "relation": sample.relation.as_str(),
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let absent: Vec<Value> = view
+        .absent_rules
+        .iter()
+        .map(|rule| json!({"from": rule.from, "to": rule.to, "relations": rule.relations}))
+        .collect();
+    let unmapped: Vec<Value> = view
+        .unmapped_files
+        .iter()
+        .map(|file| json!({"file": file.file, "group": file.group, "link_count": file.link_count}))
+        .collect();
+    let mut notes = hints(service, false, None);
+    notes.extend(view.warnings.iter().cloned());
+    if view.summary.divergent_count > 0 {
+        notes.push(format!(
+            "{} 条跨模块依赖违规:逐条核对 evidence 的 file:line,再决定改代码或改规则。",
+            view.summary.divergent_count
+        ));
+    }
+    if view.summary.absent_count > 0 {
+        notes.push(format!(
+            "{} 条 [[allow]] 规则在当前图里没有真实边(文档过期或代码已删除)。",
+            view.summary.absent_count
+        ));
+    }
+    if view.summary.unmapped_files > 0 {
+        notes.push(format!(
+            "{} 个文件不在任何模块的 include 范围内:新代码可能逃逸了架构治理。",
+            view.summary.unmapped_files
+        ));
+    }
+    if view.truncated {
+        notes.push(format!(
+            "结果已到 limit({limit}),请用 scope/violations_only 收窄。"
+        ));
+    }
+    Ok(json_text(json!({
+        "mode": "reflexion",
+        "configured": true,
+        "config_path": "codegraph.arch.toml",
+        "summary": view.summary,
+        "modules": view.modules,
+        "divergences": divergences,
+        "absent": absent,
+        "unmapped": unmapped,
+        "truncated": view.truncated,
+        "hints": notes,
+    })))
+}
+
+/// `export_diagram`:把 11 个视图里的任意一个导成 Mermaid / D2 / LikeC4 文本。
+///
+/// 语义全部来自核心投影与导出器 [`export_view`];工具只做参数适配与预算透传,
+/// 返回的 `dsl` 注释头按目标格式使用各自的注释符(Mermaid `%%`、D2 `#`、LikeC4 `//`)。
+pub(super) fn export_diagram(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let raw_view = args
+        .get("view")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::invalid("export_diagram 需要 view 参数"))?;
+    let view = ExportView::from_token(raw_view).ok_or_else(|| {
+        ToolError::invalid(format!(
+            "未知视图 {raw_view};支持 architecture/flow/domain/butterfly/path/dsm/treemap/contracts/data_model/reflexion/events"
+        ))
+    })?;
+    let raw_format = args
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("mermaid");
+    let format = ExportFormat::from_token(raw_format).ok_or_else(|| {
+        ToolError::invalid(format!("未知格式 {raw_format};支持 mermaid/d2/likec4"))
+    })?;
+    let options = ExportViewOptions {
+        focus: strict_text_argument(args, "focus")?,
+        to: strict_text_argument(args, "to")?,
+        scope: strict_text_argument(args, "scope")?,
+        mode: strict_text_argument(args, "mode")?,
+        reduce: args.get("reduce").and_then(Value::as_bool).unwrap_or(false),
+        expand: strict_text_argument(args, "expand")?
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        topic_prefix: strict_text_argument(args, "topic_prefix")?,
+        depth: optional_usize(args, "depth", 4).clamp(1, 8),
+        hops_in: optional_usize(args, "hops_in", 2).clamp(1, 3),
+        hops_out: optional_usize(args, "hops_out", 2).clamp(1, 3),
+    };
+    let request = ExportRequest {
+        format,
+        title: strict_text_argument(args, "title")?,
+        max_nodes: optional_usize(args, "max_nodes", 300).clamp(1, 300),
+        max_edges: optional_usize(args, "max_edges", 800).clamp(1, 800),
+    };
+    let graph = graph(service)?;
+    let root = service.root();
+    let graph_file = GraphFile::from_parts(&graph, &root, Vec::new());
+    let spec = if view == ExportView::Reflexion {
+        let path = find_arch_spec(Path::new(&root)).ok_or_else(|| {
+            ToolError::invalid("逻辑反射导出需要 codegraph.arch.toml;先运行 `codegraph arch init`")
+        })?;
+        Some(load_arch_spec(&path).map_err(|error| ToolError::invalid(error.to_string()))?)
+    } else {
+        None
+    };
+    let document = export_view(&graph, &graph_file, view, &request, &options, spec.as_ref())
+        .map_err(ToolError::invalid)?;
+    Ok(json_text(json!({
+        "format": document.format.as_str(),
+        "view": document.view.as_str(),
+        "dsl": document.content,
+        "truncated": document.truncated,
+        "node_count": document.node_count,
+        "edge_count": document.edge_count,
+        "hints": document.hints,
+    })))
+}
+
+pub(super) fn query_events(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
+    let hide_tests = args
+        .get("hide_tests")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let limit = optional_usize(args, "limit", 100).clamp(10, 200);
+    let graph = graph(service)?;
+    let view = events_view(
+        &graph,
+        &EventsOptions {
+            filters: FilterOptions {
+                hide_tests,
+                relations: vec![Relation::PublishesEvent, Relation::SubscribesEvent],
+                ..FilterOptions::default()
+            },
+            brokers: event_brokers(args)?,
+            health: event_health(args)?,
+            scope: strict_text_argument(args, "scope")?,
+            topic_prefix: strict_text_argument(args, "topic_prefix")?,
+            limit,
+        },
+    );
+    let channels: Vec<Value> = view
+        .channels
+        .iter()
+        .map(|channel| {
+            json!({
+                "id": channel.id,
+                "broker": channel.broker.as_str(),
+                "topic": channel.topic,
+                "label": channel.label,
+                "health": channel.health,
+                "file": channel.file,
+                "line": channel.line,
+                "signature": channel.signature,
+                "publisher_count": channel.publisher_count,
+                "consumer_count": channel.consumer_count,
+            })
+        })
+        .collect();
+    let party = |side: EventSide| -> Vec<Value> {
+        view.parties
+            .iter()
+            .filter(|party| party.side == side)
+            .map(|party| {
+                json!({
+                    "id": party.id,
+                    "label": party.label,
+                    "kind": party.kind.as_str(),
+                    "file": party.file,
+                    "line": party.line,
+                    "container_id": party.container_id,
+                })
+            })
+            .collect()
+    };
+    let edges: Vec<Value> = view
+        .edges
+        .iter()
+        .map(|edge| {
+            json!({
+                "from": edge.src,
+                "to": edge.dst,
+                "relation": edge.relation.as_str(),
+                "confidence": edge.confidence.as_str(),
+                "file": edge.file,
+                "line": edge.line,
+            })
+        })
+        .collect();
+    let mut notes = hints(service, false, None);
+    notes.extend(view.hints.iter().cloned());
+    if view.summary.orphan_consumer_count > 0 {
+        notes.push(format!(
+            "{} 个通道只有消费方、没有发布方:可能是外部上游事件,也可能是遗留死订阅。",
+            view.summary.orphan_consumer_count
+        ));
+    }
+    if view.summary.unconsumed_count > 0 {
+        notes.push(format!(
+            "{} 个通道只有发布方、没有消费方:核对是否缺订阅者或事件已废弃。",
+            view.summary.unconsumed_count
+        ));
+    }
+    if view.truncated {
+        notes.push(format!(
+            "结果已到 limit({limit}),请用 broker/health/topic_prefix/scope 收窄。"
+        ));
+    }
+    Ok(json_text(json!({
+        "summary": view.summary,
+        "channels": channels,
+        "publishers": party(EventSide::Publisher),
+        "consumers": party(EventSide::Consumer),
+        "edges": edges,
+        "truncated": view.truncated,
+        "hints": notes,
+    })))
+}
+
+/// `brokers` 接受单值或数组,取值与 [`EventBroker::as_str`] 一致。
+fn event_brokers(args: &Value) -> Result<Vec<EventBroker>, ToolError> {
+    let mut brokers = Vec::new();
+    for token in argument_tokens(args, "broker")? {
+        let broker = EventBroker::from_token(&token.to_ascii_lowercase()).ok_or_else(|| {
+            ToolError::invalid(format!(
+                "broker 仅支持 kafka/amqp/nats/redis/bus;收到 {token}"
+            ))
+        })?;
+        brokers.push(broker);
+    }
+    brokers.sort();
+    brokers.dedup();
+    Ok(brokers)
+}
+
+/// `health` 接受单值或数组,取值与 [`EventChannelHealth`] 的序列化值一致。
+fn event_health(args: &Value) -> Result<Vec<EventChannelHealth>, ToolError> {
+    let mut health = Vec::new();
+    for token in argument_tokens(args, "health")? {
+        health.push(match token.to_ascii_lowercase().as_str() {
+            "connected" => EventChannelHealth::Connected,
+            "unconsumed" => EventChannelHealth::Unconsumed,
+            "orphan_consumer" => EventChannelHealth::OrphanConsumer,
+            _ => {
+                return Err(ToolError::invalid(format!(
+                    "health 仅支持 connected/unconsumed/orphan_consumer;收到 {token}"
+                )));
+            }
+        });
+    }
+    health.sort();
+    health.dedup();
+    Ok(health)
+}
