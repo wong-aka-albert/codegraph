@@ -33,6 +33,7 @@ use codegraph_viz_server::Bridge;
 
 mod arch_cmd;
 mod export_cmd;
+mod install_cmd;
 mod watch;
 
 /// codegraph:给 AI coding agent 的确定性代码图服务。
@@ -223,6 +224,39 @@ enum Command {
         #[command(subcommand)]
         command: arch_cmd::ArchCommand,
     },
+    /// 把 codegraph 的 MCP 条目(以及可选的架构终检 Hook)合入宿主项目级配置。
+    Install {
+        /// 目标宿主;`all` 同时写三端。
+        #[arg(long, value_enum, default_value_t = install_cmd::InstallTarget::All)]
+        target: install_cmd::InstallTarget,
+        /// 工作区根(项目级配置写在这里)。
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// 图文件(缺省 <workspace>/.codegraph/graph.json,写入时转绝对路径)。
+        #[arg(long, value_name = "FILE")]
+        graph: Option<PathBuf>,
+        /// MCP 工具档位。
+        #[arg(long, value_enum, default_value_t = McpToolset::Core)]
+        toolset: McpToolset,
+        /// 同时合入 `Stop` 架构终检 Hook(退出码 2 阻断)。
+        #[arg(long)]
+        with_hooks: bool,
+        /// 只打印计划写入的文件与合并后 JSON,不写盘。
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 只移除 codegraph 写入的 MCP 条目与 Hook,其他配置原样保留。
+    Uninstall {
+        /// 目标宿主;`all` 同时清三端。
+        #[arg(long, value_enum, default_value_t = install_cmd::InstallTarget::All)]
+        target: install_cmd::InstallTarget,
+        /// 工作区根。
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// 只打印计划,不写盘。
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// 把视图导出成 Mermaid / D2 / LikeC4;或同步 Markdown 里的 codegraph 围栏。
     Export(Box<export_cmd::ExportCli>),
     /// 启动只读本地 Bridge 并打开 Web 工作台。
@@ -249,6 +283,16 @@ enum McpToolset {
     Core,
     /// 全量 19 个工具。
     Full,
+}
+
+impl McpToolset {
+    /// 写进 MCP 配置 `args` 的档位 token。
+    fn token(self) -> &'static str {
+        match self {
+            McpToolset::Core => "core",
+            McpToolset::Full => "full",
+        }
+    }
 }
 
 impl From<McpToolset> for Toolset {
@@ -373,6 +417,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             dev_ui,
         } => viz(&graph, port, no_open, dev_ui),
         Command::Arch { command } => arch_cmd::run(command),
+        Command::Install {
+            target,
+            workspace,
+            graph,
+            toolset,
+            with_hooks,
+            dry_run,
+        } => install_cmd::install(&install_cmd::InstallOptions {
+            target,
+            workspace,
+            graph,
+            toolset: toolset.token(),
+            with_hooks,
+            dry_run,
+        }),
+        Command::Uninstall {
+            target,
+            workspace,
+            dry_run,
+        } => install_cmd::uninstall(&install_cmd::UninstallOptions {
+            target,
+            workspace,
+            dry_run,
+        }),
         Command::Export(args) => export_cmd::run(args.into_args()),
     }
 }

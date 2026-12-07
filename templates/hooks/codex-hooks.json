@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "codegraph arch check --changed --hook-exit"
+          }
+        ]
+      }
+    ]
+  }
+}

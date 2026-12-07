@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hooks": {
+    "stop": [
+      {
+        "command": "codegraph arch check --changed --hook-exit",
+        "failClosed": true,
+        "loop_limit": 3
+      }
+    ]
+  }
+}
