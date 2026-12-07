@@ -1,11 +1,10 @@
 import { useMemo, useState } from "react";
 import type { EntryFlowView, FlowStep, PathEdge } from "../api/types";
-import type { InspectorNode } from "../components/ui";
-import { shortPath } from "../components/ui";
+import { confidenceLabel, shortPath } from "../components/ui";
 import {
   firstExpansionSteps,
   flowStepLink,
-  inspectorFromFlow,
+  formatStepMainLabel,
   SEQUENCE_LANE_WIDTH,
   SEQUENCE_ROW_HEIGHT,
   SEQUENCE_SELF_LOOP_HEIGHT,
@@ -17,7 +16,6 @@ import {
 
 interface Props {
   data: EntryFlowView;
-  onNode(node: InspectorNode): void;
   onEdge(title: string, links: PathEdge[]): void;
 }
 
@@ -32,11 +30,7 @@ function stepSummary(step: FlowStep, target: string, badge: string | null): stri
   return badge ? `${base}  ${badge}` : base;
 }
 
-function compactText(text: string, limit: number): string {
-  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
-}
-
-export function FlowTimeline({ data, onNode, onEdge }: Props) {
+export function FlowTimeline({ data, onEdge }: Props) {
   const [active, setActive] = useState<number | null>(null);
   const laneIndices = useMemo(() => new Map(data.lanes.map((lane, index) => [lane.id, index])), [data.lanes]);
   const nodes = useMemo(() => new Map(data.nodes.map((node) => [node.id, node])), [data.nodes]);
@@ -50,7 +44,6 @@ export function FlowTimeline({ data, onNode, onEdge }: Props) {
       <div className="sequence-inner" style={{ width }}>
         <div className="sequence-lane-headers">
           {data.lanes.map((lane, index) => {
-            const laneNodes = data.nodes.filter((node) => node.lane_id === lane.id);
             return (
               <section
                 key={lane.id}
@@ -59,12 +52,6 @@ export function FlowTimeline({ data, onNode, onEdge }: Props) {
               >
                 <div><strong title={lane.path}>{lane.label}</strong><span className="tabular">{lane.step_count} 步</span></div>
                 <small title={lane.path}>{shortPath(lane.path, 34)} · {lane.file_count} 文件</small>
-                <div className="sequence-node-links">
-                  {laneNodes.slice(0, 2).map((node) => (
-                    <button key={node.id} title={`${node.file}:${node.line}`} onClick={() => onNode(inspectorFromFlow(node))}>{node.label}</button>
-                  ))}
-                  {laneNodes.length > 2 && <span>+{laneNodes.length - 2}</span>}
-                </div>
               </section>
             );
           })}
@@ -102,9 +89,7 @@ export function FlowTimeline({ data, onNode, onEdge }: Props) {
             const loopY = y + SEQUENCE_SELF_LOOP_HEIGHT;
             const badge = stepBadge(step, first, utility);
             const fullSummary = stepSummary(step, target, badge);
-            const sourceName = step.file.split("/").at(-1) || step.file;
-            const mainText = compactText(`#${step.step_index} · ${target}() :${step.line}`, sameLane ? 34 : 46);
-            const sourceText = badge ? `${sourceName} · ${step.confidence} · ${badge}` : `${sourceName} · ${step.confidence}`;
+            const mainText = formatStepMainLabel(step.step_index, target, step.line, sameLane ? 30 : 44);
             const classes = [
               "sequence-step",
               step.cross_lane ? "cross-lane" : "same-lane",
@@ -130,7 +115,7 @@ export function FlowTimeline({ data, onNode, onEdge }: Props) {
                   }
                 }}
               >
-                <title>{`${fullSummary}\n${step.file}:${step.line} · ${step.confidence}`}</title>
+                <title>{`${fullSummary}\n${step.file}:${step.line} · ${confidenceLabel(step.confidence)}`}</title>
                 <rect className="sequence-hit" x={0} y={y - 26} width={width} height={SEQUENCE_ROW_HEIGHT - 4} />
                 <text className="sequence-order tabular" x={4} y={y + 4}>{step.step_index}</text>
                 <circle className="sequence-call-origin" cx={x1} cy={y} r={2.5} />
@@ -151,12 +136,14 @@ export function FlowTimeline({ data, onNode, onEdge }: Props) {
                   y={y - 10}
                   textAnchor={sameLane ? "start" : "middle"}
                 >{mainText}</text>
-                <text
-                  className="sequence-source"
-                  x={sameLane ? x1 + 8 : (x1 + x2) / 2}
-                  y={sameLane ? sequenceSelfSourceY(index) : y + 22}
-                  textAnchor={sameLane ? "start" : "middle"}
-                >{compactText(sourceText, sameLane ? 36 : 52)}</text>
+                {badge !== null && (
+                  <text
+                    className="sequence-source"
+                    x={sameLane ? x1 + 8 : (x1 + x2) / 2}
+                    y={sameLane ? sequenceSelfSourceY(index) : y + 22}
+                    textAnchor={sameLane ? "start" : "middle"}
+                  >{badge}</text>
+                )}
               </g>
             );
           })}

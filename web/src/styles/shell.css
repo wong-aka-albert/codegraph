@@ -1,0 +1,150 @@
+.workbench-shell { height: 100%; display: flex; flex-direction: column; background: var(--bg-canvas); }
+
+.topbar {
+  height: 44px; flex: none; display: flex; align-items: center; gap: 10px;
+  padding: 0 12px; border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-shell); z-index: 20;
+  overflow-x: auto; scrollbar-width: none;
+}
+.topbar::-webkit-scrollbar { display: none; }
+.chrome-toggle, .panel-toggles, .brand, .history-buttons, .category-tabs, .overlay-toggles, .recipe-actions, .command-button, .theme-toggle { flex: none; }
+.panel-toggles { display: flex; align-items: center; gap: 4px; }
+.chrome-toggle {
+  width: 28px; height: 28px; display: grid; place-items: center;
+  border: 1px solid var(--border-subtle); border-radius: 6px;
+  background: var(--bg-card); color: var(--text-secondary); cursor: pointer; font-size: 13px;
+}
+.chrome-toggle svg { display: block; }
+.chrome-toggle.active { border-color: var(--border-hi); color: var(--accent); background: var(--bg-card); }
+.chrome-toggle:hover, .theme-toggle:hover { border-color: var(--border-hi); color: var(--text-primary); background: var(--bg-hover); }
+.theme-toggle {
+  height: 28px; display: inline-flex; align-items: center; gap: 4px;
+  border: 1px solid var(--border-subtle); border-radius: 6px;
+  background: var(--bg-card); color: var(--text-primary);
+  padding: 0 8px; font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+.brand { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
+.brand strong { font-weight: 650; letter-spacing: -0.02em; color: var(--text-primary); }
+.brand-mark { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.brand-mark svg { display: block; width: 24px; height: 24px; }
+.history-buttons { display: flex; gap: 2px; }
+.history-buttons button { width: 26px; height: 26px; border: 0; border-radius: 5px; background: transparent; color: var(--text-secondary); cursor: pointer; font-size: 15px; }
+.history-buttons button:not(:disabled):hover { background: var(--bg-hover); color: var(--text-primary); }
+
+/* 44px 单行顶栏：3 个 split 大类按钮，子视图只出现在锚定浮层里，不占文档流高度 */
+.category-tabs { display: flex; align-items: center; padding: 2px; border: 1px solid var(--border-subtle); border-radius: 7px; background: var(--bg-hover); gap: 2px; }
+.nav-split { display: inline-flex; align-items: stretch; min-height: 26px; border: 1px solid transparent; border-radius: 5px; background: transparent; }
+.nav-split:hover { background: var(--bg-card); }
+.nav-split.active { background: var(--bg-card); border-color: var(--border-subtle); box-shadow: var(--card-shadow); }
+.nav-main {
+  display: inline-flex; align-items: center; gap: 4px; min-width: 0;
+  border: 0; border-radius: 4px 0 0 4px; background: transparent;
+  padding: 0 6px 0 9px; font-size: 12.5px; color: var(--text-secondary);
+  cursor: pointer; white-space: nowrap;
+}
+.nav-main:hover, .nav-main:focus-visible { color: var(--text-primary); }
+.nav-split.active .nav-main { color: var(--text-primary); font-weight: 600; }
+.nav-main-label { overflow: hidden; text-overflow: ellipsis; }
+.nav-main-view { max-width: 112px; overflow: hidden; text-overflow: ellipsis; color: var(--accent); font-size: 11.5px; font-weight: 600; }
+.nav-chevron {
+  width: 18px; flex: none; display: grid; place-items: center;
+  border: 0; border-left: 1px solid transparent; border-radius: 0 4px 4px 0;
+  background: transparent; color: var(--text-muted); padding: 0; cursor: pointer;
+}
+.nav-split.active .nav-chevron, .nav-split:hover .nav-chevron { border-left-color: var(--border-subtle); }
+.nav-chevron:hover { color: var(--text-primary); }
+.nav-chevron[aria-expanded="true"] { color: var(--accent); background: var(--bg-hover); }
+.nav-chevron svg { display: block; }
+.nav-split.open { background: var(--bg-card); border-color: var(--border-hi); }
+/* 浮层：fixed 覆盖画布（不占高度），同时最多一个；点遮罩即关闭 */
+.nav-menu-backdrop { position: fixed; top: 45px; right: 0; bottom: 0; left: 0; z-index: 45; background: transparent; }
+.nav-menu {
+  position: fixed; z-index: 46; display: flex; flex-direction: column; gap: 1px;
+  padding: 5px; border: 1px solid var(--border-hi); border-radius: 9px;
+  background: var(--bg-card); box-shadow: 0 16px 38px rgba(0, 0, 0, 0.24);
+}
+.nav-menu-item {
+  position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
+  width: 100%; border: 0; border-radius: 6px; background: transparent;
+  padding: 6px 24px 6px 9px; text-align: left; color: var(--text-secondary); cursor: pointer;
+}
+.nav-menu-item:hover { background: var(--bg-hover); color: var(--text-primary); }
+.nav-menu-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.nav-menu-item.active { background: var(--accent-bg); }
+.nav-menu-label { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+.nav-menu-item.active .nav-menu-label { color: var(--accent); }
+.nav-menu-desc { color: var(--text-muted); font-size: 11px; line-height: 1.35; }
+.nav-menu-check { position: absolute; top: 6px; right: 8px; color: var(--accent); font-size: 11px; }
+/* 视图工具栏内的跨视图上下文动作（Flow → Path、Contract Handler → Flow） */
+.view-action {
+  flex: none; border: 1px solid var(--accent); border-radius: 5px; background: var(--accent-bg);
+  color: var(--accent); padding: 3px 9px; font-size: 11.5px; font-weight: 600;
+  cursor: pointer; white-space: nowrap;
+}
+.view-action:hover { background: var(--bg-hover); }
+
+.breadcrumbs { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; white-space: nowrap; overflow: hidden; }
+.breadcrumbs strong { color: var(--text-primary); font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.stale-status { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 1px solid var(--sem-fn); border-radius: 5px; background: var(--bg-card); color: var(--sem-fn); font: inherit; font-size: 11.5px; white-space: nowrap; cursor: pointer; }
+.stale-status:hover, .stale-status.open { background: var(--bg-hover); }
+/* 只读修复指引：定宽浮层锚在 44px 顶栏下方，绝不在 overflow 的顶栏内部定位 */
+.stale-popover { position: fixed; z-index: 46; width: 320px; max-width: calc(100vw - 24px); padding: 12px; border: 1px solid var(--border-hi); border-radius: 8px; background: var(--bg-card); color: var(--text-secondary); box-shadow: var(--card-shadow); display: flex; flex-direction: column; gap: 8px; }
+.stale-popover .stale-title { color: var(--text-primary); font-size: 12.5px; font-weight: 600; }
+.stale-popover .stale-stats { font-size: 11.5px; }
+.stale-popover .stale-sample { list-style: none; margin: 0; padding: 0; max-height: 132px; overflow: auto; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--bg-shell); font-family: var(--mono); font-size: 11px; }
+.stale-popover .stale-sample li { padding: 3px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stale-popover .stale-hint { margin: 0; color: var(--text-muted); font-size: 11px; line-height: 1.5; }
+.stale-popover .stale-hint.error { color: var(--sem-risk); }
+.stale-popover .stale-command { display: flex; align-items: center; gap: 8px; }
+.stale-popover .stale-command code { flex: 1; min-width: 0; padding: 4px 6px; border: 1px solid var(--border-subtle); border-radius: 5px; background: var(--bg-shell); color: var(--text-primary); font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stale-popover button { border: 1px solid var(--border-subtle); border-radius: 5px; background: var(--bg-card); color: var(--text-secondary); font: inherit; font-size: 11.5px; padding: 3px 8px; cursor: pointer; }
+.stale-popover button:hover { border-color: var(--accent); color: var(--accent); }
+.stale-popover .stale-actions { display: flex; justify-content: flex-end; }
+.overlay-toggles, .recipe-actions { display: flex; gap: 4px; }
+.overlay-toggles button, .recipe-actions button, .command-button {
+  border: 1px solid var(--border-subtle); border-radius: 6px;
+  background: var(--bg-card); color: var(--text-secondary);
+  padding: 4px 9px; font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+.overlay-toggles button:hover, .recipe-actions button:hover, .command-button:hover { border-color: var(--border-hi); color: var(--text-primary); background: var(--bg-hover); }
+.overlay-toggles button.active.audit { border-color: var(--sem-fn); color: var(--sem-fn); background: var(--bg-hover); }
+.overlay-toggles button.active.impact { border-color: var(--sem-risk); color: var(--sem-risk); background: var(--bg-hover); }
+.command-button { display: flex; align-items: center; gap: 14px; }
+
+.workbench-grid { min-height: 0; flex: 1; display: grid; }
+.panel { min-height: 0; min-width: 0; background: var(--bg-shell); }
+.pane-resizer { width: 6px; background: transparent; cursor: col-resize; transition: background .12s ease; }
+.pane-resizer:hover { background: var(--accent); box-shadow: inset 0 0 0 1px var(--bg-card); }
+
+
+.center-stage { min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; background: var(--bg-canvas); }
+.stage-viewport { flex: 1; min-height: 0; position: relative; overflow: hidden; }
+.flow-view { width: 100%; height: 100%; position: relative; }
+
+/* 画布只读图例：右上角可折叠角标，避开左下角缩放条与右下角 attribution */
+
+.view-message, .fatal-message { height: 100%; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--text-secondary); font-size: 13px; }
+.fatal-message { flex-direction: column; background: var(--bg-canvas); }
+.view-message.error, .fatal-message span, .source-error { color: var(--sem-risk); }
+.spinner { display: inline-block; width: 13px; height: 13px; border: 2px solid var(--border-subtle); border-top-color: var(--accent); border-radius: 50%; animation: spin .7s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.empty-state { color: var(--text-muted); font-size: 12px; padding: 14px 10px; line-height: 1.6; }
+
+@media (max-width: 1380px) {
+  .brand strong { display: none; }
+}
+@media (max-width: 1220px) {
+  .breadcrumbs { display: none; }
+}
+@media (max-width: 1120px) {
+  .nav-main { padding: 0 5px 0 7px; font-size: 12px; }
+  .nav-main-view { max-width: 84px; }
+}
+@media (max-width: 980px) {
+  .topbar { gap: 6px; padding: 0 8px; }
+  .recipe-actions { display: none; }
+  .nav-main { padding: 0 4px 0 6px; font-size: 11.5px; }
+  .nav-main-view { max-width: 72px; font-size: 11px; }
+  .nav-chevron { width: 16px; }
+  .category-tabs { gap: 1px; }
+}

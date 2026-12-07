@@ -20,7 +20,6 @@ import type { ViewRecipe } from "../state/recipe";
 import {
   VIEW_CATEGORIES,
   VIEW_LABELS,
-  categoryLabel,
   type ViewCategory,
   type ViewCategoryMeta,
 } from "../state/navCategories";
@@ -145,8 +144,18 @@ export function TopBar(props: Props) {
   const detail = breadcrumbDetail(recipe);
   /** 同时最多一个浮层；坐标来自触发按钮的视口矩形，浮层本身 fixed 不占高度。 */
   const [menu, setMenu] = useState<{ category: ViewCategory; top: number; left: number } | null>(null);
+  /** 「索引过期」只读浮层：锚点取按钮视口矩形，面板 fixed 贴整条 44px 顶栏下方。 */
+  const [staleAnchor, setStaleAnchor] = useState<{ top: number; right: number } | null>(null);
+  const [staleCopied, setStaleCopied] = useState(false);
+  const [staleCopyError, setStaleCopyError] = useState(false);
+  const staleButtonRef = useRef<HTMLButtonElement | null>(null);
   const chevronRefs = useRef<Partial<Record<ViewCategory, HTMLButtonElement | null>>>({});
   const headerRef = useRef<HTMLElement | null>(null);
+
+  const closeStale = useCallback((restoreFocus = false) => {
+    if (restoreFocus) staleButtonRef.current?.focus();
+    setStaleAnchor(null);
+  }, []);
 
   const closeMenu = useCallback((restoreFocus = false) => {
     // 先同步把焦点还给 chevron，再卸载浮层：不会把焦点丢到 body 上。
@@ -154,33 +163,69 @@ export function TopBar(props: Props) {
     setMenu(null);
   }, [menu]);
 
-  // 切视图、浏览历史、URL（hash）变化都会换掉 recipe 身份：浮层立即关闭。
+  // 切视图、浏览历史、URL（hash）变化都会换掉 recipe 身份：两个浮层都立即关闭。
   useEffect(() => {
     setMenu(null);
+    setStaleAnchor(null);
   }, [recipe]);
 
-  // 浮层打开期间：Escape 关闭并把焦点还给 chevron；窗口尺寸变化时关闭，避免锚点错位。
+  // 浮层打开期间：Escape 关闭并把焦点还给触发按钮；窗口 resize 关闭，避免锚点错位。
   useEffect(() => {
-    if (!menu) return;
+    if (!menu && !staleAnchor) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
-      closeMenu(true);
+      if (menu) closeMenu(true);
+      if (staleAnchor) closeStale(true);
     };
-    const onResize = () => setMenu(null);
+    const onResize = () => {
+      setMenu(null);
+      setStaleAnchor(null);
+    };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("resize", onResize);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("resize", onResize);
     };
-  }, [closeMenu, menu]);
+  }, [closeMenu, closeStale, menu, staleAnchor]);
+
+  // 点面板外关闭：不引入新的遮罩层，顶栏高度与命中区域都不变。
+  useEffect(() => {
+    if (!staleAnchor) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) {
+        setStaleAnchor(null);
+        return;
+      }
+      if (target.closest(".stale-popover") || target.closest(".stale-status")) return;
+      setStaleAnchor(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [staleAnchor]);
+
+  const copyIndexCommand = () => {
+    const command = "codegraph index .";
+    const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
+    if (!clipboard) {
+      setStaleCopyError(true);
+      return;
+    }
+    void clipboard.writeText(command).then(
+      () => { setStaleCopied(true); setStaleCopyError(false); },
+      () => { setStaleCopyError(true); },
+    );
+  };
 
   const toggleMenu = (category: ViewCategory, element: HTMLButtonElement) => {
     if (menu?.category === category) {
       setMenu(null);
       return;
     }
+    // 两个顶栏浮层互斥：同一时刻最多展开一个。
+    setStaleAnchor(null);
     const rect = element.getBoundingClientRect();
     const headerBottom = headerRef.current?.getBoundingClientRect().bottom ?? rect.bottom;
     const maxLeft = Math.max(8, window.innerWidth - NAV_MENU_WIDTH - 8);
@@ -244,21 +289,36 @@ export function TopBar(props: Props) {
             />
           ))}
         </nav>
-        <div className="breadcrumbs" title={detail?.raw ?? "当前仓库"}>
-          <span>工作区</span><span>›</span>
-          <span>{categoryLabel(props.activeCategory)}</span><span>›</span>
-          <span>{VIEW_LABELS[recipe.view]}</span>
+        {/* 大类与子视图名已由左侧激活的 split 按钮展示（`· 当前子视图`），面包屑只留差异信息。 */}
+        <div className={`breadcrumbs${detail ? " has-detail" : ""}`} title={detail ? detail.raw : "当前工作区"}>
+          <span>工作区</span>
           {detail && <><span>›</span><strong>{detail.display}</strong></>}
         </div>
         {props.stale && (
-          <div
-            className="stale-status"
-            role="status"
-            title={`索引已过期：${props.stale.changed} 个变更，${props.stale.removed} 个删除。请运行 codegraph index 重建索引。`}
-          >
-            <span>索引过期 · {props.stale.changed + props.stale.removed}</span>
-            <button aria-label="关闭索引过期提示" title="关闭提示" onClick={props.onDismissStale}>×</button>
-          </div>
+          <button
+            ref={staleButtonRef}
+            type="button"
+            className={`stale-status${staleAnchor ? " open" : ""}`}
+            aria-haspopup="dialog"
+            aria-expanded={staleAnchor !== null}
+            title="索引与磁盘文件存在差异，点击查看变更文件与重建命令"
+            onClick={() => {
+              if (staleAnchor) {
+                setStaleAnchor(null);
+                return;
+              }
+              closeMenu();
+              const rect = staleButtonRef.current?.getBoundingClientRect();
+              const bar = headerRef.current?.getBoundingClientRect();
+              if (!rect) return;
+              setStaleCopied(false);
+              setStaleCopyError(false);
+              setStaleAnchor({
+                top: Math.round(Math.max(rect.bottom, bar?.bottom ?? rect.bottom) + 6),
+                right: Math.round(Math.max(8, window.innerWidth - rect.right)),
+              });
+            }}
+          >索引过期 · {props.stale.changed + props.stale.removed}</button>
         )}
         <div className="overlay-toggles">
           <button className={recipe.audit ? "active audit" : ""} onClick={props.onAudit}>Audit</button>
@@ -331,6 +391,41 @@ export function TopBar(props: Props) {
             onClose={() => closeMenu(true)}
           />
         </>
+      )}
+      {staleAnchor && props.stale && (
+        <div
+          className="stale-popover"
+          role="dialog"
+          aria-label="索引过期修复指引（只读）"
+          style={{ top: staleAnchor.top, right: staleAnchor.right }}
+        >
+          <div className="stale-title">索引与当前工作区存在差异（只读）</div>
+          <div className="stale-stats tabular">
+            修改 {props.stale.changed} 个文件 · 删除 {props.stale.removed} 个文件
+          </div>
+          {props.stale.sample.length > 0 && (
+            <ul className="stale-sample">
+              {props.stale.sample.slice(0, 8).map((path) => (
+                <li key={path} title={path}>{path}</li>
+              ))}
+            </ul>
+          )}
+          <p className="stale-hint">工作台只读，不会自行写盘；在终端重建索引后刷新页面即可。</p>
+          <div className="stale-command">
+            <code>codegraph index .</code>
+            <button type="button" onClick={copyIndexCommand}>{staleCopied ? "已复制" : "复制命令"}</button>
+          </div>
+          {staleCopyError && <p className="stale-hint error">复制失败，请手动在终端执行上面的命令。</p>}
+          <div className="stale-actions">
+            <button
+              type="button"
+              onClick={() => {
+                props.onDismissStale();
+                setStaleAnchor(null);
+              }}
+            >忽略本次提醒</button>
+          </div>
+        </div>
       )}
     </>
   );

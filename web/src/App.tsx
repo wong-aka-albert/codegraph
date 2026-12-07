@@ -21,6 +21,7 @@ import {
 import { defaultRecipe, migrateLegacyRecipe, normalizeRecipe, type ViewRecipe } from "./state/recipe";
 import { parseRecipe, serializeRecipe } from "./state/recipeUrl";
 import { ArchView, inspectorFromArch } from "./views/ArchView";
+import { pickAutoExpandGroup } from "./views/archAutoExpand";
 import { ButterflyView, inspectorFromContext } from "./views/ButterflyView";
 import { DsmView } from "./views/DsmView";
 import { PathView } from "./views/PathView";
@@ -107,6 +108,13 @@ function Workbench({ client }: { client: DataClient }) {
   const [impactTargets, setImpactTargets] = useState<string[]>([]);
   const [impactDepthLimit, setImpactDepthLimit] = useState(3);
   const [dismissedStale, setDismissedStale] = useState<string | null>(null);
+  /**
+   * 首屏单根自动展开只做一次：URL/缓存里已带 `expanded=` 或用户手动点过
+   * `+`／`−` 之后就不再介入。
+   */
+  const autoExpandedRef = useRef<boolean>(
+    initialRecipe.expanded.length > 0 || window.location.hash.includes("expanded="),
+  );
   // 当前业务视图是否「仓库里根本没有这类数据」：由视图自己上报，左栏据此收起无效筛选。
   const [businessEmpty, setBusinessEmpty] = useState(false);
   useEffect(() => {
@@ -158,6 +166,17 @@ function Workbench({ client }: { client: DataClient }) {
       : Promise.resolve(null),
     [client, recipe.impact, impactTargets, impactDepthLimit],
   );
+
+  useEffect(() => {
+    if (recipe.view !== "architecture" || autoExpandedRef.current) return;
+    const data = architecture.data;
+    if (!data) return;
+    const groupPath = pickAutoExpandGroup(data, recipe.expanded);
+    if (!groupPath) return;
+    autoExpandedRef.current = true;
+    // 走 setRecipe（不写历史）：首屏自动展开不该占掉一次「后退」。
+    setRecipe((prev) => normalizeRecipe({ ...prev, expanded: [groupPath] }));
+  }, [architecture.data, recipe.expanded, recipe.view]);
 
   useEffect(() => {
     const encoded = serializeRecipe(recipe);
@@ -249,6 +268,8 @@ function Workbench({ client }: { client: DataClient }) {
   };
   const toggleExpand = (group: import("./api/types").ArchNode) => {
     if (group.kind !== "group") return;
+    // 用户亲手展开/收起过：首屏自动展开从此不再介入。
+    autoExpandedRef.current = true;
     const expanded = recipe.expanded.includes(group.path);
     if (!expanded) {
       const decision = expansionDecision(
@@ -524,7 +545,6 @@ function Workbench({ client }: { client: DataClient }) {
                 <DomainView
                   client={client}
                   recipe={recipe}
-                  onRecipe={commit}
                   onNode={chooseNode}
                   onEdge={chooseEdge}
                 />
@@ -659,6 +679,9 @@ function Workbench({ client }: { client: DataClient }) {
                 openInspector();
               }}
               onClose={() => setRightOpen(false)}
+              onFocusButterfly={(id) => commit({ ...recipe, view: "butterfly", focus: id })}
+              onBlast={blastTarget}
+              onTraceFlow={(id) => commit({ ...recipe, view: "flow", focus: id })}
             />
           </>
         )}

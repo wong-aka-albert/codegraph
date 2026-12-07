@@ -19,6 +19,7 @@ import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
 import { auditCount, buildOverlaySpotlight, impactClass, impactDepth, impactLabel } from "./overlayStyle";
 import { useElkLayout } from "../layout/useElkLayout";
 import { kindIcon, semanticCategory, shortPath, type InspectorNode } from "../components/ui";
+import { CanvasLegend } from "../components/CanvasLegend";
 
 type LodLevel = "macro" | "mid" | "micro";
 
@@ -90,16 +91,21 @@ function ArchCard({ data, selected }: NodeProps<CardNode>) {
           {flagged && <span className="audit-badge tabular">? {diagnostics}</span>}
         </div>
       </div>
-      <div className="card-path" title={node.path}>{shortPath(node.path, 30)}</div>
+      {node.path && node.path !== node.label && shortPath(node.path, 30) !== node.label && (
+        <div className="card-path" title={node.path}>{shortPath(node.path, 30)}</div>
+      )}
       <div className="card-metrics tabular">
         <span>{node.file_count} 文件</span>
         <span>{node.symbol_count} 符号</span>
         <span>{node.loc} LOC</span>
       </div>
       {node.kind === "group" && (
-        <button className="expand-button" onClick={(event) => { event.stopPropagation(); data.onToggle(); }}>
-          {node.expanded ? "收起" : "展开"} <small>双击</small>
-        </button>
+        <button
+          className="expand-button"
+          title={node.expanded ? "收起模块（也可双击卡片）" : "展开内部目录（也可双击卡片）"}
+          aria-label={node.expanded ? `收起 ${node.label}` : `展开 ${node.label}`}
+          onClick={(event) => { event.stopPropagation(); data.onToggle(); }}
+        >{node.expanded ? "−" : "+"}</button>
       )}
       <Handle type="source" position={sourcePos} />
     </div>
@@ -250,11 +256,6 @@ export function ArchView({ data, loading, error, audit, impact, onNode, onToggle
           title="切换架构分层流向"
           onClick={() => setDirection((prev) => (prev === "DOWN" ? "RIGHT" : "DOWN"))}
         >{direction === "DOWN" ? "方向: TB ↓" : "方向: LR →"}</button>
-        <span className="direction-legend">A → B = A 依赖 B</span>
-        <span className="direction-colors">出=橙 · 入=青 · 环=红</span>
-        <span className="boundary-legend" title="虚线边来自运行时契约或数据表：HTTP/RPC/MCP 调用、表读写与外键">
-          虚边=跨边界(HTTP/表)
-        </span>
         <button className="layout-reset" disabled={!interaction.canReset} onClick={interaction.resetLayout}>重置布局</button>
       </div>
       <ReactFlow
@@ -300,6 +301,17 @@ export function ArchView({ data, loading, error, audit, impact, onNode, onToggle
         }}
       >
         <Background gap={24} size={1} color="var(--grid-dot)" />
+        <CanvasLegend
+          title="架构图例"
+          items={[
+            { swatch: "text", symbol: "→", label: "A → B = A 依赖 B" },
+            { swatch: "solid", label: "实线 = 源码直连" },
+            { swatch: "dashed", label: "虚线 = 跨边界（接口 / 表 / 事件）" },
+            { swatch: "solid", color: "var(--sem-fn)", label: "橙色 = 选中出边" },
+            { swatch: "solid", color: "var(--sem-trait)", label: "青色 = 选中入边" },
+            { swatch: "cycle", color: "var(--sem-risk)", label: "红色 = 循环依赖" },
+          ]}
+        />
         <Controls showInteractive={false} />
         {showMiniMap && (
           <MiniMap

@@ -1,0 +1,107 @@
+:root,
+[data-theme="light"] {
+  font-family: Inter, "Segoe UI", "Microsoft YaHei", sans-serif;
+  color-scheme: light;
+  --bg-canvas: #FAF9F7;
+  --bg-shell: #F5F4F0;
+  --bg-card: #FFFFFF;
+  --bg-hover: #ECEAE3;
+  --bg-container: #F2F0EB;
+  --border-subtle: #E6E3DC;
+  --border-hi: #D1CDC4;
+  --text-primary: #181715;
+  --text-secondary: #52504B;
+  --text-muted: #7D7A72;
+  --accent: #2563EB;
+  --accent-bg: #EFF5FF;
+  --accent-contrast: #FFFFFF;
+  --card-shadow: 0 1px 2px rgba(24, 23, 21, 0.05), 0 1px 1px rgba(24, 23, 21, 0.03);
+  --backdrop-scrim: rgba(24, 23, 21, 0.24);
+  --sem-struct: #2563EB;
+  --sem-trait: #0F766E;
+  --sem-fn: #B45309;
+  --sem-mod: #9D3673;
+  --sem-risk: #C83226;
+  --sem-external: #78756E;
+  --impact-0: #C83226;
+  --impact-1: #D95F18;
+  --impact-2: #B45309;
+  --impact-3: #2563EB;
+  --edge-default: #78756E;
+  --edge-ref: #A8A49B;
+  --grid-dot: #DFDCD4;
+  --minimap-mask: rgba(250, 249, 247, 0.78);
+  --dsm-occ-1: #EDF4FF;
+  --dsm-occ-2: #C7DFFE;
+  --dsm-occ-3: #8FBDFC;
+  --dsm-cycle: #FEE4E2;
+  --dsm-cycle-hi: #FCA5A5;
+  --dsm-crosshair: rgba(24, 23, 21, 0.045);
+  --data-read: #0E7490;
+  --data-write: #C83226;
+  --data-fk: #0F766E;
+  --tok-kw: #9D3673;
+  --tok-str: #0F766E;
+  --tok-cmt: #8B877E;
+  --tok-type: #1D4ED8;
+  --tok-num: #B45309;
+  --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #0B0C0F;
+  --bg-shell: #111316;
+  --bg-card: #181B1E;
+  --bg-hover: #212429;
+  --bg-container: #14171B;
+  --border-subtle: #2C2F34;
+  --border-hi: #44484E;
+  --text-primary: #E8E9EC;
+  --text-secondary: #B9BCC1;
+  --text-muted: #9B9FA5;
+  --accent: #6CCEFE;
+  --accent-bg: #12283A;
+  --accent-contrast: #0B0C0F;
+  --card-shadow: none;
+  --backdrop-scrim: rgba(0, 0, 0, 0.52);
+  --sem-struct: #6CCEFE;
+  --sem-trait: #47BD91;
+  --sem-fn: #FBC456;
+  --sem-mod: #E383BB;
+  --sem-risk: #F9725A;
+  --sem-external: #969CA3;
+  --impact-0: #F9725A;
+  --impact-1: #FD9149;
+  --impact-2: #FBC456;
+  --impact-3: #6CCEFE;
+  --edge-default: #6C788A;
+  --edge-ref: #535E6E;
+  --grid-dot: #20242B;
+  --minimap-mask: rgba(11, 12, 15, 0.72);
+  --dsm-occ-1: #0F293A;
+  --dsm-occ-2: #10425D;
+  --dsm-occ-3: #0E6288;
+  --dsm-cycle: #57180D;
+  --dsm-cycle-hi: #8B2919;
+  --dsm-crosshair: rgba(232, 233, 236, 0.08);
+  --data-read: #22D3EE;
+  --data-write: #F9725A;
+  --data-fk: #47BD91;
+  --tok-kw: #E383BB;
+  --tok-str: #47BD91;
+  --tok-cmt: #7E8590;
+  --tok-type: #6CCEFE;
+  --tok-num: #FBC456;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { width: 100%; height: 100%; margin: 0; background: var(--bg-canvas); color: var(--text-primary); font-synthesis: none; }
+body { overflow: hidden; }
+button, input, select { font: inherit; }
+button { color: inherit; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:disabled { opacity: 0.35; cursor: not-allowed; }
+kbd { border: 1px solid var(--border-subtle); border-radius: 4px; padding: 1px 5px; color: var(--text-secondary); background: var(--bg-card); font-family: var(--mono); font-size: 11px; }
+.tabular { font-variant-numeric: tabular-nums slashed-zero; }
+

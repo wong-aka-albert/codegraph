@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import type { DataClient, PathEdge, SourceLine, SourceResponse } from "../api/types";
+import { canQuerySymbolContext, isExecutableSymbol, splitNodeReferences } from "./inspectorContext";
 import {
   endpointPresentation,
   highlightCodeLine,
   initialSourceWindow,
   kindIcon,
+  nodeKindLabel,
   relationPresentation,
   shortPath,
   visibilityOf,
@@ -19,6 +21,10 @@ interface Props {
   sourceRequest: SourceRequest | null;
   onSource(file: string, line: number): void;
   onClose(): void;
+  /** 跨视图跳转枢纽：把当前符号带到蝴蝶流/爆炸半径/执行流。 */
+  onFocusButterfly?(id: string): void;
+  onBlast?(id: string): void;
+  onTraceFlow?(id: string): void;
 }
 
 function RelationCard({
@@ -81,12 +87,30 @@ function mergeSourceLines(first: SourceLine[], second: SourceLine[]): SourceLine
   return merged;
 }
 
-export function RightInspector({ client, root, value, sourceRequest, onSource, onClose }: Props) {
+export function RightInspector({
+  client,
+  root,
+  value,
+  sourceRequest,
+  onSource,
+  onClose,
+  onFocusButterfly,
+  onBlast,
+  onTraceFlow,
+}: Props) {
   const [source, setSource] = useState<SourceResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState<"up" | "down" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  /** 节点模式的双标签：边模式固定看引用，节点模式默认看源码。 */
+  const [tab, setTab] = useState<"source" | "refs">(value?.type === "edge" ? "refs" : "source");
+  const [wrapLines, setWrapLines] = useState(false);
+  /** 节点模式的完整 1 跳上下游（独立于当前视图过滤）。 */
+  const [contextEdges, setContextEdges] = useState<PathEdge[]>([]);
+  const [contextLoading, setContextLoading] = useState(false);
+  const [contextError, setContextError] = useState<string | null>(null);
+  const contextReqIdRef = useRef(0);
   const reqIdRef = useRef(0);
   const preRef = useRef<HTMLPreElement>(null);
   const activeLineRef = useRef<HTMLDivElement>(null);
@@ -145,6 +169,53 @@ export function RightInspector({ client, root, value, sourceRequest, onSource, o
     shouldScrollToTargetRef.current = false;
     activeLineRef.current?.scrollIntoView({ block: "center" });
   }, [source]);
+
+  // 换选中目标时回到该模式的默认标签：边看引用、节点看源码。
+  useEffect(() => {
+    setTab(value?.type === "edge" ? "refs" : "source");
+  }, [value]);
+
+  // 节点模式顺手拉完整 1 跳上下游：视图内的过滤与 Top N 折叠不该改变「这个符号连了谁」。
+  useEffect(() => {
+    const node = value?.type === "node" ? value.node : null;
+    if (!node || !canQuerySymbolContext(node)) {
+      contextReqIdRef.current += 1;
+      setContextEdges([]);
+      setContextError(null);
+      setContextLoading(false);
+      return;
+    }
+    const reqId = ++contextReqIdRef.current;
+    let active = true;
+    setContextLoading(true);
+    setContextError(null);
+    void client
+      .butterfly({
+        target: node.id,
+        hops_in: 1,
+        hops_out: 1,
+        limit: 40,
+        type_only: false,
+        hide_tests: false,
+        extracted_only: false,
+        relations: [],
+      })
+      .then((view) => {
+        if (active && contextReqIdRef.current === reqId) setContextEdges(view.edges);
+      })
+      .catch((reason: unknown) => {
+        if (active && contextReqIdRef.current === reqId) {
+          setContextEdges([]);
+          setContextError(reason instanceof Error ? reason.message : String(reason));
+        }
+      })
+      .finally(() => {
+        if (active && contextReqIdRef.current === reqId) setContextLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [client, value]);
 
   const loadEarlier = async () => {
     if (!file || !source || source.start <= 1 || loadingMore) return;
@@ -211,6 +282,20 @@ export function RightInspector({ client, root, value, sourceRequest, onSource, o
     ? `vscode://file/${root.replace(/\\/g, "/").replace(/\/$/, "")}/${file}:${Math.max(1, line)}`
     : null;
   const isComplete = source ? source.start <= 1 && source.end >= source.total_lines : false;
+  const references = selectedNode
+    ? splitNodeReferences(selectedNode.id, contextEdges)
+    : { inbound: [] as PathEdge[], outbound: [] as PathEdge[] };
+  const referenceCount = references.inbound.length + references.outbound.length;
+  const canContext = selectedNode !== null && canQuerySymbolContext(selectedNode);
+  const canTrace = selectedNode !== null && isExecutableSymbol(selectedNode.kind);
+  /** 源码标签页的标题：定义片段不再重复长路径，命中证据仍标「命中源码」。 */
+  const sourceHeading = source
+    ? !evidenceMode && selectedNode && selectedNode.file === source.file
+      ? "源码定义"
+      : sourceMode === "evidence"
+        ? "命中源码"
+        : shortPath(source.file)
+    : "";
   const sourcePreview = <>
     {editorLink && <a className="editor-link" href={editorLink}>在 VS Code 中打开 ↗</a>}
     {!client.capabilities.source && file && (
@@ -221,13 +306,20 @@ export function RightInspector({ client, root, value, sourceRequest, onSource, o
     {source && source.available && (
       <div className={sourceMode === "evidence" ? "source-viewer compact" : "source-viewer"}>
         <div className="source-title">
-          <span title={source.file}>{sourceMode === "evidence" ? "命中源码" : shortPath(source.file)}</span>
+          <span title={source.file}>{sourceHeading}</span>
           <div className="source-title-meta">
             <span className="tabular">
               {isComplete
                 ? `共 ${source.total_lines} 行`
                 : `第 ${source.start}–${source.end} / ${source.total_lines} 行`}
             </span>
+            <button
+              type="button"
+              className={`source-action${wrapLines ? " active" : ""}`}
+              aria-pressed={wrapLines}
+              title="长注释与宽签名在窄栏里折行显示"
+              onClick={() => setWrapLines((previous) => !previous)}
+            >折行</button>
             {!isComplete && sourceMode !== "full" && (
               <button
                 type="button"
@@ -237,7 +329,7 @@ export function RightInspector({ client, root, value, sourceRequest, onSource, o
             )}
           </div>
         </div>
-        <pre ref={preRef}>
+        <pre ref={preRef} className={wrapLines ? "wrap-lines" : ""}>
           {source.start > 1 && (
             <button
               type="button"
@@ -284,13 +376,21 @@ export function RightInspector({ client, root, value, sourceRequest, onSource, o
   </>;
 
   const visibility = selectedNode ? visibilityOf(selectedNode.signature) : null;
+  /** 跨视图流转：只对真实符号显示，端口按 props 是否接好决定。 */
+  const actions: { label: string; run: () => void }[] = [];
+  if (selectedNode && canContext) {
+    if (onFocusButterfly) actions.push({ label: "聚焦蝴蝶流", run: () => onFocusButterfly(selectedNode.id) });
+    if (onBlast) actions.push({ label: "查看爆炸半径", run: () => onBlast(selectedNode.id) });
+  }
+  if (selectedNode && canTrace && onTraceFlow) {
+    actions.push({ label: "追踪执行流", run: () => onTraceFlow(selectedNode.id) });
+  }
 
   return (
     <aside className={`right-inspector panel ${value?.type === "edge" ? "edge-mode" : "node-mode"}`}>
       <div className="panel-heading">
         <strong>源码与引用</strong>
         <div className="heading-actions">
-          <span>{client.mode}</span>
           <button className="panel-close" title="收起检视器 (快捷键 ])" aria-label="收起检视器" onClick={onClose}>×</button>
         </div>
       </div>
@@ -301,13 +401,23 @@ export function RightInspector({ client, root, value, sourceRequest, onSource, o
             <span className="kind-icon">{kindIcon(selectedNode.kind)}</span>
             <strong>{selectedNode.label}</strong>
             {visibility && <span className={`vis-dot vis-${visibility}`} title={`可见性: ${visibility}`} />}
-            <span className="kind-badge">{selectedNode.kind}</span>
+            <span className="kind-badge" title={selectedNode.kind}>{nodeKindLabel(selectedNode.kind)}</span>
           </div>
-          {selectedNode.parent_scope && <div className="scope-card">scope · {selectedNode.parent_scope}</div>}
+          {selectedNode.parent_scope && <div className="scope-card">作用域 · {selectedNode.parent_scope}</div>}
           {selectedNode.file && <div className="location-card tabular">{selectedNode.file}:{selectedNode.line}–{selectedNode.end_line}</div>}
           {selectedNode.signature && <pre className="signature-card">{selectedNode.signature}</pre>}
           {(selectedNode.in_degree !== undefined || selectedNode.out_degree !== undefined) && (
-            <div className="degree-cards tabular"><span>入度 {selectedNode.in_degree ?? 0}</span><span>出度 {selectedNode.out_degree ?? 0}</span></div>
+            <div className="degree-cards tabular">
+              <button type="button" className="degree-pill-btn" onClick={() => setTab("refs")}>入度 {selectedNode.in_degree ?? 0}</button>
+              <button type="button" className="degree-pill-btn" onClick={() => setTab("refs")}>出度 {selectedNode.out_degree ?? 0}</button>
+            </div>
+          )}
+          {actions.length > 0 && (
+            <div className="inspector-actions">
+              {actions.map((action) => (
+                <button key={action.label} type="button" onClick={action.run}>{action.label}</button>
+              ))}
+            </div>
           )}
         </div>
       )}
@@ -327,7 +437,62 @@ export function RightInspector({ client, root, value, sourceRequest, onSource, o
           {value.links.length === 0 && <div className="empty-state">此聚合边没有位置证据。</div>}
         </div>
       )}
-      {value?.type !== "edge" && sourcePreview}
+      {selectedNode && (
+        <div className="inspector-tabs" role="tablist" aria-label="源码与引用">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "source"}
+            className={tab === "source" ? "active" : ""}
+            onClick={() => setTab("source")}
+          >源码</button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "refs"}
+            className={tab === "refs" ? "active" : ""}
+            onClick={() => setTab("refs")}
+          >引用 ({referenceCount})</button>
+        </div>
+      )}
+      {value?.type !== "edge" && (selectedNode === null || tab === "source") && sourcePreview}
+      {selectedNode && tab === "refs" && (
+        <div className="reference-list">
+          {(selectedNode.in_degree ?? 0) + (selectedNode.out_degree ?? 0) > 0 && (
+            <div className="context-filter-hint">
+              此处展示完整 1 跳上下游引用（不受当前视图过滤或 Top N 折叠影响）。
+            </div>
+          )}
+          {contextLoading && <div className="source-loading"><span className="spinner" />读取 1 跳上下游引用…</div>}
+          {contextError && <div className="source-error">1 跳引用加载失败：{contextError}</div>}
+          <div className="section-title tabular">上游被引用 / 调用方（{references.inbound.length}）</div>
+          {references.inbound.length === 0 && !contextLoading && <div className="empty-state">没有上游引用。</div>}
+          {references.inbound.map((link, index) => (
+            <RelationCard
+              key={`in-${link.src}-${link.dst}-${link.file}-${link.line}-${index}`}
+              link={link}
+              active={sourceRequest !== null && sourceRequest.file === link.file && sourceRequest.line === link.line}
+              onSource={(file, line) => {
+                onSource(file, line);
+                setTab("source");
+              }}
+            />
+          ))}
+          <div className="section-title tabular">下游依赖目标（{references.outbound.length}）</div>
+          {references.outbound.length === 0 && !contextLoading && <div className="empty-state">没有下游依赖。</div>}
+          {references.outbound.map((link, index) => (
+            <RelationCard
+              key={`out-${link.src}-${link.dst}-${link.file}-${link.line}-${index}`}
+              link={link}
+              active={sourceRequest !== null && sourceRequest.file === link.file && sourceRequest.line === link.line}
+              onSource={(file, line) => {
+                onSource(file, line);
+                setTab("source");
+              }}
+            />
+          ))}
+        </div>
+      )}
     </aside>
   );
 }

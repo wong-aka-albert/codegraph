@@ -88,6 +88,8 @@ export function domainLayoutGraph(data: Pick<DomainModelView, "scope" | "contain
       layoutOptions: {
         "elk.padding": CONTAINER_PADDING,
         "elk.spacing.nodeNode": "26",
+        // 容器横纵比：没有它时多类型容器会被压成极窄单列，卡片只能纵向堆叠。
+        "elk.aspectRatio": "1.6",
       },
     });
   }

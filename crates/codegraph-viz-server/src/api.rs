@@ -287,6 +287,7 @@ impl Bridge {
                         hide_isolated: query.flag_or("hide_isolated", true),
                         hide_scaffolding: query.flag_or("hide_scaffolding", true),
                         include_signature_refs: query.flag("include_signature_refs"),
+                        hide_third_party: query.flag_or("hide_third_party", true),
                     },
                 );
                 Ok(ApiResponse::json(200, view))

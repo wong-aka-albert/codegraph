@@ -8,7 +8,7 @@
 
 import type { EntryCandidate } from "../api/types";
 import type { ViewRecipe } from "../state/recipe";
-import { shortPath } from "../components/ui";
+import { shortPath, truncateReasonLabel } from "../components/ui";
 import { entryKindLabel } from "./flowShared";
 import { FlowToPathAction } from "./viewActions";
 
@@ -47,8 +47,7 @@ export function FlowToolbar({
         <button className={recipe.flowMode === "timeline" ? "active" : ""} onClick={() => onRecipe({ ...recipe, flowMode: "timeline" })}>泳道时序</button>
         <button className={recipe.flowMode === "topology" ? "active" : ""} onClick={() => onRecipe({ ...recipe, flowMode: "topology" })}>垂直切片</button>
       </div>
-      <span className="direction-colors">实线=EXTRACTED · 虚线=INFERRED · ↺=环回 · ↗=复用</span>
-      {truncated && <span className="warning">预算截断：{truncateReason ?? "unknown"}</span>}
+      {truncated && <span className="warning">已按{truncateReasonLabel(truncateReason)}截断</span>}
     </div>
   );
 }

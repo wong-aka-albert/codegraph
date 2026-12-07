@@ -6,7 +6,7 @@ import { LeftSidebar } from "./LeftSidebar";
 const noop = () => {};
 
 function markup(options: {
-  view: "contracts" | "data_model";
+  view: "contracts" | "data_model" | "architecture";
   recipe?: Partial<ReturnType<typeof defaultRecipe>>;
   businessEmpty?: boolean;
 }): string {
@@ -38,9 +38,11 @@ describe("左栏：业务视图筛选的唯一入口", () => {
     expect(html).toContain("HTTP");
     expect(html).toContain("RPC");
     expect(html).toContain("MCP");
-    expect(html).toContain("scope");
-    expect(html).toContain("path 前缀");
+    expect(html).toContain("作用域");
+    expect(html).toContain("路径前缀");
     expect(html).toContain("端点上限");
+    // 后端枚举不再出现在界面上。
+    expect(html).not.toContain("EXTRACTED");
     // 重置入口只留在工具栏，左栏不重复。
     expect(html).not.toContain("清除契约筛选");
   });
@@ -53,7 +55,7 @@ describe("左栏：业务视图筛选的唯一入口", () => {
     expect(html).toContain("数据模型筛选");
     expect(html).toContain("焦点表");
     expect(html).toContain("清除焦点表");
-    expect(html).toContain("scope");
+    expect(html).toContain("作用域");
     expect(html).toContain("只看多域共写");
     expect(html).toContain("表上限");
     // 模式切换在画布工具栏，不在这里重复。
@@ -67,6 +69,22 @@ describe("左栏：业务视图筛选的唯一入口", () => {
     });
     expect(html).toContain("外键跳数");
     expect(html).toContain("2 跳");
+  });
+
+  it("结构视图左栏给物理目录；业务视图默认「当前筛选」，目录大纲退为次级标签", () => {
+    const arch = markup({ view: "architecture" });
+    expect(arch).toContain('class="outline-tree"');
+    expect(arch).toContain("目录大纲");
+    expect(arch).not.toContain('class="sidebar-tabs"');
+
+    const contracts = markup({ view: "contracts" });
+    expect(contracts).toContain('class="sidebar-tabs"');
+    expect(contracts).toContain('class="active" aria-pressed="true">当前筛选');
+    expect(contracts).toContain("目录大纲");
+    // 默认停在任务筛选：目录树不再把业务控件挤到折叠线以下。
+    expect(contracts).not.toContain('class="outline-tree"');
+    expect(contracts.indexOf("接口契约筛选")).toBeGreaterThan(-1);
+    expect(contracts.indexOf("接口契约筛选")).toBeLessThan(contracts.indexOf("降噪与投影"));
   });
 
   it("仓库没有该类资产时，左栏只留一句说明而不是整套无效筛选", () => {

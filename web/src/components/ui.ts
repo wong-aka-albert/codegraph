@@ -1,4 +1,4 @@
-import type { PathEdge } from "../api/types";
+import type { Confidence, PathEdge, Relation } from "../api/types";
 
 export interface InspectorNode {
   id: string;
@@ -154,6 +154,15 @@ export function endpointPresentation(id: string): EndpointPresentation {
   if (id.startsWith("table:")) {
     return { name: id.slice("table:".length), file: null };
   }
+  // 异步事件通道：`event:<broker>:<topic>` 去掉内部前缀后按 `broker:topic` 展示。
+  if (id.startsWith("event:")) {
+    const tail = id.slice("event:".length);
+    const sep = tail.indexOf(":");
+    if (sep > 0) {
+      return { name: `${tail.slice(0, sep)}:${tail.slice(sep + 1)}`, file: null };
+    }
+    return { name: tail, file: null };
+  }
   if (/^(file|dir|group):/.test(id)) {
     return { name: id.replace(/^(file|dir|group):/, ""), file: null };
   }
@@ -190,6 +199,48 @@ export function relationPresentation(relation: PathEdge["relation"]): {
   }
 }
 
+/**
+ * 关系枚举的一行短标签：用于按钮、图例与引用列表标题，保证界面不裸露
+ * `calls_endpoint` 这类后端枚举。
+ */
+export function relationShortLabel(relation: Relation): string {
+  switch (relation) {
+    case "calls": return "调用";
+    case "imports": return "导入";
+    case "references": return "引用";
+    case "has_field": return "字段组合";
+    case "implements": return "接口实现";
+    case "inherits": return "类型继承";
+    case "uses": return "类型使用";
+    case "contains": return "包含";
+    case "defines": return "定义";
+    case "calls_endpoint": return "接口调用";
+    case "handled_by": return "路由处理";
+    case "reads_table": return "读表";
+    case "writes_table": return "写表";
+    case "foreign_key": return "表外键";
+    case "publishes_event": return "发事件";
+    case "subscribes_event": return "收事件";
+  }
+}
+
+/** 置信度不裸露 `EXTRACTED`/`INFERRED`。 */
+export function confidenceLabel(confidence: Confidence): string {
+  return confidence === "EXTRACTED" ? "源码直连" : "跨文件解析";
+}
+
+/** 预算截断原因的中文口径；未知原因统一归到「预算上限」。 */
+export function truncateReasonLabel(reason: string | null): string {
+  switch (reason) {
+    case "max_steps": return "步数上限";
+    case "max_nodes": return "节点上限";
+    case "max_depth": return "深度上限";
+    case "max_visited": return "遍历上限";
+    case "limit": return "数量上限";
+    default: return "预算上限";
+  }
+}
+
 export function kindIcon(kind: string): string {
   switch (kind) {
     case "struct":
@@ -212,6 +263,29 @@ export function kindIcon(kind: string): string {
       return "▦";
     default:
       return "•";
+  }
+}
+
+/** 节点类型的中文名；未知类型原样返回，避免把看得懂的值也吞掉。 */
+export function nodeKindLabel(kind: string): string {
+  switch (kind) {
+    case "function": return "函数";
+    case "method": return "方法";
+    case "struct": return "结构体";
+    case "enum": return "枚举";
+    case "trait": return "Trait";
+    case "interface": return "接口";
+    case "class": return "类";
+    case "type_alias": return "类型别名";
+    case "module": return "模块";
+    case "file": return "文件";
+    case "group": return "分组";
+    case "directory": return "目录";
+    case "api_endpoint": return "接口端点";
+    case "db_table": return "数据表";
+    case "event_channel": return "事件通道";
+    case "macro": return "宏";
+    default: return kind;
   }
 }
 

@@ -6,6 +6,7 @@ import {
   SEQUENCE_SELF_LOOP_HEIGHT,
   firstExpansionSteps,
   flowStepLink,
+  formatStepMainLabel,
   sequenceLaneX,
   sequenceRowY,
   sequenceSelfSourceY,
@@ -42,6 +43,20 @@ describe("执行流确定性布局与源码证据", () => {
     expect(flowStepLink(steps[1]!)).toMatchObject({
       relation: "calls", confidence: "INFERRED", file: "src/a.rs", line: 17,
     });
+  });
+
+  it("超长方法名只截中间，末尾的行号后缀永远完整", () => {
+    const longName = "resolve_contributing_links_for_endpoints_and_rebuild_architecture_projection";
+    const label = formatStepMainLabel(7, longName, 312, 30);
+    expect(label.startsWith("#7 · ")).toBe(true);
+    expect(label.endsWith("() :312")).toBe(true);
+    expect(label).toContain("…");
+    expect(label.length).toBeLessThanOrEqual(30);
+
+    // 名字本来就不长时不做任何截断。
+    expect(formatStepMainLabel(1, "run", 41, 30)).toBe("#1 · run() :41");
+    // 极窄预算也不会把行号挤掉。
+    expect(formatStepMainLabel(12, "x".repeat(80), 9, 12).endsWith("() :9")).toBe(true);
   });
 
   it("领域护栏同时计算类型卡片与复合容器", () => {

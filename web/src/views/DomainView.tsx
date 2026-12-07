@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Background, Controls, Handle, Position, ReactFlow, type Edge, type Node, type NodeProps } from "@xyflow/react";
 import { domainParams } from "../api/params";
 import type {
@@ -14,7 +14,9 @@ import type {
 import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
 import type { InspectorNode } from "../components/ui";
 import { kindIcon, shortPath } from "../components/ui";
-import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
+import { CanvasLegend } from "../components/CanvasLegend";
+import { LayoutFitController } from "./dataModelFit";
+import { useInteractiveGraph, layoutSignature } from "../hooks/useInteractiveGraph";
 import { useData } from "../hooks/useData";
 import { BUSINESS_LAYOUT_OPTIONS, domainLayoutGraph, isCompactDomainOverview } from "../layout/businessGraph";
 import { useElkLayout } from "../layout/useElkLayout";
@@ -26,6 +28,16 @@ type ContainerNode = Node<{ container: DomainContainer } & Record<string, unknow
 type TypeCardNode = Node<{ domain: DomainTypeNode; compact?: boolean } & Record<string, unknown>, "domainType">;
 type GraphNode = Node<Record<string, unknown>>;
 type DomainFlowEdge = Edge<RoutedEdgeData>;
+
+/** 结构关系的中文短名：图例与边标签都不裸露 `has_field` 这类枚举。 */
+export function domainEdgeLabel(kind: DomainEdgeKind): string {
+  switch (kind) {
+    case "has_field": return "字段";
+    case "implements": return "实现";
+    case "inherits": return "继承";
+    case "references": return "引用";
+  }
+}
 
 export function domainRoleLabel(role: DomainRole): string {
   switch (role) {
@@ -103,12 +115,11 @@ function inspectorFromDomain(node: DomainTypeNode): InspectorNode {
 interface Props {
   client: DataClient;
   recipe: ViewRecipe;
-  onRecipe(recipe: ViewRecipe): void;
   onNode(node: InspectorNode): void;
   onEdge(title: string, links: PathEdge[]): void;
 }
 
-export function DomainView({ client, recipe, onRecipe, onNode, onEdge }: Props) {
+export function DomainView({ client, recipe, onNode, onEdge }: Props) {
   const params = useMemo(() => domainParams(recipe), [recipe]);
   const query = useData(() => client.domain(params), [client, params]);
   const data = query.data;
@@ -165,7 +176,7 @@ export function DomainView({ client, recipe, onRecipe, onNode, onEdge }: Props) 
         source: domain.src,
         target: domain.dst,
         data: { ...domain, ...(route ? { route } : {}), arrow },
-        label: `${domain.kind} ×${domain.count}`,
+        label: `${domainEdgeLabel(domain.kind)} ×${domain.count}`,
         className: `domain-edge domain-${domain.kind}`,
         style: {
           ...visual,
@@ -176,6 +187,15 @@ export function DomainView({ client, recipe, onRecipe, onNode, onEdge }: Props) 
     });
   }, [data, layout.edges, overBudget]);
   const interaction = useInteractiveGraph(baseNodes, baseEdges);
+  /**
+   * 视口适配：身份只吃 ELK 坐标签名，hover/选中/拖拽都不改身份；
+   * 「重置」时把 `request` 加一，在同一身份下强制再适配一次。
+   */
+  const [fitRequest, setFitRequest] = useState(0);
+  const fitIdentity = useMemo(
+    () => (baseNodes.length > 0 ? `domain:${recipe.domainScope ?? "all"}:${layoutSignature(baseNodes)}` : null),
+    [baseNodes, recipe.domainScope],
+  );
 
   if (query.error) return <div className="view-message error">领域模型查询失败：{query.error}</div>;
   if (!data || query.loading) return <div className="view-message"><span className="spinner" />正在聚合领域类型与结构关系…</div>;
@@ -184,17 +204,29 @@ export function DomainView({ client, recipe, onRecipe, onNode, onEdge }: Props) 
     <div className="domain-view">
       <div className="business-toolbar domain-toolbar">
         <div className="business-focus"><span>DOMAIN MODEL</span><strong>{data.scope ?? "全仓核心"}</strong></div>
-        <span className="tabular">{data.nodes.length}/{data.total_type_count} 类型 · {data.edges.length} 关系</span>
-        {data.isolated_types.length > 0 && <button className="type-lens-toggle" onClick={() => onRecipe({ ...recipe, hideIsolated: false })}>恢复 {data.isolated_types.length} 孤立</button>}
-        <button className={`type-lens-toggle ${recipe.includeSignatureRefs ? "active" : ""}`} onClick={() => onRecipe({ ...recipe, includeSignatureRefs: !recipe.includeSignatureRefs })}>签名引用</button>
-        <button className="layout-reset" disabled={!interaction.canReset} onClick={interaction.resetLayout}>重置</button>
-        {data.truncated && <span className="warning" title="按领域中心度截取前 N 个类型">Top {recipe.domainLimit}</span>}
+        <span className="tabular">{data.nodes.length}/{data.total_type_count} 类型 · {data.edges.length} 关系{data.truncated ? `（按核心度截取前 ${recipe.domainLimit} 项）` : ""}</span>
+        <button
+          className="layout-reset"
+          disabled={!interaction.canReset}
+          onClick={() => {
+            interaction.resetLayout();
+            setFitRequest((previous) => previous + 1);
+          }}
+        >重置</button>
       </div>
       {data.fallback_from_references && (
         <div className="domain-fallback" role="status">当前索引未包含 has_field，正在以类型间 references 降级展示。请重新索引以区分字段组合与签名引用。</div>
       )}
-      <div className="domain-legend"><span className="has-field">◆ has_field 组合</span><span className="implements">△ implements 实现</span><span className="inherits">△ inherits 继承</span><span className="references">⋯ references 签名引用</span></div>
       <div className="domain-canvas">
+        <CanvasLegend
+          title="领域关系"
+          items={[
+            { swatch: "diamond", color: "var(--sem-struct)", label: "◆ 字段组合" },
+            { swatch: "hollow", color: "var(--sem-trait)", label: "△ 接口实现" },
+            { swatch: "hollow", color: "var(--sem-mod)", label: "△ 类型继承" },
+            { swatch: "text", symbol: "⋯", label: "⋯ 签名引用" },
+          ]}
+        />
         {overBudget ? (
           <div className="view-message error">活跃节点 {domainActiveNodeCount(data)} 超过 {DOMAIN_NODE_BUDGET} 护栏；请缩小 scope 或保持降噪。</div>
         ) : data.nodes.length === 0 ? (
@@ -211,8 +243,6 @@ export function DomainView({ client, recipe, onRecipe, onNode, onEdge }: Props) 
             edgeTypes={edgeTypes}
             onNodesChange={interaction.onNodesChange}
             elevateNodesOnSelect={false}
-            fitView
-            fitViewOptions={{ padding: 0.08, minZoom: 0.22, maxZoom: 1 }}
             minZoom={0.08}
             maxZoom={1.8}
             nodesDraggable
@@ -234,6 +264,7 @@ export function DomainView({ client, recipe, onRecipe, onNode, onEdge }: Props) 
             }}
           >
             <Background gap={24} size={1} color="var(--grid-dot)" />
+            <LayoutFitController identity={fitIdentity} nodeCount={baseNodes.length} request={fitRequest} />
             <Controls showInteractive={false} />
           </ReactFlow>
         )}

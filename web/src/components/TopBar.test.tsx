@@ -122,4 +122,34 @@ describe("顶栏：单行 44px + 大类 split 按钮", () => {
     expect(chunks[1]).toContain("点击进入该组最近访问的视图");
     expect(chunks[2]).toContain("点击进入该组最近访问的视图");
   });
+
+  it("面包屑只留视图内定位信息，不再重复大类与子视图名", () => {
+    const crumbsOf = (html: string) =>
+      html.match(/<div class="breadcrumbs[^>]*>[\s\S]*?<\/div>/)?.[0] ?? "";
+
+    const plain = crumbsOf(markup({ view: "architecture" }));
+    expect(plain).toContain("工作区");
+    expect(plain).not.toContain("›");
+    expect(plain).not.toContain("分层架构");
+
+    const scoped = crumbsOf(markup({ view: "contracts", scope: "web" }));
+    expect(scoped).toContain("工作区");
+    expect(scoped).toContain("web");
+    expect(scoped).not.toContain("接口契约");
+    expect(scoped).not.toContain("领域与契约");
+  });
+
+  it("索引过期是只读浮层按钮：声明 dialog 语义、默认收起、不提供写盘动作", () => {
+    const html = markup({
+      view: "contracts",
+      stale: { changed: 2, removed: 1, sample: ["crates/codegraph-core/src/lib.rs"] },
+    });
+    const button = html.match(/<button[^>]*class="stale-status[^"]*"[^>]*>/)?.[0] ?? "";
+    expect(button).toContain('aria-haspopup="dialog"');
+    expect(button).toContain('aria-expanded="false"');
+    expect(html).toContain("索引过期 · 3");
+    // 未展开时面板不在文档里；界面没有任何「重建索引」的写盘入口。
+    expect(html).not.toContain("stale-popover");
+    expect(html).not.toContain("重建索引");
+  });
 });

@@ -1,7 +1,8 @@
-import { useState } from "react";
-import type { ArchNode, ArchitectureView, Relation, ViewFilters } from "../api/types";
+import { useEffect, useState } from "react";
+import type { ArchNode, ArchitectureView, Relation, ViewFilters, ViewKind } from "../api/types";
 import { ALL_RELATIONS, BOUNDARY_RELATIONS, SOURCE_RELATIONS, type ViewRecipe } from "../state/recipe";
 import { NumberFilter, TextFilter } from "./FilterFields";
+import { relationShortLabel } from "./ui";
 import {
   CONTRACT_PROTOCOLS,
   HEALTH_PILLS,
@@ -25,7 +26,14 @@ const RELATION_HINTS: Partial<Record<Relation, string>> = {
   reads_table: "函数/方法读取数据表",
   writes_table: "函数/方法写入数据表",
   foreign_key: "外键：子表 → 父表",
+  publishes_event: "发布到异步事件通道",
+  subscribes_event: "从异步事件通道消费",
 };
+
+/** 结构视图：这些视图的「任务」本身就是物理结构，左栏直接给目录大纲。 */
+export function isStructureView(view: ViewKind): boolean {
+  return view === "architecture" || view === "dsm" || view === "treemap";
+}
 
 interface Props {
   architecture: ArchitectureView | null;
@@ -46,6 +54,19 @@ interface Props {
 export function LeftSidebar(props: Props) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [isolatedOpen, setIsolatedOpen] = useState(true);
+  /**
+   * 左栏只做一件事：结构视图（分层架构/DSM/Treemap）看物理目录，
+   * 业务视图默认看当前任务的筛选，目录大纲降为次级标签页。
+   */
+  const structureView = isStructureView(props.recipe.view);
+  const [sidebarTab, setSidebarTab] = useState<"task" | "outline">(
+    () => (structureView ? "outline" : "task"),
+  );
+  useEffect(() => {
+    setSidebarTab(isStructureView(props.recipe.view) ? "outline" : "task");
+  }, [props.recipe.view]);
+  const showOutline = structureView || sidebarTab === "outline";
+  const showTask = !structureView && sidebarTab === "task";
   const nodes = props.architecture?.nodes ?? [];
   const isolated = props.architecture?.isolated_groups ?? [];
   const isBusiness = props.recipe.view === "flow"
@@ -97,12 +118,30 @@ export function LeftSidebar(props: Props) {
   return (
     <aside className="left-sidebar panel">
       <div className="panel-heading">
-        <strong>目录大纲</strong>
+        {structureView ? (
+          <strong>目录大纲</strong>
+        ) : (
+          <div className="sidebar-tabs" role="group" aria-label="左栏内容">
+            <button
+              type="button"
+              className={sidebarTab === "task" ? "active" : ""}
+              aria-pressed={sidebarTab === "task"}
+              onClick={() => setSidebarTab("task")}
+            >当前筛选</button>
+            <button
+              type="button"
+              className={sidebarTab === "outline" ? "active" : ""}
+              aria-pressed={sidebarTab === "outline"}
+              onClick={() => setSidebarTab("outline")}
+            >目录大纲</button>
+          </div>
+        )}
         <div className="heading-actions">
           <span>{nodes.length}</span>
           <button className="panel-close" title="收起左侧导览栏 (快捷键 [)" aria-label="收起左侧导览栏" onClick={props.onClose}>×</button>
         </div>
       </div>
+      {showOutline && (
       <div className="outline-tree">
         {roots.map((node) => renderNode(node))}
         {roots.length === 0 && isolated.length === 0 && <div className="empty-state">架构数据加载后显示目录。</div>}
@@ -129,7 +168,8 @@ export function LeftSidebar(props: Props) {
           </div>
         )}
       </div>
-      {props.recipe.view === "flow" && (
+      )}
+      {showTask && props.recipe.view === "flow" && (
         <div className="filter-section business-controls">
           <div className="section-title">执行流切片</div>
           {props.recipe.focus && <button className="summary-pill" onClick={() => props.onRecipe({ ...props.recipe, focus: null })}>清除当前入口</button>}
@@ -141,21 +181,24 @@ export function LeftSidebar(props: Props) {
           <label className="business-control">调用深度 <span className="tabular">{props.recipe.flowDepth}</span>
             <input type="range" min="1" max="8" value={props.recipe.flowDepth} onChange={(event) => props.onRecipe({ ...props.recipe, flowDepth: Number(event.target.value) })} />
           </label>
-          <div className="business-control-pair">
-            <label className="business-control">最大步骤
-              <input type="number" min="10" max="400" value={props.recipe.flowSteps} onChange={(event) => props.onRecipe({ ...props.recipe, flowSteps: Number(event.target.value) })} />
+          <details className="advanced-section">
+            <summary>高级参数</summary>
+            <div className="business-control-pair">
+              <label className="business-control">步数上限
+                <input type="number" min="10" max="400" value={props.recipe.flowSteps} onChange={(event) => props.onRecipe({ ...props.recipe, flowSteps: Number(event.target.value) })} />
+              </label>
+              <label className="business-control">节点上限
+                <input type="number" min="10" max="200" value={props.recipe.flowNodes} onChange={(event) => props.onRecipe({ ...props.recipe, flowNodes: Number(event.target.value) })} />
+              </label>
+            </div>
+            <label className="toggle-row"><input type="checkbox" checked={props.recipe.collapseSameLane} onChange={(event) => props.onRecipe({ ...props.recipe, collapseSameLane: event.target.checked })} />折叠纯同泳道包装</label>
+            <label className="business-control">公共工具折叠阈值（0 关闭）
+              <input type="number" min="0" max="10000" value={props.recipe.collapseFanoutOver} onChange={(event) => props.onRecipe({ ...props.recipe, collapseFanoutOver: Number(event.target.value) })} />
             </label>
-            <label className="business-control">最大节点
-              <input type="number" min="10" max="200" value={props.recipe.flowNodes} onChange={(event) => props.onRecipe({ ...props.recipe, flowNodes: Number(event.target.value) })} />
-            </label>
-          </div>
-          <label className="toggle-row"><input type="checkbox" checked={props.recipe.collapseSameLane} onChange={(event) => props.onRecipe({ ...props.recipe, collapseSameLane: event.target.checked })} />折叠纯同泳道分支</label>
-          <label className="business-control">公共工具入度停展（0 关闭）
-            <input type="number" min="0" max="10000" value={props.recipe.collapseFanoutOver} onChange={(event) => props.onRecipe({ ...props.recipe, collapseFanoutOver: Number(event.target.value) })} />
-          </label>
+          </details>
         </div>
       )}
-      {props.recipe.view === "domain" && (
+      {showTask && props.recipe.view === "domain" && (
         <div className="filter-section business-controls">
           <div className="section-title">领域模型范围</div>
           <label className="business-control">作用域
@@ -172,7 +215,7 @@ export function LeftSidebar(props: Props) {
           <label className="toggle-row"><input type="checkbox" checked={props.recipe.includeSignatureRefs} onChange={(event) => props.onRecipe({ ...props.recipe, includeSignatureRefs: event.target.checked })} />展示签名引用</label>
         </div>
       )}
-      {props.recipe.view === "contracts" && (
+      {showTask && props.recipe.view === "contracts" && (
         <div className="filter-section business-controls">
           <div className="section-title">接口契约筛选</div>
           {props.businessEmpty ? (
@@ -214,13 +257,13 @@ export function LeftSidebar(props: Props) {
                 ))}
               </div>
               <TextFilter
-                label="scope"
+                label="作用域"
                 value={props.recipe.contractScope}
                 placeholder="如 web"
                 onCommit={(scope) => props.onRecipe({ ...props.recipe, contractScope: scope })}
               />
               <TextFilter
-                label="path 前缀"
+                label="路径前缀"
                 value={props.recipe.contractPathPrefix}
                 placeholder="/api/"
                 onCommit={(prefix) => props.onRecipe({ ...props.recipe, contractPathPrefix: prefix })}
@@ -237,7 +280,7 @@ export function LeftSidebar(props: Props) {
           )}
         </div>
       )}
-      {props.recipe.view === "data_model" && (
+      {showTask && props.recipe.view === "data_model" && (
         <div className="filter-section business-controls">
           <div className="section-title">数据模型筛选</div>
           {props.businessEmpty ? (
@@ -254,7 +297,7 @@ export function LeftSidebar(props: Props) {
                 onCommit={(focus) => props.onRecipe({ ...props.recipe, dataFocusTable: focus })}
               />
               <TextFilter
-                label="scope"
+                label="作用域"
                 value={props.recipe.dataScope}
                 placeholder="如 crates/orders"
                 onCommit={(scope) => props.onRecipe({ ...props.recipe, dataScope: scope })}
@@ -295,7 +338,7 @@ export function LeftSidebar(props: Props) {
           )}
         </div>
       )}
-      {props.recipe.view === "reflexion" && (
+      {showTask && props.recipe.view === "reflexion" && (
         <div className="filter-section business-controls">
           <div className="section-title">域聚类与反射</div>
           {props.recipe.reflexionMode === "cluster" ? (
@@ -367,7 +410,7 @@ export function LeftSidebar(props: Props) {
           )}
         </div>
       )}
-      {props.recipe.view === "events" && (
+      {showTask && props.recipe.view === "events" && (
         <div className="filter-section business-controls">
           <div className="section-title">事件流筛选</div>
           {props.businessEmpty ? (
@@ -403,7 +446,7 @@ export function LeftSidebar(props: Props) {
                 ))}
               </div>
               <TextFilter
-                label="topic 前缀"
+                label="主题前缀"
                 value={props.recipe.eventsTopicPrefix}
                 placeholder="如 order."
                 clearable
@@ -441,7 +484,9 @@ export function LeftSidebar(props: Props) {
                   ? props.recipe.contractHideTests
                   : props.recipe.view === "data_model"
                     ? props.recipe.dataHideTests
-                    : props.filters.hide_tests}
+                    : props.recipe.view === "events"
+                      ? props.recipe.eventsHideTests
+                      : props.filters.hide_tests}
             onChange={(event) => {
               if (props.recipe.view === "flow") {
                 props.onRecipe({ ...props.recipe, flowHideTests: event.target.checked });
@@ -451,18 +496,20 @@ export function LeftSidebar(props: Props) {
                 props.onRecipe({ ...props.recipe, contractHideTests: event.target.checked });
               } else if (props.recipe.view === "data_model") {
                 props.onRecipe({ ...props.recipe, dataHideTests: event.target.checked });
+              } else if (props.recipe.view === "events") {
+                props.onRecipe({ ...props.recipe, eventsHideTests: event.target.checked });
               } else {
                 props.onFilters({ ...props.filters, hide_tests: event.target.checked });
               }
             }}
           />隐藏测试
         </label>
-        <label className="toggle-row">
+        <label className="toggle-row" title="只保留语法树直接确认的关系，隐藏跨文件推断连线">
           <input
             type="checkbox"
             checked={props.filters.extracted_only}
             onChange={(event) => props.onFilters({ ...props.filters, extracted_only: event.target.checked })}
-          />仅 EXTRACTED
+          />仅精确解析
         </label>
         {!isBusiness && (
           <>
@@ -472,26 +519,30 @@ export function LeftSidebar(props: Props) {
             <label className="toggle-row" title="默认把跨容器关系收敛到分组边界；开启后显示已展开一侧的文件细线">
               <input type="checkbox" checked={props.expandCross} onChange={props.onExpandCross} />展开跨容器文件细线
             </label>
-            <div className="relation-filter">
-              {SOURCE_RELATIONS.map((relation) => (
-                <button
-                  key={relation}
-                  className={props.filters.relations.includes(relation) ? "selected" : ""}
-                  onClick={() => toggleRelation(relation)}
-                >{relation}</button>
-              ))}
-            </div>
-            <div className="relation-filter boundary" title="跨边界关系：HTTP/RPC/MCP 调用、Handler 归属、表读写与外键">
-              <span className="relation-label">跨边界</span>
-              {BOUNDARY_RELATIONS.map((relation) => (
-                <button
-                  key={relation}
-                  className={props.filters.relations.includes(relation) ? "selected" : ""}
-                  onClick={() => toggleRelation(relation)}
-                  title={RELATION_HINTS[relation]}
-                >{relation}</button>
-              ))}
-            </div>
+            <details className="advanced-section">
+              <summary>关系类型筛选</summary>
+              <div className="relation-filter">
+                {SOURCE_RELATIONS.map((relation) => (
+                  <button
+                    key={relation}
+                    className={props.filters.relations.includes(relation) ? "selected" : ""}
+                    onClick={() => toggleRelation(relation)}
+                    title={RELATION_HINTS[relation]}
+                  >{relationShortLabel(relation)}</button>
+                ))}
+              </div>
+              <div className="relation-filter boundary" title="跨边界关系：HTTP/RPC/MCP 调用、Handler 归属、表读写、外键与异步事件">
+                <span className="relation-label">跨边界</span>
+                {BOUNDARY_RELATIONS.map((relation) => (
+                  <button
+                    key={relation}
+                    className={props.filters.relations.includes(relation) ? "selected" : ""}
+                    onClick={() => toggleRelation(relation)}
+                    title={RELATION_HINTS[relation]}
+                  >{relationShortLabel(relation)}</button>
+                ))}
+              </div>
+            </details>
           </>
         )}
       </div>

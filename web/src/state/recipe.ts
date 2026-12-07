@@ -103,11 +103,13 @@ export const SOURCE_RELATIONS: Relation[] = [
 ];
 
 /**
- * 跨边界关系：客户端→端点（HTTP/RPC/MCP）、端点→Handler、读写表与外键。
+ * 跨边界关系：客户端→端点（HTTP/RPC/MCP）、端点→Handler、读写表、外键与异步事件。
  *
  * 默认参与投影：web → codegraph-viz-server 的 HTTP 耦合、以及业务目录经共享表产生的
  * 耦合都是真实的架构依赖。默认关掉会让「分层架构」与「接口契约 / 数据模型」对同一个
  * 仓库给出互相矛盾的结论（web 无跨组连边 vs 16 条已联通 HTTP 边）。
+ * 事件通道同理：发布方与消费方只靠 broker+topic 相连，屏蔽后「事件流」视图与
+ * 「分层架构」也会互相矛盾。
  */
 export const BOUNDARY_RELATIONS: Relation[] = [
   "calls_endpoint",
@@ -115,6 +117,8 @@ export const BOUNDARY_RELATIONS: Relation[] = [
   "reads_table",
   "writes_table",
   "foreign_key",
+  "publishes_event",
+  "subscribes_event",
 ];
 
 /** 全部可选关系，顺序即左栏按钮顺序（源码关系在前，跨边界关系在后）。 */
@@ -124,7 +128,7 @@ export const ALL_RELATIONS: Relation[] = [...SOURCE_RELATIONS, ...BOUNDARY_RELAT
  * v1 默认关系集：只有 7 条源码直连关系。
  *
  * 旧版本把「用户没动过筛选」和「用户显式只选这 7 条」存成了同一个列表，无法区分；
- * 升级时按保守口径处理：仅当列表恰好等于这个集合时才补上 5 条跨边界关系，
+ * 升级时按保守口径处理：仅当列表恰好等于这个集合时才补上 7 条跨边界关系，
  * 任何自定义组合都原样保留。
  */
 export const LEGACY_DEFAULT_RELATIONS: Relation[] = [...SOURCE_RELATIONS];

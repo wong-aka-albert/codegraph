@@ -39,6 +39,9 @@ pub struct DomainOptions {
     pub hide_isolated: bool,
     pub hide_scaffolding: bool,
     pub include_signature_refs: bool,
+    /// 全仓核心默认滤掉 `vendor`/`third_party`/`node_modules` 等第三方类型，
+    /// 避免外部 crate 的 `struct` 抢掉「核心类型」的名额与画布；显式给 `scope` 时不生效。
+    pub hide_third_party: bool,
 }
 
 impl Default for DomainOptions {
@@ -53,8 +56,27 @@ impl Default for DomainOptions {
             hide_isolated: true,
             hide_scaffolding: true,
             include_signature_refs: false,
+            hide_third_party: true,
         }
     }
+}
+
+/// 第三方目录段名（小写比较）：出现在任意一层都算第三方代码。
+const THIRD_PARTY_SEGMENTS: &[&str] = &[
+    "vendor",
+    "third_party",
+    "node_modules",
+    "extern",
+    "external",
+];
+
+/// 路径是否落在第三方目录里。
+fn is_third_party_path(path: &str) -> bool {
+    path.split(['/', '\\']).any(|segment| {
+        THIRD_PARTY_SEGMENTS
+            .iter()
+            .any(|name| segment.eq_ignore_ascii_case(name))
+    })
 }
 
 /// 领域类型复合容器。
@@ -150,7 +172,12 @@ pub fn domain_model_view(graph: &Graph, options: &DomainOptions) -> DomainModelV
         .any(|edge| edge.relation == Relation::HasField);
     let type_nodes: OrderedMap<NodeId, &Node> = graph
         .nodes()
-        .filter(|node| is_domain_type(node.kind) && options.filters.allows_node(node))
+        .filter(|node| {
+            is_domain_type(node.kind)
+                && options.filters.allows_node(node)
+                // 「全仓核心」默认降噪；用户显式给 scope 时按其目录如实展示。
+                && (!options.hide_third_party || scope.is_some() || !is_third_party_path(&node.file))
+        })
         .map(|node| (node.id.clone(), node))
         .collect();
     let total_type_count = type_nodes
@@ -822,6 +849,48 @@ mod tests {
         assert!(restored.nodes.iter().any(|node| node.id == options));
         assert!(restored.nodes.iter().any(|node| node.id == isolated));
         assert!(restored.isolated_types.is_empty());
+    }
+
+    #[test]
+    fn full_repo_domain_hides_vendor_by_default_but_keeps_when_scoped() {
+        let mut graph = Graph::new();
+        let order = ty(&mut graph, "src/model.rs", "Order", NodeKind::Struct, 1);
+        let item = ty(&mut graph, "src/model.rs", "Item", NodeKind::Struct, 5);
+        let vendor = ty(
+            &mut graph,
+            "vendor/acme/src/lib.rs",
+            "VendorDoc",
+            NodeKind::Struct,
+            1,
+        );
+        // 核心内部先有一条 has_field，保证 Order 不是「孤立类型」而被降噪收走。
+        edge(&mut graph, &item, &order, Relation::HasField, 2);
+        edge(&mut graph, &order, &vendor, Relation::HasField, 6);
+
+        // 全仓核心：第三方类型不参与名额竞争。
+        let full = domain_model_view(&graph, &DomainOptions::default());
+        assert!(full.nodes.iter().any(|node| node.id == order));
+        assert!(full.nodes.iter().all(|node| node.id != vendor));
+
+        // 显式关掉降噪时如实展示。
+        let kept = domain_model_view(
+            &graph,
+            &DomainOptions {
+                hide_third_party: false,
+                ..DomainOptions::default()
+            },
+        );
+        assert!(kept.nodes.iter().any(|node| node.id == vendor));
+
+        // 用户把 scope 指到第三方目录时按目录如实展示。
+        let scoped = domain_model_view(
+            &graph,
+            &DomainOptions {
+                scope: Some("vendor/acme".into()),
+                ..DomainOptions::default()
+            },
+        );
+        assert!(scoped.nodes.iter().any(|node| node.id == vendor));
     }
 
     #[test]

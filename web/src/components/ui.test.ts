@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  confidenceLabel,
   endpointPresentation,
   highlightCodeLine,
   initialSourceWindow,
+  nodeKindLabel,
   relationPresentation,
+  relationShortLabel,
   semanticCategory,
   shortPath,
+  truncateReasonLabel,
   visibilityOf,
 } from "./ui";
 
@@ -67,6 +71,44 @@ describe("关系端点展示", () => {
     expect(relationPresentation("reads_table").action).toBe("读取");
     expect(relationPresentation("writes_table").action).toBe("写入");
     expect(relationPresentation("foreign_key").action).toBe("外键引用");
+  });
+
+  it("事件通道 ID 还原成 broker:topic，而不是裸露 event: 前缀", () => {
+    expect(endpointPresentation("event:kafka:order.created")).toEqual({
+      name: "kafka:order.created",
+      file: null,
+    });
+    expect(endpointPresentation("event:bus")).toEqual({ name: "bus", file: null });
+  });
+
+  it("16 种关系都有中文短名，且不回流后端枚举", () => {
+    const relations = [
+      "calls", "imports", "references", "has_field", "implements", "inherits", "uses",
+      "contains", "defines", "calls_endpoint", "handled_by", "reads_table", "writes_table",
+      "foreign_key", "publishes_event", "subscribes_event",
+    ] as const;
+    const labels = relations.map((relation) => relationShortLabel(relation));
+    expect(labels).toEqual([
+      "调用", "导入", "引用", "字段组合", "接口实现", "类型继承", "类型使用",
+      "包含", "定义", "接口调用", "路由处理", "读表", "写表", "表外键", "发事件", "收事件",
+    ]);
+    expect(labels.some((label) => /^[a-z_]+$/.test(label))).toBe(false);
+  });
+
+  it("置信度与截断原因不裸露枚举，节点类型给出中文名", () => {
+    expect(confidenceLabel("EXTRACTED")).toBe("源码直连");
+    expect(confidenceLabel("INFERRED")).toBe("跨文件解析");
+    expect(truncateReasonLabel("max_steps")).toBe("步数上限");
+    expect(truncateReasonLabel("max_nodes")).toBe("节点上限");
+    expect(truncateReasonLabel("max_depth")).toBe("深度上限");
+    expect(truncateReasonLabel("max_visited")).toBe("遍历上限");
+    expect(truncateReasonLabel("limit")).toBe("数量上限");
+    expect(truncateReasonLabel(null)).toBe("预算上限");
+    expect(truncateReasonLabel("something_new")).toBe("预算上限");
+    expect(nodeKindLabel("function")).toBe("函数");
+    expect(nodeKindLabel("api_endpoint")).toBe("接口端点");
+    expect(nodeKindLabel("event_channel")).toBe("事件通道");
+    expect(nodeKindLabel("quux")).toBe("quux");
   });
 
   it("长路径执行中间截断并保留 crate 锚点", () => {

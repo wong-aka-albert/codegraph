@@ -47,7 +47,10 @@ describe("执行流工具栏（不是全局第二行）", () => {
     expect(html).toContain("70 节点 · 107 步 · 3 泳道");
     expect(html).toContain("泳道时序");
     expect(html).toContain("垂直切片");
-    expect(html).toContain("预算截断：max_steps");
+    expect(html).toContain("已按步数上限截断");
+    // 置信度枚举不外露。
+    expect(html).not.toContain("EXTRACTED");
+    expect(html).not.toContain("INFERRED");
     expect(html).toContain('class="view-action"');
     expect(html).toContain("在路径追踪中查下游 →");
     expect(html).toContain("以 crates/codegraph-cli/src/main.rs::run 为起点追踪下游");

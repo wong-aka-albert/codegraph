@@ -1208,6 +1208,8 @@ fn domain_model_tool(service: &GraphService, args: &Value) -> Result<Value, Tool
             .get("include_signature_refs")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        // MCP 输出面保持既有口径：第三方目录降噪只作用于工作台首屏。
+        hide_third_party: false,
     };
     let graph = graph(service)?;
     let view = domain_model_view(&graph, &options);
