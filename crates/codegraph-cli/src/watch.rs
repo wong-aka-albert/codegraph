@@ -38,8 +38,7 @@ const IGNORED_COMPONENTS: [&str; 6] = [
 /// `.tmp` / `~` 结尾的临时文件——否则索引自己原子写 `.codegraph/graph.json.tmp`
 /// 会反过来触发看守,形成死循环。
 pub(crate) fn is_ignored_watch_path(root: &Path, path: &Path) -> bool {
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    let normalized = relative.to_string_lossy().replace('\\', "/");
+    let normalized = relative_watch_path(root, path);
     if normalized.is_empty() {
         return false;
     }
@@ -49,6 +48,39 @@ pub(crate) fn is_ignored_watch_path(root: &Path, path: &Path) -> bool {
     normalized
         .split('/')
         .any(|component| IGNORED_COMPONENTS.contains(&component))
+}
+
+/// 把事件路径裁成相对 `root` 的形式。
+///
+/// 只做字面 `strip_prefix` 不够稳:Windows 的 `\\?\` verbatim 前缀、盘符大小写差异
+/// 与混合斜杠都会让它失配,退回整条绝对路径后又可能被上层祖先目录里的
+/// `build`/`dist`/`target` 误伤。这里先字面裁,失败再按归一化字符串裁;
+/// 仍然裁不动(事件来自 root 之外)就返回空串——未知路径按"有关"处理,宁可多重建一次。
+fn relative_watch_path(root: &Path, path: &Path) -> String {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return relative.to_string_lossy().replace('\\', "/");
+    }
+    let root_text = normalize_for_compare(root);
+    let path_text = normalize_for_compare(path);
+    match path_text.strip_prefix(&root_text) {
+        Some(rest) => rest.trim_start_matches('/').to_string(),
+        None => String::new(),
+    }
+}
+
+/// 比较用的路径形态:去掉 verbatim 前缀、统一 `/`、去尾斜杠,Windows 下忽略大小写。
+fn normalize_for_compare(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let text = text
+        .strip_prefix("//?/")
+        .unwrap_or(text.as_str())
+        .to_string();
+    let text = text.trim_end_matches('/').to_string();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
 }
 
 /// 一条文件事件里是否有需要理会的变化。
@@ -73,6 +105,8 @@ pub(crate) fn spawn_watcher(
     service: Arc<GraphService>,
     options: IndexOptions,
 ) {
+    // notify 报的是真实路径;先把 root 规范成同一形态,避免 `\\?\` / 盘符大小写失配。
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
     std::thread::spawn(move || {
         let debounce = Duration::from_secs(debounce_secs.max(1));
         if !native_watch(&root, &graph_path, debounce, &service, &options) {
@@ -232,6 +266,33 @@ mod tests {
             Path::new("/repo"),
             Path::new("/repo\\target\\debug\\foo")
         ));
+    }
+
+    #[test]
+    fn watch_path_normalization_survives_verbatim_prefix_and_foreign_roots() {
+        // verbatim 前缀 + 反斜杠:与平台无关(Windows 下还有盘符大小写差异)。
+        let root = Path::new("C:/dir");
+        assert!(is_ignored_watch_path(
+            root,
+            Path::new("\\\\?\\C:\\dir\\target\\debug\\a.exe")
+        ));
+        assert!(!is_ignored_watch_path(
+            root,
+            Path::new("\\\\?\\C:\\dir\\src\\lib.rs")
+        ));
+        // 同一路径的两种斜杠写法都能裁到相对形式。
+        assert!(is_ignored_watch_path(
+            root,
+            Path::new("C:\\dir\\.git\\index")
+        ));
+        assert!(!is_ignored_watch_path(root, Path::new("C:/dir/src/lib.rs")));
+        // root 之外的路径不能被祖先目录名误伤(否则整棵工作区会被忽略)。
+        assert!(!is_ignored_watch_path(
+            Path::new("/repo"),
+            Path::new("/other/build/x.rs")
+        ));
+        // root 本身(root 变化事件)不算忽略。
+        assert!(!is_ignored_watch_path(root, root));
     }
 
     /// 起一个已索引的临时工作区,返回 `(目录, 图服务, 索引选项)`。

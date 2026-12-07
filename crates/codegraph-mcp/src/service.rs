@@ -262,15 +262,23 @@ impl GraphService {
                 {
                     *root = file.root;
                 }
+                // 重载成功说明坏图已经修好:旧的失败原因必须清掉,否则之后图文件
+                // 被删还会继续报 `Failed` 而不是 `Missing`。
+                self.write_failure(None);
             }
             Err(CodeGraphError::NotFound(_)) => {
                 self.write_graph(None);
                 self.write_unresolved(Vec::new());
+                self.write_failure(None);
             }
             Err(error) => return Err(error),
         }
         self.write_manifest(IndexManifest::load(&path.with_file_name("manifest.json")).ok());
         self.refresh_stale();
+        // 刚刚扫过一遍:把节流窗口从此刻起算,避免紧接着的第一次工具调用再扫一次。
+        if let Ok(mut guard) = self.last_stale_check.write() {
+            *guard = Some(std::time::Instant::now());
+        }
         Ok(self.status())
     }
 
@@ -323,6 +331,13 @@ impl GraphService {
         match self.unresolved.write() {
             Ok(mut guard) => *guard = unresolved,
             Err(poisoned) => *poisoned.into_inner() = unresolved,
+        }
+    }
+
+    fn write_failure(&self, failure: Option<String>) {
+        match self.failure.write() {
+            Ok(mut guard) => *guard = failure,
+            Err(poisoned) => *poisoned.into_inner() = failure,
         }
     }
 
@@ -461,6 +476,46 @@ fn added() {}
         let memory = GraphService::from_graph(Graph::new(), "/repo");
         memory.refresh_stale_if_older_than(std::time::Duration::ZERO);
         assert!(memory.status().index.stale.is_none());
+    }
+
+    #[test]
+    fn reload_clears_previous_failure_and_resets_stale_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.json");
+        // 先摆一个损坏的图:启动不阻断,状态为 Failed。
+        std::fs::write(&path, "{ broken").unwrap();
+        let service = GraphService::open(&path).expect("损坏不阻断启动");
+        assert_eq!(service.status().index.state, IndexState::Failed);
+
+        // 修好后重载:状态回到 Ready,且不再残留失败原因。
+        let mut graph = Graph::new();
+        graph.add_node(Node::file("src/lib.rs"));
+        GraphFile::from_parts(&graph, "/repo", Vec::new())
+            .save_atomic(&path)
+            .unwrap();
+        let status = service.reload().expect("重载");
+        assert_eq!(status.index.state, IndexState::Ready, "{status:?}");
+        assert!(
+            status.index.warnings.is_empty(),
+            "重载成功后不该再带旧的失败原因: {status:?}"
+        );
+
+        // 图文件被删:应回到 Missing(而不是继续报 Failed)。
+        std::fs::remove_file(&path).unwrap();
+        let status = service.reload().expect("重载");
+        assert_eq!(
+            status.index.state,
+            IndexState::Missing,
+            "删掉图文件后应是 Missing: {status:?}"
+        );
+
+        // 节流窗口被重置:紧接着的零间隔检查不会白重扫(时长上界只做粗校验)。
+        let started = std::time::Instant::now();
+        service.refresh_stale_if_older_than(std::time::Duration::from_secs(60));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "节流窗口应已重置"
+        );
     }
 
     #[test]

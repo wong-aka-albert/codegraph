@@ -164,21 +164,40 @@ fn merge_group_hooks(existing: &Value, event: &str) -> Value {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let group = json!({
-        "hooks": [{ "type": "command", "command": HOOK_COMMAND }],
-    });
     if let Some(slot) = groups
         .iter_mut()
         .find(|group| group_has_codegraph_hook(group))
     {
-        // 原地更新,保留该分组的位置与其它键。
-        *slot = group;
+        // 只替换我们那一条命令:同组里用户的其它 hook 与分组额外字段原样保留。
+        update_codegraph_hook(slot);
     } else {
-        groups.push(group);
+        groups.push(json!({
+            "hooks": [{ "type": "command", "command": HOOK_COMMAND }],
+        }));
     }
     hooks.insert(event.into(), Value::Array(groups));
     root.insert("hooks".into(), Value::Object(hooks));
     Value::Object(root)
+}
+
+/// 就地把分组里 codegraph 的那条命令改成最新写法。
+///
+/// 只动命中的那一条(保留它的其它键,如超时设置),同组其它命令一概不碰;
+/// `matcher` 等分组级字段也不覆盖——用户可能刻意把它改窄了。
+fn update_codegraph_hook(group: &mut Value) {
+    let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for hook in hooks.iter_mut() {
+        let ours = hook
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(is_codegraph_hook);
+        if ours && let Some(object) = hook.as_object_mut() {
+            object.insert("type".into(), json!("command"));
+            object.insert("command".into(), json!(HOOK_COMMAND));
+        }
+    }
 }
 
 /// Claude 的 `PostToolUse`:按 `matcher` 定位分组。
@@ -194,17 +213,16 @@ fn merge_matcher_group(existing: Value, event: &str, matcher: &str) -> Value {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let group = json!({
-        "matcher": matcher,
-        "hooks": [{ "type": "command", "command": HOOK_COMMAND }],
-    });
     if let Some(slot) = groups
         .iter_mut()
         .find(|group| group_has_codegraph_hook(group))
     {
-        *slot = group;
+        update_codegraph_hook(slot);
     } else {
-        groups.push(group);
+        groups.push(json!({
+            "matcher": matcher,
+            "hooks": [{ "type": "command", "command": HOOK_COMMAND }],
+        }));
     }
     hooks.insert(event.into(), Value::Array(groups));
     root.insert("hooks".into(), Value::Object(hooks));
@@ -249,7 +267,12 @@ fn merge_cursor_hooks(existing: &Value) -> Value {
             .and_then(Value::as_str)
             .is_some_and(is_codegraph_hook)
     }) {
-        *slot = entry;
+        // 保留用户在该对象里加过的其它键,只收敛命令与两个契约字段。
+        if let Some(object) = slot.as_object_mut() {
+            for (key, value) in entry.as_object().into_iter().flatten() {
+                object.insert(key.clone(), value.clone());
+            }
+        }
     } else {
         stops.push(entry);
     }
@@ -625,6 +648,61 @@ mod tests {
         })
         .expect("卸载");
         assert!(!cursor_dir.path().join(".cursor/hooks.json").exists());
+    }
+
+    #[test]
+    fn install_with_hooks_preserves_other_hooks_in_same_group() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let settings = dir.path().join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().expect("目录")).expect("创建 .claude");
+        // 用户的手工合并:同一个 Stop 分组里既有自己的命令,也有我们那条(旧写法),
+        // 分组还带了自己的额外字段。重装只能更新我们那一条。
+        std::fs::write(
+            &settings,
+            r#"{"hooks":{"Stop":[{"description":"用户的回合终检","hooks":[{"type":"command","command":"echo mine","timeout":5},{"type":"command","command":"codegraph arch check --changed"}]}]}}"#,
+        )
+        .expect("写入用户配置");
+
+        let opts = options(dir.path(), InstallTarget::Claude, true, false);
+        install(&opts).expect("首次安装");
+        install(&opts).expect("重复安装");
+
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).expect("读回")).expect("解析");
+        let stops = merged["hooks"]["Stop"].as_array().expect("Stop");
+        assert_eq!(stops.len(), 1, "不应新开分组: {merged}");
+        assert_eq!(
+            stops[0]["description"], "用户的回合终检",
+            "分组级额外字段必须保留: {merged}"
+        );
+        let commands: Vec<&str> = stops[0]["hooks"]
+            .as_array()
+            .expect("hooks")
+            .iter()
+            .filter_map(|hook| hook["command"].as_str())
+            .collect();
+        assert_eq!(
+            commands,
+            vec!["echo mine", "codegraph arch check --changed --hook-exit"],
+            "用户命令必须保留,我们那条就地升级成最新写法: {merged}"
+        );
+        let mine = &stops[0]["hooks"][0];
+        assert_eq!(mine["timeout"], 5, "用户条目的其它键也要保留");
+
+        // 卸载后回到用户原样。
+        uninstall(&UninstallOptions {
+            target: InstallTarget::Claude,
+            workspace: dir.path().to_path_buf(),
+            dry_run: false,
+        })
+        .expect("卸载");
+        let cleaned: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).expect("读回")).expect("解析");
+        let stops = cleaned["hooks"]["Stop"].as_array().expect("Stop");
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0]["hooks"].as_array().map(Vec::len), Some(1));
+        assert_eq!(stops[0]["hooks"][0]["command"], "echo mine");
+        assert_eq!(stops[0]["description"], "用户的回合终检");
     }
 
     #[test]

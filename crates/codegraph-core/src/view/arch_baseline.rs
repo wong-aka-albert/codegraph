@@ -98,11 +98,14 @@ impl ArchBaseline {
                 // 债务已清偿:条目删除,不留空壳。
                 continue;
             };
+            // 手改过的基线可能乱序或有重复:收敛后仍要保持升序去重。
             let relations: Vec<String> = previous_entry
                 .relations
                 .iter()
                 .filter(|relation| edge.relation_counts.contains_key(relation.as_str()))
                 .cloned()
+                .collect::<std::collections::BTreeSet<String>>()
+                .into_iter()
                 .collect();
             if relations.is_empty() {
                 // 关系全变了:旧额度不再适用,按新违规处理而不是静默继承。

@@ -36,6 +36,11 @@ pub const ARCH_SPEC_VERSION: u32 = 1;
 pub const ARCH_SPEC_FILE: &str = "codegraph.arch.toml";
 /// 默认边预算。
 pub const DEFAULT_REFLEXION_LIMIT: usize = 200;
+/// `allowlist` 模式下未声明依赖时的**固定** reason。
+///
+/// 下游(SARIF 规则分类等)要精确区分"命中 `[[forbid]]`"与"allowlist 未授权",
+/// 而 `[[forbid]].reason` 是用户自定义文本——用 `contains("allowlist")` 会误判。
+pub const ALLOWLIST_VIOLATION_REASON: &str = "allowlist 模式下未在 [[allow]] 声明";
 /// 默认每个模块列出的文件数。
 pub const DEFAULT_MODULE_FILES: usize = 20;
 /// 默认未归档文件列表上限。
@@ -651,7 +656,7 @@ pub fn reflexion_view(graph: &Graph, spec: &ArchSpec, options: &ReflexionOptions
             } else {
                 (
                     ReflexionState::Divergent,
-                    Some("allowlist 模式下未在 [[allow]] 声明".to_string()),
+                    Some(ALLOWLIST_VIOLATION_REASON.to_string()),
                 )
             }
         } else {
@@ -1108,7 +1113,12 @@ fn pair_allowed(spec: &ArchSpec, from: &str, to: &str, relation: Option<Relation
 /// 当前图的模块级有向邻接表(基于 `reflexion_view` 的跨模块边,自环不计)。
 fn module_adjacency(graph: &Graph, spec: &ArchSpec) -> BTreeMap<String, BTreeSet<String>> {
     let options = ReflexionOptions {
-        filters: FilterOptions::default(),
+        // 与 `ReflexionOptions::default()` 同口径:测试代码的跨模块边不参与成环判定,
+        // 否则一条测试夹具就能把 `creates_module_cycle` 误报成 true。
+        filters: FilterOptions {
+            hide_tests: true,
+            ..FilterOptions::default()
+        },
         // 成环判定要看全量边,不能吃默认 200 条预算。
         limit: 2_000,
         ..ReflexionOptions::default()
@@ -1273,6 +1283,9 @@ fn suggested_bridges(
         .filter(|mid| {
             pair_allowed(spec, from, mid, relation) && pair_allowed(spec, mid, to, relation)
         })
+        // 声明顺序不是确定性顺序:先收进有序集合再取前 N 个。
+        .collect::<BTreeSet<String>>()
+        .into_iter()
         .take(MAX_SUGGESTED_BRIDGES)
         .collect()
 }
@@ -1805,5 +1818,108 @@ mod tests {
         let both = propose(&graph, &spec, "x", "y", None);
         assert_eq!(both.verdict, ProposedVerdict::UnmappedEndpoint);
         assert!(both.reason.contains("都没命中"), "{}", both.reason);
+    }
+    /// 拟议预检第二组夹具:模块声明顺序与字母序相反,反方向边只存在于测试文件。
+    fn propose_spec_descending() -> ArchSpec {
+        let module = |id: &str| ArchModule {
+            id: id.into(),
+            include: vec![format!("{id}/**")],
+            ..ArchModule::default()
+        };
+        let rule = |from: &str, to: &str| ArchRule {
+            from: from.into(),
+            to: to.into(),
+            ..ArchRule::default()
+        };
+        ArchSpec {
+            version: ARCH_SPEC_VERSION,
+            mode: ArchMode::Allowlist,
+            // 声明顺序故意是 z → a,用来验证中转建议按字母序而不是声明顺序输出。
+            modules: vec![
+                module("z_mid"),
+                module("a_mid"),
+                module("web"),
+                module("core"),
+            ],
+            allow: vec![
+                rule("web", "z_mid"),
+                rule("z_mid", "core"),
+                rule("web", "a_mid"),
+                rule("a_mid", "core"),
+            ],
+            forbid: vec![ArchRule {
+                from: "web".into(),
+                to: "core".into(),
+                relations: Vec::new(),
+                reason: Some("前端不得直接调用核心".into()),
+            }],
+        }
+    }
+
+    fn propose_graph_with_test_only_reverse_edge() -> Graph {
+        let mut graph = Graph::new();
+        for path in ["web/src/app.ts", "core/src/lib.rs"] {
+            graph.add_node(Node::file_with_meta(path, 10, Some("rust")));
+        }
+        // 反方向边只出现在测试文件里:隐藏测试时不该被算进模块可达图。
+        graph.add_node(Node::file_with_meta(
+            "core/tests/back_test.rs",
+            10,
+            Some("rust"),
+        ));
+        for (id, label, file, line) in [
+            ("web/src/app.ts::caller", "caller", "web/src/app.ts", 2u32),
+            ("core/src/lib.rs::run", "run", "core/src/lib.rs", 2),
+            (
+                "core/tests/back_test.rs::back",
+                "back",
+                "core/tests/back_test.rs",
+                2,
+            ),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind: crate::graph::NodeKind::Function,
+                file: file.into(),
+                line,
+                end_line: line + 1,
+                signature: Some(format!("fn {label}()")),
+                language: Some("rust".into()),
+            });
+        }
+        graph.add_edge(Edge {
+            src: "core/tests/back_test.rs::back".into(),
+            dst: "web/src/app.ts::caller".into(),
+            relation: Relation::Calls,
+            confidence: Confidence::Extracted,
+            file: Some("core/tests/back_test.rs".into()),
+            line: 5,
+        });
+        graph
+    }
+
+    #[test]
+    fn proposed_dependency_ignores_test_only_edges_and_sorts_bridges() {
+        let graph = propose_graph_with_test_only_reverse_edge();
+        let spec = propose_spec_descending();
+        let result = propose(&graph, &spec, "web", "core", None);
+
+        // 测试文件里的 core → web 不该把 `web → core` 误判成环。
+        assert_eq!(
+            result.verdict,
+            ProposedVerdict::DeniedByForbid,
+            "{result:?}"
+        );
+        assert!(
+            !result.creates_module_cycle,
+            "测试代码的跨模块边不该参与成环判定: {result:?}"
+        );
+        // 中转建议按模块 ID 升序,而不是按 [[modules]] 声明顺序(z_mid 在前)。
+        assert_eq!(
+            result.suggested_bridges,
+            vec!["a_mid".to_string(), "z_mid".to_string()],
+            "{result:?}"
+        );
     }
 }

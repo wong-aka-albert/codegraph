@@ -40,7 +40,7 @@ use crate::service::GraphService;
 
 use super::{
     ToolError, add_notes, argument_tokens, graph, hints, json_enveloped, optional_text,
-    optional_usize, required_str, resolve, strict_text_argument,
+    optional_usize, required_str, resolve, stale_hints, strict_text_argument,
 };
 
 pub(super) fn architecture(service: &GraphService, args: &Value) -> Result<Value, ToolError> {
@@ -70,10 +70,7 @@ pub(super) fn architecture(service: &GraphService, args: &Value) -> Result<Value
             "links": links,
             "truncated": truncated,
         });
-        let stale_notes: Vec<String> = hints(service, false, None)
-            .into_iter()
-            .filter(|note| note.contains("索引已过期"))
-            .collect();
+        let stale_notes = stale_hints(service);
         add_notes(&mut result, &stale_notes);
         return Ok(json_enveloped(service, result));
     }
@@ -164,10 +161,7 @@ pub(super) fn architecture(service: &GraphService, args: &Value) -> Result<Value
         "isolated_groups": isolated_groups,
         "truncated": truncated,
     });
-    let stale_notes: Vec<String> = hints(service, false, None)
-        .into_iter()
-        .filter(|note| note.contains("索引已过期"))
-        .collect();
+    let stale_notes = stale_hints(service);
     add_notes(&mut result, &stale_notes);
     Ok(json_enveloped(service, result))
 }
@@ -216,7 +210,12 @@ pub(super) fn entry_flow(service: &GraphService, args: &Value) -> Result<Value, 
 
     let Some(requested) = requested else {
         let view = entry_flow_view(&graph, None, &options);
-        let mut hints = hints(service, false, None);
+        // 完全没有候选入口时,语言覆盖率缺口才是要解释的原因。
+        let mut hints = if view.candidates.is_empty() {
+            hints(service, false, None)
+        } else {
+            stale_hints(service)
+        };
         hints.push("传入 candidates[].id 作为 entry 可展开执行流；也可用任意函数/方法 ID。".into());
         return Ok(json_enveloped(
             service,
@@ -275,7 +274,11 @@ pub(super) fn entry_flow(service: &GraphService, args: &Value) -> Result<Value, 
         "utility_stops": utility_stops,
         "truncated": view.truncated,
         "truncate_reason": view.truncate_reason,
-        "hints": hints(service, false, target_lang),
+        "hints": if view.nodes.is_empty() {
+            hints(service, false, target_lang)
+        } else {
+            stale_hints(service)
+        },
     });
     if no_steps && let Some(file) = graph.node(&target).map(|node| node.file.as_str()) {
         let unresolved = service.unresolved_in_file(file);
@@ -381,7 +384,7 @@ pub(super) fn domain_model(service: &GraphService, args: &Value) -> Result<Value
             })
         })
         .collect();
-    let mut hints = hints(service, false, None);
+    let mut hints = stale_hints(service);
     if view.fallback_from_references {
         hints.push(
             "索引没有 has_field；本次以 references 降级。请重新 index 后再解释字段组合。".into(),
@@ -476,7 +479,7 @@ pub(super) fn query_contracts(service: &GraphService, args: &Value) -> Result<Va
         }));
     }
 
-    let mut hints = hints(service, false, None);
+    let mut hints = stale_hints(service);
     if view.truncated {
         hints.push(format!(
             "结果已到 limit({});请用 protocol/health/path_prefix/scope 缩小范围或提高 limit。",
@@ -606,7 +609,7 @@ pub(super) fn query_tables(service: &GraphService, args: &Value) -> Result<Value
 
     let truncated =
         ownership.truncated || neighborhood.as_ref().is_some_and(|view| view.truncated) || trimmed;
-    let mut hints = hints(service, false, None);
+    let mut hints = stale_hints(service);
     for hint in ownership
         .hints
         .iter()
@@ -890,7 +893,7 @@ pub(super) fn query_architecture_check(
                 })
             })
             .collect();
-        let mut notes = hints(service, false, None);
+        let mut notes = stale_hints(service);
         notes.extend(view.hints.iter().cloned());
         notes.push(
             "标签由路径频次与度中心性派生,不做语义猜测;错位候选只表示「耦合强于自身物理分组」,重构前请核对 evidence 的 file:line。"
@@ -940,7 +943,7 @@ pub(super) fn query_architecture_check(
         let spec = load_arch_spec(&path).map_err(|error| ToolError::invalid(error.to_string()))?;
         let result =
             check_proposed_dependency(&graph, &spec, &ProposedCheckRequest { from, to, relation });
-        let mut notes = hints(service, false, None);
+        let mut notes = stale_hints(service);
         match result.verdict {
             ProposedVerdict::Allowed => {
                 notes.push("规则允许这条依赖;仍要按 result.reason 核对成环告警。".into())
@@ -1038,7 +1041,7 @@ pub(super) fn query_architecture_check(
         .iter()
         .map(|file| json!({"file": file.file, "group": file.group, "link_count": file.link_count}))
         .collect();
-    let mut notes = hints(service, false, None);
+    let mut notes = stale_hints(service);
     notes.extend(view.warnings.iter().cloned());
     if view.summary.divergent_count > 0 {
         notes.push(format!(
@@ -1224,7 +1227,7 @@ pub(super) fn query_events(service: &GraphService, args: &Value) -> Result<Value
             })
         })
         .collect();
-    let mut notes = hints(service, false, None);
+    let mut notes = stale_hints(service);
     notes.extend(view.hints.iter().cloned());
     if view.summary.orphan_consumer_count > 0 {
         notes.push(format!(

@@ -21,7 +21,7 @@
 
 - 只校验本次 Git 变更(`git diff` + 未跟踪文件)波及的模块,亚秒级;
 - 有新增违规时退出码 `2`,摘要打到 `stderr` —— 这是三端宿主约定的"阻断本轮、把原因喂回模型"信号;
-- 通过时退出码 `0`,静默;
+- 通过时退出码 `0`,并在 `stdout` 打印一行摘要(模块/文件/一致/违规计数);校验过程只读,不改任何文件;
 - 规则文件缺失或图没建时会打印可操作错误而不是静默放行。
 
 ## 避坑
@@ -31,4 +31,6 @@
 3. **老项目第一天**:先 `codegraph arch check --update-baseline .codegraph/arch-baseline.json`
    冻结存量债务,再挂 Hook;否则第一轮就会被历史遗留违规挡住。
 4. **基线提交进仓库**:`.codegraph/arch-baseline.json` 应入库,团队才共享同一份额度。
+   仓库默认的 `.gitignore` 会整目录忽略 `/.codegraph`,记得补一条
+   `!.codegraph/arch-baseline.json` 例外,否则基线只在你自己机器上生效。
 5. **CI 兜底**:Hook 只在本机生效,CI 里再加 `codegraph arch check --format sarif` 并上传 Code Scanning。

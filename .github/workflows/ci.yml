@@ -84,14 +84,14 @@ jobs:
         run: ./target/release/codegraph index .
       - name: 边精度审计
         run: ./target/release/codegraph verify --min-precision 0.99
-      - name: 架构终检（SARIF）
-        # 有违规时也先写出合法 SARIF 再返回非零；下面的上传步骤用 if: always() 兜住。
-        run: ./target/release/codegraph arch check --format sarif > codegraph-arch.sarif
-        continue-on-error: true
       - name: 设计文档围栏一致性
         run: ./target/release/codegraph export --sync docs/design.md --check
       - name: 安装器 dry-run
         run: ./target/release/codegraph install --target all --with-hooks --dry-run
+      - name: 架构终检（SARIF）
+        # 违规时必须红灯阻断合并;SARIF 已先写到文件,上传步骤用 if: always() 兜住,
+        # 所以这里绝不能挂 continue-on-error——那会把架构红线变成假绿灯。
+        run: ./target/release/codegraph arch check --format sarif > codegraph-arch.sarif
       - name: 上传 Code Scanning 结果
         if: always()
         continue-on-error: true

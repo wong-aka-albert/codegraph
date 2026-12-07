@@ -1780,6 +1780,17 @@ fn callers_prioritizes_production_over_tests() {
         signature: Some("fn check()".into()),
         language: Some("rust".into()),
     });
+    // Rust 同文件内联单测:只有按真实节点 ID 判定才能认出 `::tests::`。
+    graph.add_node(Node {
+        id: "src/lib.rs::tests::case".into(),
+        label: "case".into(),
+        kind: NodeKind::Function,
+        file: "src/lib.rs".into(),
+        line: 20,
+        end_line: 21,
+        signature: Some("fn case()".into()),
+        language: Some("rust".into()),
+    });
     graph.add_node(Node {
         id: "z/app.rs::handler".into(),
         label: "handler".into(),
@@ -1793,6 +1804,7 @@ fn callers_prioritizes_production_over_tests() {
     for (src, file, line) in [
         ("a/check_test.rs::check", "a/check_test.rs", 1u32),
         ("z/app.rs::handler", "z/app.rs", 40u32),
+        ("src/lib.rs::tests::case", "src/lib.rs", 22u32),
     ] {
         graph.add_edge(Edge {
             src: src.into(),
@@ -1817,8 +1829,8 @@ fn callers_prioritizes_production_over_tests() {
         .unwrap_or_default();
     assert_eq!(
         labels,
-        vec!["handler", "check"],
-        "生产代码调用方必须排在测试之前"
+        vec!["handler", "check", "case"],
+        "生产代码调用方必须排在测试之前(含同文件内联 #[cfg(test)] mod tests)"
     );
 
     // impact 同一口径。
@@ -1833,7 +1845,7 @@ fn callers_prioritizes_production_over_tests() {
                 .collect()
         })
         .unwrap_or_default();
-    assert_eq!(labels, vec!["handler", "check"]);
+    assert_eq!(labels, vec!["handler", "check", "case"]);
 }
 
 #[test]
@@ -1967,5 +1979,59 @@ reason = "前端不得直接调用核心"
                 .as_str()
                 .is_some_and(|text| text.contains("codegraph arch init")))),
         "{parsed}"
+    );
+}
+
+/// 结果里的 `note` / `notes` 原文(按出现顺序)。
+fn notes_of(parsed: &Value) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(note) = parsed.get("note").and_then(Value::as_str) {
+        notes.push(note.to_string());
+    }
+    if let Some(list) = parsed.get("notes").and_then(Value::as_array) {
+        notes.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
+    }
+    notes
+}
+
+#[test]
+fn envelope_does_not_broadcast_uncovered_language_on_non_empty_results() {
+    let (dir, service) = unbaked_service();
+    // 非空结果:不该带「空结果」语言覆盖率提示(本仓 python 0/1 与这次查询无关)。
+    let arch = call(&service, "architecture", &json!({ "limit": 5 })).unwrap();
+    let parsed: Value = serde_json::from_str(&text(&arch)).unwrap();
+    assert!(parsed["freshness"].is_object(), "{parsed}");
+    assert!(
+        notes_of(&parsed)
+            .iter()
+            .all(|note| !note.contains("空结果")),
+        "非空结果不该广播语言覆盖率缺口: {parsed}"
+    );
+
+    // 索引过期时仍必须提醒。
+    std::fs::write(
+        dir.path().join("app.py"),
+        "def run():\n    pass\n\ndef more():\n    pass\n",
+    )
+    .unwrap();
+    service.refresh_stale();
+    let arch = call(&service, "architecture", &json!({ "limit": 5 })).unwrap();
+    let parsed: Value = serde_json::from_str(&text(&arch)).unwrap();
+    let notes = notes_of(&parsed);
+    assert!(
+        notes.iter().any(|note| note.contains("索引已过期")),
+        "过期提醒不能一起被过滤掉: {parsed}"
+    );
+    assert!(
+        notes.iter().all(|note| !note.contains("空结果")),
+        "过期 + 非空也不能带覆盖率噪声: {parsed}"
+    );
+
+    // 真的空结果才提示覆盖率缺口。
+    let empty = call(&service, "callers", &json!({ "symbol": "app.py" })).unwrap();
+    let parsed: Value = serde_json::from_str(&text(&empty)).unwrap();
+    assert!(
+        notes_of(&parsed).iter().any(|note| note.contains("空结果")),
+        "空结果应说明未覆盖语言: {parsed}"
     );
 }

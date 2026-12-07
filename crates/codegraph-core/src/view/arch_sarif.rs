@@ -46,11 +46,15 @@ fn normalize_uri(file: &str) -> String {
         .to_string()
 }
 
-/// 违规边对应的规则 ID:`forbid` 命中的走 001,其余 allowlist 违规走 002。
+/// 违规边对应的规则 ID:`forbid` 命中的走 001,allowlist 未授权的走 002。
+///
+/// 判据是**精确比对核心自己生成的固定文案**,不是 `contains("allowlist")`——
+/// `[[forbid]].reason` 由用户填写,里面出现 "allowlist" 字样不该被误分类。
 fn rule_id(edge: &ReflexionEdge) -> &'static str {
-    match edge.reason.as_deref() {
-        Some(reason) if !reason.contains("allowlist") => RULE_FORBID,
-        _ => RULE_ALLOWLIST,
+    if edge.reason.as_deref() == Some(super::reflexion::ALLOWLIST_VIOLATION_REASON) {
+        RULE_ALLOWLIST
+    } else {
+        RULE_FORBID
     }
 }
 
@@ -140,26 +144,22 @@ pub fn reflexion_to_sarif(
             "tool": {
                 "driver": {
                     "name": "codegraph",
-                    "informationUri": "https://github.com/codegraph-dev/codegraph",
                     "version": tool_version,
                     "rules": [
                         {
                             "id": RULE_FORBID,
                             "name": "ForbiddenCrossModuleDependency",
                             "shortDescription": { "text": "命中 [[forbid]] 的跨模块依赖" },
-                            "helpUri": "https://github.com/codegraph-dev/codegraph",
                         },
                         {
                             "id": RULE_ALLOWLIST,
                             "name": "UndeclaredCrossModuleDependency",
                             "shortDescription": { "text": "allowlist 模式下未声明的跨模块依赖" },
-                            "helpUri": "https://github.com/codegraph-dev/codegraph",
                         },
                         {
                             "id": RULE_BASELINE,
                             "name": "ArchBaselineExceeded",
                             "shortDescription": { "text": "超出架构基线额度或未归档" },
-                            "helpUri": "https://github.com/codegraph-dev/codegraph",
                         }
                     ],
                 }
@@ -347,5 +347,25 @@ mod tests {
         assert_eq!(results[0]["ruleId"], RULE_FORBID);
         assert!(results[0].get("locations").is_none());
         assert!(results[0]["partialFingerprints"]["primaryLocationLineHash"].is_string());
+    }
+
+    #[test]
+    fn custom_forbid_reason_mentioning_allowlist_still_maps_to_forbid_rule() {
+        let view = reflexion_view(&graph(1), &spec(), &ReflexionOptions::default());
+        let mut edge = view
+            .edges
+            .iter()
+            .find(|edge| edge.state == crate::view::ReflexionState::Divergent)
+            .expect("夹具应有违规边")
+            .clone();
+        // 用户自定义的 [[forbid]].reason 里出现 "allowlist" 字样,不该被误分类成 002。
+        edge.reason = Some("这条规则与 allowlist 白名单冲突,但仍然禁止".into());
+        let sarif = reflexion_to_sarif(&view, &[&edge], "0.1.0");
+        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], RULE_FORBID);
+
+        // 核心自己生成的固定文案必须走 002。
+        edge.reason = Some(crate::view::ALLOWLIST_VIOLATION_REASON.into());
+        let sarif = reflexion_to_sarif(&view, &[&edge], "0.1.0");
+        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], RULE_ALLOWLIST);
     }
 }

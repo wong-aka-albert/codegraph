@@ -260,11 +260,22 @@ pub(crate) fn evaluate(options: &CheckOptions) -> Result<CheckOutcome, Box<dyn s
         let paths = changed_paths(&root)?;
         let touched = touched_modules(&spec, &paths);
         if touched.is_empty() {
+            // 机器可读格式必须仍是合法的 SARIF/JSON:CI 与工具链会直接解析 stdout。
+            let reason = format!(
+                "架构反射 --changed:{} 个变更文件未波及任何模块,无需校验",
+                paths.len()
+            );
+            let stdout = match options.format {
+                ArchCheckFormat::Sarif => serde_json::to_string_pretty(&reflexion_to_sarif(
+                    &view,
+                    &[],
+                    env!("CARGO_PKG_VERSION"),
+                ))?,
+                ArchCheckFormat::Json => serde_json::to_string_pretty(&view)?,
+                ArchCheckFormat::Text => reason,
+            };
             return Ok(CheckOutcome {
-                stdout: format!(
-                    "架构反射 --changed:{} 个变更文件未波及任何模块,无需校验",
-                    paths.len()
-                ),
+                stdout,
                 failure: None,
             });
         }
@@ -280,11 +291,7 @@ pub(crate) fn evaluate(options: &CheckOptions) -> Result<CheckOutcome, Box<dyn s
         .edges
         .iter()
         .filter(|edge| edge.state == ReflexionState::Divergent)
-        .filter(|edge| {
-            scope
-                .as_ref()
-                .is_none_or(|touched| touched.contains(&edge.src) || touched.contains(&edge.dst))
-        })
+        .filter(|edge| in_scope(scope.as_ref(), edge))
         .cloned()
         .collect();
 
@@ -293,7 +300,9 @@ pub(crate) fn evaluate(options: &CheckOptions) -> Result<CheckOutcome, Box<dyn s
     let mut blocking: Vec<ReflexionEdge> = divergent.clone();
     let mut baseline_diff: Option<BaselineDiff> = None;
     if let Some(path) = &options.update_baseline {
-        let baseline = if path.exists() && !options.force_baseline {
+        // 写盘前就要定好口径:写完之后 `path.exists()` 恒为真,会把首次新建误报成"收缩"。
+        let existed = path.exists();
+        let baseline = if existed && !options.force_baseline {
             let previous = load_arch_baseline(path)?;
             ArchBaseline::shrink(&view, &previous)
         } else {
@@ -302,7 +311,7 @@ pub(crate) fn evaluate(options: &CheckOptions) -> Result<CheckOutcome, Box<dyn s
         save_arch_baseline_atomic(path, &baseline)?;
         notes.push(format!(
             "基线已{} → {}({} 条额度)",
-            if path.exists() && !options.force_baseline {
+            if existed && !options.force_baseline {
                 "收缩"
             } else {
                 "重建"
@@ -314,15 +323,32 @@ pub(crate) fn evaluate(options: &CheckOptions) -> Result<CheckOutcome, Box<dyn s
     if let Some(path) = &options.baseline {
         let baseline = load_arch_baseline(path)?;
         let diff = compare_baseline(&view, &baseline);
+        let scoped_new = diff
+            .new_violations
+            .iter()
+            .filter(|edge| in_scope(scope.as_ref(), edge))
+            .count();
         notes.push(format!(
-            "基线 {}:存量违规 {} 条、新增 {} 条、过期条目 {} 条",
+            "基线 {}:存量违规 {} 条、新增 {} 条{}(超出 {} 条)、过期条目 {} 条",
             display_path(path),
             diff.existing_violations.len(),
             diff.new_violations.len(),
+            if scope.is_some() {
+                format!("(变更模块内 {scoped_new} 条)")
+            } else {
+                String::new()
+            },
+            scoped_new,
             diff.stale_entries.len()
         ));
         // 只有新增(或超额)违规才阻断;存量是已登记债务。
-        blocking = diff.new_violations.clone();
+        // `--changed` 的模块作用域同样要压到基线上,否则别的模块的存量/新增会越界阻断本轮回合。
+        blocking = diff
+            .new_violations
+            .iter()
+            .filter(|edge| in_scope(scope.as_ref(), edge))
+            .cloned()
+            .collect();
         baseline_diff = Some(diff);
     } else if options.update_baseline.is_some() {
         // 只写基线的那一轮是"冻结存量债务",不该被存量违规挡住。
@@ -379,6 +405,11 @@ pub(crate) fn evaluate(options: &CheckOptions) -> Result<CheckOutcome, Box<dyn s
     }
 
     Ok(CheckOutcome { stdout, failure })
+}
+
+/// 边是否落在 `--changed` 的模块作用域内(没有作用域 = 全放行)。
+fn in_scope(scope: Option<&BTreeSet<String>>, edge: &ReflexionEdge) -> bool {
+    scope.is_none_or(|touched| touched.contains(&edge.src) || touched.contains(&edge.dst))
 }
 
 /// 人读摘要。
@@ -878,5 +909,208 @@ mod tests {
         })
         .expect("可计算");
         assert!(outcome.failure.is_some(), "改 core 也应看到该违规边");
+    }
+
+    /// 三模块夹具:`web → core`(已登记基线)+ `cli → core`(未登记的新增违规)。
+    struct ThreeModuleFixture {
+        dir: tempfile::TempDir,
+        graph: PathBuf,
+        config: PathBuf,
+    }
+
+    impl ThreeModuleFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("临时目录");
+            let root = dir.path().to_path_buf();
+            for path in ["web/src/app.ts", "core/src/lib.rs", "cli/src/main.rs"] {
+                let file = root.join(path);
+                std::fs::create_dir_all(file.parent().expect("目录")).expect("建目录");
+                std::fs::write(&file, "export const x = 1;\n").expect("写源码");
+            }
+            std::fs::create_dir_all(root.join(".codegraph")).expect(".codegraph");
+            std::fs::write(
+                root.join("codegraph.arch.toml"),
+                "version = 1\nmode = \"allowlist\"\n\n[[modules]]\nid = \"web\"\ninclude = [\"web/**\"]\n\n[[modules]]\nid = \"core\"\ninclude = [\"core/**\"]\n\n[[modules]]\nid = \"cli\"\ninclude = [\"cli/**\"]\n",
+            )
+            .expect("规则文件");
+            let graph_path = root.join(".codegraph/graph.json");
+            let mut graph = Graph::new();
+            for path in ["web/src/app.ts", "core/src/lib.rs", "cli/src/main.rs"] {
+                graph.add_node(Node::file_with_meta(path, 10, Some("rust")));
+                graph.add_node(Node {
+                    id: format!("{path}::main"),
+                    label: "main".into(),
+                    kind: NodeKind::Function,
+                    file: path.into(),
+                    line: 2,
+                    end_line: 3,
+                    signature: Some("fn main()".into()),
+                    language: Some("rust".into()),
+                });
+            }
+            for (src, dst) in [
+                ("web/src/app.ts::main", "core/src/lib.rs::main"),
+                ("cli/src/main.rs::main", "core/src/lib.rs::main"),
+            ] {
+                graph.add_edge(Edge {
+                    src: src.into(),
+                    dst: dst.into(),
+                    relation: Relation::Calls,
+                    confidence: Confidence::Extracted,
+                    file: Some(src.rsplit("::").next().unwrap_or(src).into()),
+                    line: 7,
+                });
+            }
+            let display = display_path(&std::fs::canonicalize(&root).expect("canonical"));
+            GraphFile::from_parts(&graph, &display, Vec::new())
+                .save_atomic(&graph_path)
+                .expect("写图");
+            let config = root.join("codegraph.arch.toml");
+            Self {
+                dir,
+                graph: graph_path,
+                config,
+            }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.path().to_path_buf()
+        }
+
+        fn options(&self, format: ArchCheckFormat) -> CheckOptions {
+            CheckOptions {
+                graph: self.graph.clone(),
+                config: Some(self.config.clone()),
+                fail_on_unmapped: false,
+                changed: true,
+                format,
+                baseline: None,
+                update_baseline: None,
+                force_baseline: false,
+                fail_on_stale_baseline: false,
+                hook_exit: false,
+            }
+        }
+
+        fn git(&self, args: &[&str]) {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(self.root())
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("git 可执行");
+            assert!(status.success(), "git {args:?} 失败");
+        }
+
+        /// 初始化仓库并提交全部现状(基线提交)。
+        fn commit_all(&self, message: &str) {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "--quiet", "-m", message]);
+        }
+    }
+
+    #[test]
+    fn changed_without_touched_modules_keeps_sarif_and_json_contract() {
+        let fixture = Fixture::new();
+        let root = fixture.root();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("git 可执行");
+            assert!(status.success(), "git {args:?} 失败");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "user.name", "dev"]);
+        std::fs::write(root.join("README.md"), "notes\n").expect("README");
+        git(&["add", "-A"]);
+        git(&["commit", "--quiet", "-m", "init"]);
+
+        // 只改不在任何模块里的文件 → 无波及;但 --format 仍是机器可读契约。
+        std::fs::write(root.join("README.md"), "notes v2\n").expect("README");
+        let sarif = evaluate(&CheckOptions {
+            changed: true,
+            ..fixture.options(ArchCheckFormat::Sarif)
+        })
+        .expect("可计算");
+        assert!(sarif.failure.is_none(), "{sarif:?}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&sarif.stdout).expect("无波及时也必须输出合法 SARIF");
+        assert_eq!(parsed["version"], "2.1.0");
+        assert_eq!(
+            parsed["runs"][0]["results"].as_array().map(Vec::len),
+            Some(0)
+        );
+
+        let json = evaluate(&CheckOptions {
+            changed: true,
+            ..fixture.options(ArchCheckFormat::Json)
+        })
+        .expect("可计算");
+        assert!(json.failure.is_none(), "{json:?}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json.stdout).expect("无波及时也必须输出合法 JSON");
+        assert!(parsed["summary"].is_object(), "{parsed}");
+
+        // 文本格式仍然给人话。
+        let text = evaluate(&CheckOptions {
+            changed: true,
+            ..fixture.options(ArchCheckFormat::Text)
+        })
+        .expect("可计算");
+        assert!(text.stdout.contains("未波及任何模块"), "{}", text.stdout);
+    }
+
+    #[test]
+    fn changed_with_baseline_scopes_new_violations_to_touched_modules() {
+        let fixture = ThreeModuleFixture::new();
+        let root = fixture.root();
+        fixture.git(&["init", "--quiet"]);
+        fixture.git(&["config", "user.email", "dev@example.com"]);
+        fixture.git(&["config", "user.name", "dev"]);
+        fixture.commit_all("init");
+
+        // 基线只登记 web → core,`cli → core` 是未登记的新增违规。
+        let baseline_path = root.join(".codegraph/arch-baseline.json");
+        std::fs::write(
+            &baseline_path,
+            r#"{"schema":1,"entries":[{"from":"web","to":"core","relations":["calls"],"max_refs":10}]}"#,
+        )
+        .expect("写基线");
+
+        // 1) 只改 web:`cli → core` 越界新增不该阻断本轮回合。
+        std::fs::write(root.join("web/src/app.ts"), "export const y = 2;\n").expect("改 web");
+        let outcome = evaluate(&CheckOptions {
+            baseline: Some(baseline_path.clone()),
+            ..fixture.options(ArchCheckFormat::Text)
+        })
+        .expect("可计算");
+        assert!(
+            outcome.failure.is_none(),
+            "未波及模块的新增违规不该阻断: {outcome:?}"
+        );
+        assert!(
+            outcome.stdout.contains("变更模块内 0 条"),
+            "基线提示要说明作用域: {}",
+            outcome.stdout
+        );
+
+        // 2) 改到 cli 自己:同一条新增违规必须阻断。
+        fixture.commit_all("web 改动");
+        std::fs::write(root.join("cli/src/main.rs"), "export const z = 3;\n").expect("改 cli");
+        let outcome = evaluate(&CheckOptions {
+            baseline: Some(baseline_path),
+            ..fixture.options(ArchCheckFormat::Text)
+        })
+        .expect("可计算");
+        let failure = outcome.failure.expect("变更模块内的新增违规应阻断");
+        assert!(failure.contains("cli → core"), "{failure}");
     }
 }

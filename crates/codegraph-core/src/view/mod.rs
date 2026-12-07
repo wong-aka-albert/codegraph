@@ -74,11 +74,12 @@ pub use overlay::{
     AuditOverlay, AuditSymbol, ImpactNode, ImpactOverlay, audit_overlay, impact_overlay,
 };
 pub use reflexion::{
-    ARCH_SPEC_FILE, ARCH_SPEC_VERSION, AbsentRule, ArchInitOptions, ArchMode, ArchModule, ArchRule,
-    ArchSpec, DEFAULT_MODULE_FILES, DEFAULT_REFLEXION_LIMIT, DEFAULT_UNMAPPED_LIMIT,
-    ProposedCheckRequest, ProposedCheckResult, ProposedVerdict, ReflexionEdge, ReflexionModule,
-    ReflexionOptions, ReflexionState, ReflexionSummary, ReflexionView, UnmappedFile,
-    arch_init_draft, check_proposed_dependency, glob_match, reflexion_view, relation_token,
+    ALLOWLIST_VIOLATION_REASON, ARCH_SPEC_FILE, ARCH_SPEC_VERSION, AbsentRule, ArchInitOptions,
+    ArchMode, ArchModule, ArchRule, ArchSpec, DEFAULT_MODULE_FILES, DEFAULT_REFLEXION_LIMIT,
+    DEFAULT_UNMAPPED_LIMIT, ProposedCheckRequest, ProposedCheckResult, ProposedVerdict,
+    ReflexionEdge, ReflexionModule, ReflexionOptions, ReflexionState, ReflexionSummary,
+    ReflexionView, UnmappedFile, arch_init_draft, check_proposed_dependency, glob_match,
+    reflexion_view, relation_token,
 };
 pub use treemap::{TreemapNode, TreemapNodeKind, TreemapOptions, TreemapView, treemap_view};
 

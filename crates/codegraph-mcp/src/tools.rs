@@ -695,7 +695,14 @@ pub(super) fn attach_envelope(
             }
         }
     }
-    let extra_notes = hints(service, false, ctx.target_lang);
+    // 「索引已过期」任何时刻都给;但「某语言有文件没抽取符号」只在**空结果**或
+    // **目标语言明确**时才相关——否则一条非空查询也会被无关语言的覆盖率缺口污染
+    // (本仓有一个 `.sh` 文件,就会往每次调用里塞一句 `shell 0/1`)。
+    let coverage_relevant = ctx.zero_callers || ctx.target_lang.is_some();
+    let extra_notes: Vec<String> = hints(service, false, ctx.target_lang)
+        .into_iter()
+        .filter(|note| coverage_relevant || note.contains("索引已过期"))
+        .collect();
     append_notes(result, &extra_notes);
 }
 
@@ -923,6 +930,17 @@ pub(super) fn hints(
         });
     }
     notes
+}
+
+/// 常规(非空)结果该带的提示:只保留「索引已过期」。
+///
+/// 语言覆盖率缺口只对"空结果/目标语言明确"有意义,否则每次非空查询都会被
+/// 无关语言的 `shell 0/1` 污染(见 [`attach_envelope`])。
+pub(super) fn stale_hints(service: &GraphService) -> Vec<String> {
+    hints(service, false, None)
+        .into_iter()
+        .filter(|note| note.contains("索引已过期"))
+        .collect()
 }
 
 /// 把提示拼进结果:单条用 `note`,多条用 `notes`。

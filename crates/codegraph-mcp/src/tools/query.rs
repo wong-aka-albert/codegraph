@@ -32,8 +32,8 @@ use crate::service::GraphService;
 
 use super::{
     EnvelopeContext, ResponseFormat, ToolError, WalkDirection, add_notes, attach_envelope, graph,
-    hints, json_text, optional_usize, parse_format, required_str, resolve, ui_json_text,
-    unresolved_sample,
+    hints, json_text, optional_usize, parse_format, required_str, resolve, stale_hints,
+    ui_json_text, unresolved_sample,
 };
 
 /// `detailed` 模式给已序列化的命中条目补定义范围与语言(全部来自图内节点)。
@@ -55,9 +55,15 @@ fn annotate_detailed(graph: &Graph, entries: &mut [Value]) {
     }
 }
 
-/// 生产代码优先的稳定排序键:测试文件排在后面(`false < true`),桶内保持原顺序。
-fn production_key(site: &CallSite) -> bool {
-    Node::file(&site.node_file).is_test_heuristic()
+/// 生产代码优先的稳定排序键:测试代码排在后面(`false < true`),桶内保持原顺序。
+///
+/// 必须按**真实节点**判定:只构造文件节点会丢掉 `site.id`,Rust 同文件内联的
+/// `#[cfg(test)] mod tests`(`file::tests::case`)就识别不出来,会被当成生产代码排在前面。
+fn production_key(graph: &Graph, site: &CallSite) -> bool {
+    graph.node(&site.id).map_or_else(
+        || Node::file(&site.node_file).is_test_heuristic(),
+        Node::is_test_heuristic,
+    )
 }
 
 /// `detailed` 模式下把目标文件的未解析引用样本挂进结果。
@@ -130,7 +136,7 @@ pub(super) fn walk(
         WalkDirection::Callees => callees(&graph, &target, &options),
     };
     // 生产代码优先:测试里的调用方排在后面,桶内保持 core 原有的深度/文件/行顺序。
-    sites.sort_by_key(production_key);
+    sites.sort_by_key(|site| production_key(&graph, site));
     let target_node = graph.node(&target);
     let target_file = target_node
         .map(|node| node.file.as_str())
@@ -303,7 +309,9 @@ pub(super) fn impact(service: &GraphService, args: &Value) -> Result<Value, Tool
             .retain(|file| !Node::file(&file.file).is_test_heuristic());
     }
     // 生产代码优先:测试调用方排在后面,桶内保持 core 原有的排序。
-    result.sites.sort_by_key(production_key);
+    result
+        .sites
+        .sort_by_key(|site| production_key(&graph, site));
     let target_files: BTreeSet<&str> = resolved
         .iter()
         .filter_map(|id| graph.node(id).map(|node| node.file.as_str()))
@@ -569,7 +577,12 @@ pub(super) fn symbol_context(service: &GraphService, args: &Value) -> Result<Val
         .and_then(Value::as_array)
         .is_none_or(Vec::is_empty);
     let target_lang = graph.node(&target).and_then(|n| n.language.as_deref());
-    let notes = hints(service, false, target_lang);
+    // 有入边 = 这次查询拿到了实质上下文:只保留过期提醒,不广播语言覆盖率缺口。
+    let notes = if zero_callers {
+        hints(service, false, target_lang)
+    } else {
+        stale_hints(service)
+    };
     add_notes(&mut result, &notes);
     attach_envelope(
         service,
