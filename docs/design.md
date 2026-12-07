@@ -120,7 +120,7 @@ flowchart TB
   n8["codegraph-core"]
   n9["scripts · 孤立"]
   n7 -->|×19| n8
-  n0 -->|×1| n4
+  n0 -->|×2| n4
   n0 -->|×2| n5
   n0 -->|×2| n6
   n1 -->|×6| n8
@@ -128,7 +128,7 @@ flowchart TB
   n5 -->|×7| n8
   n6 -->|×3| n8
   n2 -->|×1| n8
-  n3 -->|×20| n6
+  n3 -->|×21| n6
 ```
 <!-- codegraph:end -->
 
@@ -887,6 +887,14 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   - 本仓自举 `codegraph.arch.toml` 守护 `AGENTS.md` §3 的 crate 依赖方向：
     `codegraph arch check` 当前 0 违规、0 未归档；加一条 `[[forbid]] cli → core` 立即返回
     非 0 并给出 `crates/codegraph-cli/src/main.rs:24` 的导入证据；
+  - 写入期三件护栏原语（全部纯计算、零新依赖，`wasm32` 同样可用）：
+    `check_proposed_dependency` 给**动笔前**的拟议依赖判决（`[[forbid]]` 优先、allowlist 判定、
+    模块级成环 BFS、最多 3 个合法中转模块）；`ArchBaseline` 提供 `shrink-only` 棘轮
+    （额度只降不升、绝不吸收新违规、清偿即删条目）与过期白名单预警；`reflexion_to_sarif`
+    输出 OASIS SARIF 2.1.0，并用不含行号的 FNV-1a 指纹抗行号漂移；
+  - CLI 侧把它们串成闭环：`arch check --changed`（`git diff` + 未跟踪文件 → 波及模块）、
+    `--baseline/--update-baseline`（老仓第一天冻结存量债务）、`--format sarif`（先写完
+    报告再返回非零，CI 才拿得到）、`--hook-exit`（退出码 `2` 对齐编码代理 Hook）；
 - **异步事件流**（视图 11 的 `events_view`）：
   - 通道身份只来自规范 ID `event:<broker>:<topic>`：`<broker>` 归一到 `kafka`/`amqp`/`nats`/
     `redis`/`bus`（SDK 名绝不进 ID），topic 去引号转小写、只允许字母数字与 `.` `_` `-` `:`；
@@ -997,10 +1005,18 @@ client → tools/call {name, arguments}
 | `status` | — | JSON |
 | `refresh` | — | JSON |
 
-共 16 个工具。`codegraph verify`（边精度审计）与夹具差分测试属于**维护手段**，不进 agent 工具面：
+`tools/list` 按档位暴露（`codegraph mcp --toolset core|full`，CLI 默认 `core`）：
+`core` 是上表里的 9 个高正交工具（`find_symbol`、`symbol_context`、`impact`、`trace_path`、
+`code_map`、`query_contracts`、`query_tables`、`query_architecture_check`、`status`），`full` 是
+进 `tools/call` 的全量 19 个。档位只压缩首轮 Schema 上下文，不限制调度，旧 Prompt 与内嵌
+微视图的内部调用照常工作；每个工具都带只读 `annotations`。
+
+`codegraph verify`（边精度审计）与夹具差分测试属于**维护手段**，不进 agent 工具面：
 模型需要的是"回答问题"，不是"检查索引自己"。
 
-详细 schema 与示例见 [protocol.md](protocol.md)。
+成功结果统一带诚实度信封（`freshness` / `blindspot_warning` / `unresolved_in_file`），
+`NOT_FOUND` / `AMBIGUOUS` / `GRAPH_MISSING` 返回 `isError:false` 的引导体而不是报错——
+用 `isError` 判"工具坏了"会让 agent 直接放弃代码图。详细 schema 与示例见 [protocol.md](protocol.md)。
 
 ### 10.4 root 与多 workspace
 
@@ -1167,7 +1183,14 @@ client → tools/call {name, arguments}
 | `--graph <file>` | `.codegraph/graph.json` | 查询/服务用图 |
 | `--root <dir>` | 从图路径推断 | `mcp` 的源码根(`<root>/.codegraph/graph.json`) |
 | `--auto-index` | 关 | `mcp` 启动时先跑一次增量索引 |
-| `--watch <secs>` | 关 | `mcp` 后台看守:源码变了增量重建并热换图 |
+| `--watch [secs]` | 关 | `mcp` 后台看守:原生 OS 文件事件 + 静默防抖(默认 2 秒)增量重建并热换图;监听不可用时退回同间隔轮询 |
+| `--toolset <core\|full>` | `core` | `mcp` 向模型暴露的工具档位(9 / 19);`tools/call` 不受档位限制 |
+| `arch check --format <text\|json\|sarif>` | `text` | 架构校验输出;`--json` 仍是 `--format json` 的别名 |
+| `arch check --changed` | 关 | 只校验 Git 变更(`git diff` + 未跟踪文件)波及的模块 |
+| `arch check --baseline <file>` | — | 只把超出基线的违规当阻断(存量债务只提示) |
+| `arch check --update-baseline <file>` | — | 写入/收缩基线(默认只减不增,`--force-baseline` 才重置) |
+| `arch check --hook-exit` | 关 | 阻断时退出码 `2`,对齐编码代理 Hook 契约 |
+| `install` / `uninstall` | — | 把 MCP 条目(可选 `--with-hooks` 架构终检 Hook)无损合入/移出宿主项目级配置 |
 | `impact <target>...` | 一个或多个 | 多目标影响面（并集） |
 | `viz --port <n>` | 0 | 仅 127.0.0.1；0 自动选择空闲端口 |
 | `viz --no-open` | 关 | 启动 Bridge 但不自动打开浏览器 |

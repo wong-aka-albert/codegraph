@@ -780,10 +780,11 @@ fn append_notes(result: &mut Value, extra: &[String]) {
 // ---------------------------------------------------------------------------
 // 契约入口:18 个薄委托函数。
 //
-// 契约提取器(`codegraph-artifacts::mcp`)按「同一文件的 `inputSchema` + `"name": "<tool>"`
-// + `"<tool>" => <ident>(...)`」识别工具端点,并把 `handled_by` 指到裸函数名;
+// 契约提取器(`codegraph-artifacts::mcp`)按「同一文件的 `inputSchema` + 工具名注册表 +
+// 分发臂」的交集识别工具端点,并把 `handled_by` 指到分发臂右侧的裸函数名;
 // `crates/codegraph-mcp/tests/contracts_registration.rs` 会核对分发臂行里含该函数名。
 // 因此委托必须留在本文件,实现体在 `query.rs` / `views.rs`。
+// 注意:本文件里的注释不要写出注册表键与工具名字面量的组合,自举测试会把它当注册条目。
 // ---------------------------------------------------------------------------
 
 /// `find_symbol` 契约入口。

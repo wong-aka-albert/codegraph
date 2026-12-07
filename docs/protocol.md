@@ -26,7 +26,9 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 - 通知（无 `id`）不响应；
 - 未知方法 → JSON-RPC `error`（`-32601`）；
 - JSON 解析失败 → `-32700`；
-- 工具执行失败 → `result.isError=true`，文本带稳定错误码。
+- 工具执行失败 → `result.isError=true`，文本带稳定错误码；
+- **可恢复状态不报错**：`NOT_FOUND` / `AMBIGUOUS` / `GRAPH_MISSING` 返回
+  `result.isError=false`，文本是 `{status,code,message,next_step}` 引导体（见 §3.2）。
 
 ## 3. 公共约定
 
@@ -36,7 +38,7 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 - 歧义符号返回候选列表，不猜；
 - `root`（P2 多 workspace）：由宿主注入，必须是 canonical 路径；v0.1 单图，
   传入不一致的 root 会报 `INVALID_ARGUMENT`；
-- 错误码：`INVALID_ARGUMENT`、`NOT_FOUND`、`AMBIGUOUS`、`INTERNAL`。
+- 错误码：`INVALID_ARGUMENT`、`NOT_FOUND`、`AMBIGUOUS`、`GRAPH_MISSING`、`INTERNAL`。
 
 ### 3.1 MCP Apps（SEP-1865，加法能力）
 
@@ -53,6 +55,26 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 - 微视图 HTML 由 `cd web && npm run build:mcp` 重建。它只通过 postMessage 接收
   `ui/notifications/tool-result`，按钮发送 `ui/open-link` 并携带 ViewRecipe；CSP 禁止联网。
 
+### 3.2 非致命零 `isError` 与响应信封
+
+`NOT_FOUND`（符号未命中）、`AMBIGUOUS`（符号多义）、`GRAPH_MISSING`（工作区尚未建索引）
+都是"这次没问到"，不是服务故障。它们返回 `isError: false`，`content[0].text` 是引导体：
+
+```json
+{"status":"not_found","code":"NOT_FOUND","message":"未找到符号: x","next_step":"先调用 find_symbol 按短名/文件片段搜索；若目标属于字符串配置或未覆盖语言，请改用 grep/rg。"}
+```
+
+`status` 取 `not_found` / `ambiguous` / `graph_missing`。参数非法与内部错误仍是
+`isError: true`。
+
+除 `code_map`（纯文本）外，所有成功结果额外带一份诚实度信封：
+
+- `freshness`：`{state:"ready"|"stale"|"missing"|"failed",stale_changed,stale_removed}`；
+  `state` 为 `stale` 表示索引比源码旧，结论要打折扣；
+- `blindspot_warning`：零调用方时的静态盲区提示——**不构成"可以安全删除"的证明**；
+- `unresolved_in_file`：目标文件里解析不了的引用数（`symbol_context` 用
+  `{count,sample}` 形式；`format:"detailed"` 另有 `unresolved_refs` 数组，最多 10 条）。
+
 ## 4. 工具
 
 共 **19 个**工具：`find_symbol`、`callers`、`callees`、`trace_path`、`impact`、`symbol_context`、
@@ -60,6 +82,16 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 `query_architecture_check`、`query_events`、`export_diagram`、`code_map`、`graph_stats`、
 `import_cycles`、`status`、`refresh`。
 除 `code_map` 返回文本外，其余都是 `content[0].text` 里的 JSON。
+
+`tools/list` 分档（`codegraph mcp --toolset core|full`，CLI 默认 `core`）：
+
+- `core`（9 个高正交工具）：`find_symbol`、`symbol_context`、`impact`、`trace_path`、
+  `code_map`、`query_contracts`、`query_tables`、`query_architecture_check`、`status`；
+- `full`：上面全量 19 个（库 API `McpServer::new` 的默认值，兼容历史客户端）。
+
+档位只收敛 `tools/list`；`tools/call` 在任何档位下都能调度全部 19 个工具，旧 Prompt 与
+内嵌微视图的内部调用不受影响。每个工具定义都带标准只读标记：
+`annotations:{readOnlyHint:true,idempotentHint:true,destructiveHint:false,openWorldHint:false}`。
 
 ### 4.1 `find_symbol`
 
@@ -133,9 +165,12 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 }
 ```
 
-- `symbol` 必填；解析不到唯一目标 → `isError=true` + `NOT_FOUND`/`AMBIGUOUS`；
+- `symbol` 必填；解析不到唯一目标 → `isError=false` + `NOT_FOUND`/`AMBIGUOUS` 引导体（§3.2）；
 - `depth` 默认 1，上限 4；
-- `limit` 默认 30，上限 200。
+- `limit` 默认 30，上限 200；
+- `format`：`concise`（默认）或 `detailed`；`detailed` 给每个 site 补 `end_line`/`language`，
+  并附目标文件的 `unresolved_refs`（最多 10 条），全部取自图内字段，不读源码；
+- `sites` 生产代码优先：测试文件的调用方排在后面，桶内保持深度/文件/行序。
 
 ### 4.3 `callees`
 
@@ -266,6 +301,10 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 - `hide_tests` 可选（默认 `false`）：过滤结果中的测试代码与测试文件；
 - 返回顺序优先排列生产代码，其次再排测试代码；若目标所在文件存在未解析/多义引用，附带 `unresolved_in_targets` 计数；
 - `truncated=true` 表示预算截断，建议缩小范围。
+
+- `format`：`concise`（默认）或 `detailed`；`detailed` 给 `sites` 补 `end_line`/`language`
+  并附 `unresolved_refs`。`sites` 同样生产代码优先。
+
 
 ### 4.6 `code_map`
 
@@ -480,6 +519,11 @@ src — 5 files, 30 symbols
   "truncated": false
 }
 ```
+
+- `format`：`concise`（默认）或 `detailed`；`detailed` 给 `inbound`/`outbound` 补
+  `end_line`/`language`，并附目标文件的 `unresolved_refs`（最多 10 条）；
+- 零 `inbound` 时结果会带 `blindspot_warning`（§3.2），别把它当成"没有调用方"的定论。
+
 
 ### 4.12 `architecture`
 
@@ -813,13 +857,46 @@ src — 5 files, 30 symbols
 
 ### 4.17 `query_architecture_check`
 
-架构治理的工具入口，两种模式共用一次调用：
+架构治理的工具入口，三种模式共用一次调用：
 
 - `mode: "cluster"`（默认）——确定性加权 Leiden 业务域聚类：每个域给出内聚度、跨域耦合边、
   占优物理分组、**物理目录错位候选**（附真实 `file:line` 调用证据）与孤立文件；
 - `mode: "reflexion"` ——读取工作区根的 `codegraph.arch.toml`，把跨逻辑模块依赖归入四态：
   `convergent`（一致）/ `divergent`（违规越界，带 `reason` 与调用处）/ `absent`（规则允许但
-  代码里没有）/ `unmapped`（未归档文件）。
+  代码里没有）/ `unmapped`（未归档文件）；
+- `mode: "proposed"` ——**动笔前**的拟议依赖预检：`from`/`to` 传模块 ID 或工作区相对路径
+  （可选 `relation`），返回 `verdict`（`allowed` / `denied_by_forbid` / `denied_by_allowlist` /
+  `same_module` / `unmapped_endpoint`）、`reason`、`creates_module_cycle`、
+  `allowed_targets`（起点当前可依赖的模块）与 `suggested_bridges`（最多 3 个合法中转模块）。
+  未配置规则文件时返回 `configured:false` 且 `isError:false`，提示先跑 `codegraph arch init`。
+
+`mode: "proposed"` 请求：
+
+```json
+{
+  "name": "query_architecture_check",
+  "arguments": { "mode": "proposed", "from": "web", "to": "core", "relation": "calls" }
+}
+```
+
+响应（节选）：
+
+```json
+{
+  "mode": "proposed",
+  "configured": true,
+  "config_path": "codegraph.arch.toml",
+  "verdict": "denied_by_forbid",
+  "from_module": "web",
+  "to_module": "core",
+  "relation": "calls",
+  "creates_module_cycle": true,
+  "reason": "前端不得直接调用核心",
+  "allowed_targets": ["bridge"],
+  "suggested_bridges": ["bridge"],
+  "freshness": { "state": "ready", "stale_changed": 0, "stale_removed": 0 }
+}
+```
 
 请求（聚类）：
 
@@ -1071,3 +1148,10 @@ flowchart LR
 - 删除/改语义 = major 变更，并在本文记录迁移；
 - 图文件 `schema` 与协议版本独立；图不兼容时 `status` 报 `failed`/加载错误，
   不返回半份结果。
+- 本批次（工具面人体工学）的迁移点：
+  - `codegraph mcp` 的 `--toolset` 默认是 `core`（9 个工具）。想让模型看到全量 19 个，
+    显式传 `--toolset full`；`tools/call` 不受档位限制，旧调用不会失效。
+  - 成功结果新增 `freshness` / `blindspot_warning` / `unresolved_in_file` 字段，
+    `NOT_FOUND` / `AMBIGUOUS` / `GRAPH_MISSING` 从 `isError:true` 改为 `isError:false`
+    的引导体。按 `isError` 判定"工具坏了"的客户端需要改读 `code` / `status`。
+  - `--watch` 允许不带值（默认防抖 2 秒），`--watch 5` 的老写法继续有效。

@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust-and-wasm:
+    name: Rust + WASM 门禁
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: 格式
+        run: cargo fmt --all -- --check
+      - name: Clippy（零警告）
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: 单元/集成测试
+        run: cargo test --workspace
+      - name: WASM 编译
+        run: cargo check -p codegraph-viz-web --target wasm32-unknown-unknown
+      - name: 依赖隔离（WASM 侧）
+        run: |
+          set -euo pipefail
+          # codegraph-viz-web 的依赖树里不允许出现磁盘/配置/SQL 相关依赖。
+          if cargo tree -p codegraph-viz-web | grep -E '(notify|toml|sqlparser|codegraph-artifacts) v[0-9]'; then
+            echo "::error::codegraph-viz-web 依赖树被污染"
+            exit 1
+          fi
+          # 核心层 --no-default-features 必须零磁盘 I/O 依赖。
+          if cargo tree -p codegraph-core --no-default-features | grep -E '(notify|toml|sqlparser|ignore) v[0-9]'; then
+            echo "::error::codegraph-core --no-default-features 依赖树被污染"
+            exit 1
+          fi
+
+  web-workbench:
+    name: Web 工作台
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+      - name: 类型检查
+        run: pnpm typecheck
+      - name: 单元测试
+        run: pnpm test
+      - name: 构建（工作台 + MCP 微视图）
+        run: pnpm build
+
+  self-host-arch-gate:
+    name: 自举架构门禁
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 构建 CLI
+        run: cargo build --release -p codegraph-cli
+      - name: 索引本仓库
+        run: ./target/release/codegraph index .
+      - name: 边精度审计
+        run: ./target/release/codegraph verify --min-precision 0.99
+      - name: 架构终检（SARIF）
+        # 有违规时也先写出合法 SARIF 再返回非零；下面的上传步骤用 if: always() 兜住。
+        run: ./target/release/codegraph arch check --format sarif > codegraph-arch.sarif
+        continue-on-error: true
+      - name: 设计文档围栏一致性
+        run: ./target/release/codegraph export --sync docs/design.md --check
+      - name: 安装器 dry-run
+        run: ./target/release/codegraph install --target all --with-hooks --dry-run
+      - name: 上传 Code Scanning 结果
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: codegraph-arch.sarif
