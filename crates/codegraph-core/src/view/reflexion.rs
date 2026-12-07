@@ -7,7 +7,10 @@
 //! - [`ReflexionState`]/[`ReflexionOptions`]/[`ReflexionModule`]/[`ReflexionEdge`]/
 //!   [`AbsentRule`]/[`UnmappedFile`]/[`ReflexionSummary`]/[`ReflexionView`] —输出形状;
 //! - [`reflexion_view`] —把跨逻辑模块依赖归入 `Convergent`/`Divergent`/`Absent`/`Unmapped`;
-//! - [`arch_init_draft`] —基于确定性聚类生成可提交的 `codegraph.arch.toml` 草案。
+//! - [`arch_init_draft`] —基于确定性聚类生成可提交的 `codegraph.arch.toml` 草案;
+//! - [`ProposedCheckRequest`]/[`ProposedVerdict`]/[`ProposedCheckResult`] 与
+//!   [`check_proposed_dependency`] —Agent 动笔前的拟议依赖预检(合规判定 + 成环告警
+//!   + 合法替代端口推荐),纯计算、零磁盘 I/O。
 //!
 //! 语义口径:
 //! - 模块归属按 `[[modules]]` 声明顺序**最先匹配**(先查 `exclude` 再查 `include`),
@@ -18,7 +21,7 @@
 //! - `Unmapped` 是通过过滤但不属于任何模块的文件;
 //! - 每条 `Divergent` 都带真实源码 `file:line` 证据,不生成无出处的告警。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -1015,6 +1018,265 @@ pub fn arch_init_draft(graph: &Graph, options: &ArchInitOptions) -> String {
     lines.join("\n")
 }
 
+/// 拟议依赖预检输入:Agent 正准备引入的模块/文件依赖。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedCheckRequest {
+    /// 起点:模块 ID(如 `"web"`)或工作区相对文件路径(如 `"web/src/App.tsx"`)。
+    pub from: String,
+    /// 终点:模块 ID 或工作区相对文件路径。
+    pub to: String,
+    /// 可选拟议关系;缺省视为架构层通用依赖。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<Relation>,
+}
+
+/// 拟议依赖判定结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposedVerdict {
+    /// 未违背规则(可能仍会成环,看 `creates_module_cycle`)。
+    Allowed,
+    /// 命中 `[[forbid]]`。
+    DeniedByForbid,
+    /// `allowlist` 模式下没有对应 `[[allow]]`。
+    DeniedByAllowlist,
+    /// 两端属于同一模块:模块内部依赖默认放行。
+    SameModule,
+    /// 有一端没命中任何 `[[modules]]`(写错路径或模块没声明)。
+    UnmappedEndpoint,
+}
+
+/// 拟议依赖预检结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedCheckResult {
+    /// 判定结论。
+    pub verdict: ProposedVerdict,
+    /// 解析出的起点模块 ID。
+    pub from_module: Option<String>,
+    /// 解析出的终点模块 ID。
+    pub to_module: Option<String>,
+    /// 拟议关系 token(回显,便于调用方核对)。
+    pub relation: Option<String>,
+    /// 若允许这段跨模块边,是否会在模块级图上形成有向环。
+    pub creates_module_cycle: bool,
+    /// 人类可读判定理由。
+    pub reason: String,
+    /// 起点模块当前允许依赖的全部合法目标模块 ID(确定性升序)。
+    pub allowed_targets: Vec<String>,
+    /// 被拒时给出的合法中转模块(最多 3 个,确定性升序)。
+    pub suggested_bridges: Vec<String>,
+}
+
+/// 最多列出几个中转模块建议。
+const MAX_SUGGESTED_BRIDGES: usize = 3;
+
+/// 把一个入参解析成模块 ID:先按 ID 精确匹配,再按 `[[modules]]` 声明顺序做 glob 归属。
+fn resolve_module_endpoint(spec: &ArchSpec, input: &str) -> Option<String> {
+    let normalized = input.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return None;
+    }
+    if let Some(module) = spec.modules.iter().find(|module| module.id == normalized) {
+        return Some(module.id.clone());
+    }
+    spec.modules
+        .iter()
+        .find(|module| module.matches(&normalized))
+        .map(|module| module.id.clone())
+}
+
+/// 规则是否允许 `from → to` 这条拟议依赖(只看规则,不看当前图)。
+fn pair_allowed(spec: &ArchSpec, from: &str, to: &str, relation: Option<Relation>) -> bool {
+    let forbids = |rule: &ArchRule| {
+        (rule.from == from || rule.from == "*")
+            && (rule.to == to || rule.to == "*")
+            && relation.is_none_or(|relation| rule.accepts(relation))
+    };
+    if spec.forbid.iter().any(forbids) {
+        return false;
+    }
+    match spec.mode {
+        ArchMode::Denylist => true,
+        ArchMode::Allowlist => spec.allow.iter().any(|rule| {
+            rule.from == from
+                && rule.to == to
+                && relation.is_none_or(|relation| rule.accepts(relation))
+        }),
+    }
+}
+
+/// 当前图的模块级有向邻接表(基于 `reflexion_view` 的跨模块边,自环不计)。
+fn module_adjacency(graph: &Graph, spec: &ArchSpec) -> BTreeMap<String, BTreeSet<String>> {
+    let options = ReflexionOptions {
+        filters: FilterOptions::default(),
+        // 成环判定要看全量边,不能吃默认 200 条预算。
+        limit: 2_000,
+        ..ReflexionOptions::default()
+    };
+    let view = reflexion_view(graph, spec, &options);
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for edge in &view.edges {
+        if edge.src != edge.dst {
+            adjacency
+                .entry(edge.src.clone())
+                .or_default()
+                .insert(edge.dst.clone());
+        }
+    }
+    adjacency
+}
+
+/// 邻接表上 `start` 能否有向到达 `target`(BFS + 有序集合,确定性遍历)。
+fn reaches(adjacency: &BTreeMap<String, BTreeSet<String>>, start: &str, target: &str) -> bool {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    queue.push_back(start);
+    seen.insert(start);
+    while let Some(node) = queue.pop_front() {
+        for next in adjacency.get(node).into_iter().flatten() {
+            if next == target {
+                return true;
+            }
+            if seen.insert(next.as_str()) {
+                queue.push_back(next.as_str());
+            }
+        }
+    }
+    false
+}
+
+/// 拟议依赖预检:动笔前判定 `from → to` 是否违背架构规则、是否会成环,并给出合法替代。
+///
+/// 纯函数(只读内存图 + 规则),`wasm32` 下同样可用;判据与 [`reflexion_view`] 一致:
+/// `[[forbid]]` 优先于模式,`allowlist` 下未声明的跨模块依赖一律拒绝。
+pub fn check_proposed_dependency(
+    graph: &Graph,
+    spec: &ArchSpec,
+    request: &ProposedCheckRequest,
+) -> ProposedCheckResult {
+    let from_module = resolve_module_endpoint(spec, &request.from);
+    let to_module = resolve_module_endpoint(spec, &request.to);
+    let relation = request.relation;
+    let mut result = ProposedCheckResult {
+        verdict: ProposedVerdict::UnmappedEndpoint,
+        from_module: from_module.clone(),
+        to_module: to_module.clone(),
+        relation: relation.map(|relation| relation.as_str().to_string()),
+        creates_module_cycle: false,
+        reason: String::new(),
+        allowed_targets: Vec::new(),
+        suggested_bridges: Vec::new(),
+    };
+    let (Some(from), Some(to)) = (from_module, to_module) else {
+        result.reason = match (&result.from_module, &result.to_module) {
+            (None, Some(_)) => format!(
+                "起点 `{}` 没命中任何 [[modules]];用模块 ID 或已归档的文件路径重试",
+                request.from
+            ),
+            (Some(_), None) => format!(
+                "终点 `{}` 没命中任何 [[modules]];用模块 ID 或已归档的文件路径重试",
+                request.to
+            ),
+            _ => format!(
+                "起点 `{}` 与终点 `{}` 都没命中任何 [[modules]];用模块 ID 或已归档的文件路径重试",
+                request.from, request.to
+            ),
+        };
+        return result;
+    };
+
+    if from == to {
+        result.verdict = ProposedVerdict::SameModule;
+        result.reason = format!("{from} 内部依赖,模块级规则不约束");
+        return result;
+    }
+
+    // 起点当前允许依赖的全部目标(确定性升序)。
+    let mut allowed_targets: BTreeSet<String> = BTreeSet::new();
+    match spec.mode {
+        ArchMode::Allowlist => {
+            for rule in &spec.allow {
+                if rule.from != from || !relation.is_none_or(|relation| rule.accepts(relation)) {
+                    continue;
+                }
+                if pair_allowed(spec, &from, &rule.to, relation) {
+                    allowed_targets.insert(rule.to.clone());
+                }
+            }
+        }
+        ArchMode::Denylist => {
+            for module in &spec.modules {
+                if module.id != from && pair_allowed(spec, &from, &module.id, relation) {
+                    allowed_targets.insert(module.id.clone());
+                }
+            }
+        }
+    }
+    result.allowed_targets = allowed_targets.into_iter().collect();
+
+    // 成环判定:当前图里是否已存在 `to → … → from`。
+    let adjacency = module_adjacency(graph, spec);
+    result.creates_module_cycle = reaches(&adjacency, &to, &from);
+
+    let forbidden = spec.forbid.iter().find(|rule| {
+        (rule.from == from || rule.from == "*")
+            && (rule.to == to || rule.to == "*")
+            && relation.is_none_or(|relation| rule.accepts(relation))
+    });
+    if let Some(rule) = forbidden {
+        result.verdict = ProposedVerdict::DeniedByForbid;
+        result.reason = rule.reason.clone().unwrap_or_else(|| {
+            let relation = relation
+                .map(|relation| format!(" [{}]", relation.as_str()))
+                .unwrap_or_default();
+            format!("[[forbid]] 明确禁止 {} → {}{relation}", rule.from, rule.to)
+        });
+        result.suggested_bridges = suggested_bridges(spec, &from, &to, relation);
+        return result;
+    }
+
+    if spec.mode == ArchMode::Allowlist
+        && !spec.allow.iter().any(|rule| {
+            rule.from == from
+                && rule.to == to
+                && relation.is_none_or(|relation| rule.accepts(relation))
+        })
+    {
+        result.verdict = ProposedVerdict::DeniedByAllowlist;
+        result.reason = format!(
+            "allowlist 模式下没有声明 {from} → {to} 的 [[allow]];先加规则或改走合法中转模块"
+        );
+        result.suggested_bridges = suggested_bridges(spec, &from, &to, relation);
+        return result;
+    }
+
+    result.verdict = ProposedVerdict::Allowed;
+    result.reason = if result.creates_module_cycle {
+        format!("未违背规则,但会在模块级形成循环依赖:{to} → {from} 已有可达回路")
+    } else {
+        format!("规则允许 {from} → {to}")
+    };
+    result
+}
+
+/// 合法中转模块:同时满足 `from → mid` 与 `mid → to` 的模块 ID(升序,最多 3 个)。
+fn suggested_bridges(
+    spec: &ArchSpec,
+    from: &str,
+    to: &str,
+    relation: Option<Relation>,
+) -> Vec<String> {
+    spec.modules
+        .iter()
+        .map(|module| module.id.clone())
+        .filter(|mid| mid != from && mid != to)
+        .filter(|mid| {
+            pair_allowed(spec, from, mid, relation) && pair_allowed(spec, mid, to, relation)
+        })
+        .take(MAX_SUGGESTED_BRIDGES)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1391,5 +1653,157 @@ mod tests {
         let parsed = crate::view::arch_toml::parse_arch_spec(&first).expect("草案可解析");
         assert!(parsed.validate().is_empty());
         assert!(parsed.modules.len() >= 2);
+    }
+
+    /// 拟议预检夹具:`b → a` 已存在,`c` 是 a/b 之间的合法中转。
+    fn proposed_graph() -> Graph {
+        let mut graph = Graph::new();
+        for path in ["a/src/x.rs", "b/src/y.rs", "c/src/z.rs"] {
+            graph.add_node(Node::file_with_meta(path, 10, Some("rust")));
+        }
+        for (id, label, file, line) in [
+            ("a/src/x.rs::from_a", "from_a", "a/src/x.rs", 2u32),
+            ("b/src/y.rs::from_b", "from_b", "b/src/y.rs", 2),
+            ("c/src/z.rs::from_c", "from_c", "c/src/z.rs", 2),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind: crate::graph::NodeKind::Function,
+                file: file.into(),
+                line,
+                end_line: line + 1,
+                signature: Some(format!("fn {label}()")),
+                language: Some("rust".into()),
+            });
+        }
+        // 现状:b 依赖 a。于是"拟议 a → b"会闭合一条 a → b → a 的回路。
+        graph.add_edge(Edge {
+            src: "b/src/y.rs::from_b".into(),
+            dst: "a/src/x.rs::from_a".into(),
+            relation: Relation::Calls,
+            confidence: Confidence::Extracted,
+            file: Some("b/src/y.rs".into()),
+            line: 5,
+        });
+        graph
+    }
+
+    fn proposed_spec(forbid_a_to_b: bool) -> ArchSpec {
+        let module = |id: &str| ArchModule {
+            id: id.into(),
+            include: vec![format!("{id}/**")],
+            ..ArchModule::default()
+        };
+        let rule = |from: &str, to: &str| ArchRule {
+            from: from.into(),
+            to: to.into(),
+            ..ArchRule::default()
+        };
+        ArchSpec {
+            version: ARCH_SPEC_VERSION,
+            mode: ArchMode::Allowlist,
+            modules: vec![module("a"), module("b"), module("c")],
+            allow: if forbid_a_to_b {
+                vec![rule("a", "b"), rule("c", "b"), rule("a", "c")]
+            } else {
+                vec![rule("c", "b"), rule("a", "c")]
+            },
+            forbid: if forbid_a_to_b {
+                vec![ArchRule {
+                    from: "a".into(),
+                    to: "b".into(),
+                    // 只约束 calls:imports 走 allowlist 判定,用来验证关系粒度。
+                    relations: vec!["calls".into()],
+                    reason: Some("禁止 a 依赖 b".into()),
+                }]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn propose(
+        graph: &Graph,
+        spec: &ArchSpec,
+        from: &str,
+        to: &str,
+        relation: Option<Relation>,
+    ) -> ProposedCheckResult {
+        check_proposed_dependency(
+            graph,
+            spec,
+            &ProposedCheckRequest {
+                from: from.into(),
+                to: to.into(),
+                relation,
+            },
+        )
+    }
+
+    #[test]
+    fn proposed_dependency_detects_forbid_allowlist_cycle_and_bridges() {
+        let graph = proposed_graph();
+        let spec = proposed_spec(false);
+
+        // 1) 模块 ID 输入 + allowlist 允许。
+        let allowed = propose(&graph, &spec, "a", "c", Some(Relation::Calls));
+        assert_eq!(allowed.verdict, ProposedVerdict::Allowed, "{allowed:?}");
+        assert_eq!(allowed.from_module.as_deref(), Some("a"));
+        assert_eq!(allowed.to_module.as_deref(), Some("c"));
+        assert_eq!(allowed.allowed_targets, vec!["c".to_string()]);
+        assert!(!allowed.creates_module_cycle);
+        assert!(allowed.suggested_bridges.is_empty());
+
+        // 2) 文件路径输入同样解析到模块。
+        let by_file = propose(&graph, &spec, "a/src/x.rs", "c/src/z.rs", None);
+        assert_eq!(by_file.verdict, ProposedVerdict::Allowed, "{by_file:?}");
+        assert_eq!(by_file.from_module.as_deref(), Some("a"));
+        assert_eq!(by_file.to_module.as_deref(), Some("c"));
+
+        // 3) allowlist 拒绝 + 推荐合法中转 c。
+        let denied = propose(&graph, &spec, "b", "c", None);
+        assert_eq!(
+            denied.verdict,
+            ProposedVerdict::DeniedByAllowlist,
+            "{denied:?}"
+        );
+        assert!(denied.reason.contains("allowlist"), "{}", denied.reason);
+        // 这份规则里没有 b 开头的 [[allow]],连合法中转都没有:如实留空,不编造建议。
+        assert!(denied.suggested_bridges.is_empty(), "{denied:?}");
+        assert!(!denied.creates_module_cycle);
+
+        // 4) forbid 优先于模式:即使 allowlist 声明了 a → b 也要拒。
+        let forbidding = proposed_spec(true);
+        let forbidden = propose(&graph, &forbidding, "a", "b", None);
+        assert_eq!(
+            forbidden.verdict,
+            ProposedVerdict::DeniedByForbid,
+            "{forbidden:?}"
+        );
+        assert_eq!(forbidden.reason, "禁止 a 依赖 b");
+        assert_eq!(forbidden.suggested_bridges, vec!["c".to_string()]);
+        // 5) 关系粒度:forbid 只约束 calls,imports 走 allowlist 放行;
+        //    放行同时因为当前图已有 b → a 而报出成环告警。
+        let cycle = propose(&graph, &forbidding, "a", "b", Some(Relation::Imports));
+        assert_eq!(cycle.verdict, ProposedVerdict::Allowed, "{cycle:?}");
+        assert!(cycle.creates_module_cycle, "{cycle:?}");
+        assert!(cycle.reason.contains("循环依赖"), "{}", cycle.reason);
+        // forbid 不限定关系时同一对边直接拒(calls 命中).
+        let restricted = propose(&graph, &forbidding, "a", "b", Some(Relation::Calls));
+        assert_eq!(restricted.verdict, ProposedVerdict::DeniedByForbid);
+
+        // 6) 两端同模块:放行。
+        let same = propose(&graph, &spec, "a/src/x.rs", "a/src/other.rs", None);
+        assert_eq!(same.verdict, ProposedVerdict::SameModule, "{same:?}");
+        assert!(!same.creates_module_cycle);
+
+        // 7) 未归档端点:说清楚是哪一端没命中。
+        let unmapped = propose(&graph, &spec, "a", "d", None);
+        assert_eq!(unmapped.verdict, ProposedVerdict::UnmappedEndpoint);
+        assert!(unmapped.reason.contains("`d`"), "{}", unmapped.reason);
+        let both = propose(&graph, &spec, "x", "y", None);
+        assert_eq!(both.verdict, ProposedVerdict::UnmappedEndpoint);
+        assert!(both.reason.contains("都没命中"), "{}", both.reason);
     }
 }

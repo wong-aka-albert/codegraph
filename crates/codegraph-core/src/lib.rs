@@ -65,9 +65,10 @@ pub use query::{
 };
 pub use store::{GraphFile, SCHEMA_VERSION, display_path};
 pub use view::{
-    ARCH_SPEC_FILE, ARCH_SPEC_VERSION, AbsentRule, ArchEdge, ArchInitOptions, ArchMode, ArchModule,
-    ArchNode, ArchNodeKind, ArchOptions, ArchRule, ArchSpec, ArchitectureView, AuditOverlay,
-    AuditSymbol, ButterflyOptions, ButterflyView, ClusterEdge, ClusterFile, ClusterGroupShare,
+    ARCH_BASELINE_FILE, ARCH_BASELINE_SCHEMA, ARCH_SPEC_FILE, ARCH_SPEC_VERSION, AbsentRule,
+    ArchBaseline, ArchEdge, ArchInitOptions, ArchMode, ArchModule, ArchNode, ArchNodeKind,
+    ArchOptions, ArchRule, ArchSpec, ArchitectureView, AuditOverlay, AuditSymbol, BaselineDiff,
+    BaselineEntry, ButterflyOptions, ButterflyView, ClusterEdge, ClusterFile, ClusterGroupShare,
     ClusterNode, ClusterOptions, ClusterSummary, ClusterView, ContractContainer, ContractEdge,
     ContractEndpointCard, ContractHealth, ContractOptions, ContractPartyNode, ContractProtocol,
     ContractSide, ContractSummary, ContractsView, DEFAULT_CLUSTER_LIMIT, DEFAULT_CONTRACT_LIMIT,
@@ -82,15 +83,19 @@ pub use view::{
     FlowLaneGranularity, FlowNode, FlowOptions, FlowStep, ImpactNode, ImpactOverlay,
     MAX_CONTRACT_EDGES, MAX_CONTRACT_LIMIT, MAX_DATA_EDGES, MAX_DATA_LIMIT, MAX_ERD_HOPS,
     MAX_EVENT_EDGES, MAX_EVENT_LIMIT, MAX_RESOLUTION, MIN_CONTRACT_LIMIT, MIN_DATA_LIMIT,
-    MIN_ERD_HOPS, MIN_EVENT_LIMIT, MIN_RESOLUTION, MisplacedFile, ReflexionEdge, ReflexionMode,
-    ReflexionModule, ReflexionOptions, ReflexionState, ReflexionSummary, ReflexionView,
-    TableOwnershipStatus, TreemapNode, TreemapNodeKind, TreemapOptions, TreemapView, UnmappedFile,
-    ViewKind, ViewRecipe, arch_init_draft, architecture_view, audit_overlay, butterfly_view,
-    cluster_view, contracts_view, contributing_links, contributing_links_for_endpoints,
+    MIN_ERD_HOPS, MIN_EVENT_LIMIT, MIN_RESOLUTION, MisplacedFile, ProposedCheckRequest,
+    ProposedCheckResult, ProposedVerdict, RULE_ALLOWLIST, RULE_BASELINE, RULE_FORBID,
+    ReflexionEdge, ReflexionMode, ReflexionModule, ReflexionOptions, ReflexionState,
+    ReflexionSummary, ReflexionView, TableOwnershipStatus, TreemapNode, TreemapNodeKind,
+    TreemapOptions, TreemapView, UnmappedFile, ViewKind, ViewRecipe, arch_init_draft,
+    architecture_view, audit_overlay, butterfly_view, check_proposed_dependency, cluster_view,
+    compare_baseline, contracts_view, contributing_links, contributing_links_for_endpoints,
     data_model_view, discover_entry_points, domain_model_view, dsm_view, entry_flow_view,
-    events_view, glob_match, group_of, impact_overlay, reflexion_view, relation_token,
-    treemap_view,
+    events_view, glob_match, group_of, impact_overlay, reflexion_to_sarif, reflexion_view,
+    relation_token, stable_fingerprint, treemap_view,
 };
 
 #[cfg(feature = "fs")]
 pub use view::arch_toml::{find_arch_spec, load_arch_spec, parse_arch_spec};
+#[cfg(feature = "fs")]
+pub use view::{load_arch_baseline, save_arch_baseline_atomic};

@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::graph::{Confidence, Edge, Graph, Node, Relation};
 
 mod arch;
+mod arch_baseline;
+mod arch_sarif;
 #[cfg(feature = "fs")]
 pub(crate) mod arch_toml;
 mod butterfly;
@@ -27,6 +29,15 @@ mod treemap;
 pub use arch::{
     ArchEdge, ArchNode, ArchNodeKind, ArchOptions, ArchitectureView, architecture_view,
     contributing_links, contributing_links_for_endpoints,
+};
+pub use arch_baseline::{
+    ARCH_BASELINE_FILE, ARCH_BASELINE_SCHEMA, ArchBaseline, BaselineDiff, BaselineEntry,
+    compare_baseline,
+};
+#[cfg(feature = "fs")]
+pub use arch_baseline::{load_arch_baseline, save_arch_baseline_atomic};
+pub use arch_sarif::{
+    RULE_ALLOWLIST, RULE_BASELINE, RULE_FORBID, reflexion_to_sarif, stable_fingerprint,
 };
 pub use butterfly::{ButterflyOptions, ButterflyView, butterfly_view};
 pub use cluster::{
@@ -64,9 +75,10 @@ pub use overlay::{
 };
 pub use reflexion::{
     ARCH_SPEC_FILE, ARCH_SPEC_VERSION, AbsentRule, ArchInitOptions, ArchMode, ArchModule, ArchRule,
-    ArchSpec, DEFAULT_MODULE_FILES, DEFAULT_REFLEXION_LIMIT, DEFAULT_UNMAPPED_LIMIT, ReflexionEdge,
-    ReflexionModule, ReflexionOptions, ReflexionState, ReflexionSummary, ReflexionView,
-    UnmappedFile, arch_init_draft, glob_match, reflexion_view, relation_token,
+    ArchSpec, DEFAULT_MODULE_FILES, DEFAULT_REFLEXION_LIMIT, DEFAULT_UNMAPPED_LIMIT,
+    ProposedCheckRequest, ProposedCheckResult, ProposedVerdict, ReflexionEdge, ReflexionModule,
+    ReflexionOptions, ReflexionState, ReflexionSummary, ReflexionView, UnmappedFile,
+    arch_init_draft, check_proposed_dependency, glob_match, reflexion_view, relation_token,
 };
 pub use treemap::{TreemapNode, TreemapNodeKind, TreemapOptions, TreemapView, treemap_view};
 
