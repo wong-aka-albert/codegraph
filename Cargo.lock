@@ -321,7 +321,8 @@ name = "karta-artifacts"
 version = "0.1.0"
 dependencies = [
  "karta-core",
- "karta-langs",
+ "karta-js",
+ "karta-python",
  "karta-rust",
  "serde_json",
  "sqlparser",
@@ -335,8 +336,12 @@ dependencies = [
  "clap",
  "karta-artifacts",
  "karta-core",
- "karta-langs",
+ "karta-cpp",
+ "karta-go",
+ "karta-java",
+ "karta-js",
  "karta-mcp",
+ "karta-python",
  "karta-rust",
  "karta-viz-server",
  "notify",
@@ -357,18 +362,43 @@ dependencies = [
 ]
 
 [[package]]
-name = "karta-langs"
+name = "karta-cpp"
 version = "0.1.0"
 dependencies = [
  "karta-core",
- "serde_json",
+ "karta-treesitter",
  "tempfile",
- "tree-sitter",
  "tree-sitter-cpp",
+]
+
+[[package]]
+name = "karta-go"
+version = "0.1.0"
+dependencies = [
+ "karta-core",
+ "karta-treesitter",
+ "tempfile",
  "tree-sitter-go",
+]
+
+[[package]]
+name = "karta-java"
+version = "0.1.0"
+dependencies = [
+ "karta-core",
+ "karta-treesitter",
+ "tempfile",
  "tree-sitter-java",
+]
+
+[[package]]
+name = "karta-js"
+version = "0.1.0"
+dependencies = [
+ "karta-core",
+ "karta-treesitter",
+ "tempfile",
  "tree-sitter-javascript",
- "tree-sitter-python",
  "tree-sitter-typescript",
 ]
 
@@ -385,14 +415,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "karta-python"
+version = "0.1.0"
+dependencies = [
+ "karta-core",
+ "karta-treesitter",
+ "tempfile",
+ "tree-sitter-python",
+]
+
+[[package]]
 name = "karta-rust"
 version = "0.1.0"
 dependencies = [
  "karta-core",
+ "karta-treesitter",
  "serde_json",
  "tempfile",
  "tree-sitter",
  "tree-sitter-rust",
+]
+
+[[package]]
+name = "karta-treesitter"
+version = "0.1.0"
+dependencies = [
+ "karta-core",
+ "tree-sitter",
 ]
 
 [[package]]

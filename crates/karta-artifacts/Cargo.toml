@@ -15,6 +15,7 @@ serde_json = { workspace = true }
 sqlparser = { version = "0.58", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-karta-langs = { path = "../karta-langs" }
 karta-rust = { path = "../karta-rust" }
+karta-js = { path = "../karta-js" }
+karta-python = { path = "../karta-python" }
 tempfile = { workspace = true }

@@ -40,14 +40,34 @@ jobs:
       - name: 依赖隔离（WASM 侧）
         run: |
           set -euo pipefail
-          # karta-viz-web 的依赖树里不允许出现磁盘/配置/SQL 相关依赖。
-          if cargo tree -p karta-viz-web | grep -E '(notify|toml|sqlparser|karta-artifacts) v[0-9]'; then
+          # karta-viz-web 的依赖树里不允许出现磁盘/配置/SQL/解析器相关依赖。
+          if cargo tree -p karta-viz-web | grep -E '(notify|toml|sqlparser|karta-artifacts|karta-treesitter|karta-rust|karta-js|karta-python|karta-go|karta-java|karta-cpp|tree-sitter) v[0-9]'; then
             echo "::error::karta-viz-web 依赖树被污染"
             exit 1
           fi
-          # 核心层 --no-default-features 必须零磁盘 I/O 依赖。
-          if cargo tree -p karta-core --no-default-features | grep -E '(notify|toml|sqlparser|ignore) v[0-9]'; then
+          # 核心层 --no-default-features 必须零磁盘 I/O 依赖与零语法依赖。
+          if cargo tree -p karta-core --no-default-features | grep -E '(notify|toml|sqlparser|ignore|karta-treesitter|tree-sitter) v[0-9]'; then
             echo "::error::karta-core --no-default-features 依赖树被污染"
+            exit 1
+          fi
+      - name: 依赖隔离（语言 provider 互不依赖）
+        # 六门语言平权:彼此零连边,且不得向上依赖制品层/宿主。
+        run: |
+          set -euo pipefail
+          langs="karta-rust karta-js karta-python karta-go karta-java karta-cpp"
+          for pkg in $langs; do
+            others=$(printf '%s\n' $langs | grep -vx "$pkg" | paste -sd '|')
+            if cargo tree -p "$pkg" | grep -E "($others|karta-artifacts|karta-mcp|karta-cli|karta-viz-server|karta-viz-web) v[0-9]"; then
+              echo "::error::$pkg 跨语言或越层依赖被污染"
+              exit 1
+            fi
+          done
+      - name: 依赖隔离（薄工具层）
+        # karta-treesitter 只允许 core + tree-sitter 本体,不得摸任何具体 grammar。
+        run: |
+          set -euo pipefail
+          if cargo tree -p karta-treesitter | grep -E 'tree-sitter-(rust|javascript|typescript|python|cpp|java|go) v[0-9]|karta-rust|karta-js|karta-python|karta-go|karta-java|karta-cpp|karta-artifacts|karta-mcp|karta-cli|karta-viz-server|karta-viz-web'; then
+            echo "::error::karta-treesitter 依赖树被污染"
             exit 1
           fi
 

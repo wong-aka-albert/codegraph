@@ -20,9 +20,10 @@ use tempfile::TempDir;
 fn language_registry() -> ExtractorRegistry {
     let mut registry = ExtractorRegistry::new();
     registry.register(Box::new(karta_rust::RustExtractor::new()));
-    for extractor in karta_langs::extractors() {
+    for extractor in karta_js::extractors() {
         registry.register(extractor);
     }
+    registry.register(Box::new(karta_python::PythonExtractor::new()));
     registry
 }
 

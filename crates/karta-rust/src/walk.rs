@@ -2,9 +2,12 @@
 //!
 //! 本文件包含:
 //! - [`extract`] —单文件入口(预扫描 → 收集条目 → 扫描函数体);
-//! - [`Walker`] —遍历状态:作用域栈、本文件符号表、待扫描函数体;
+//! - [`Walker`] —遍历状态:待扫描函数体、当前作用域与 `impl`/`trait` 标记;
 //! - 条目处理:`fn`/`impl`/`mod`/`trait`/`struct`/`enum`/`type`/`const`/`static`/`macro`;
-//! - 引用处理:同文件能唯一定位就落 `EXTRACTED` 边,否则记 [`UnresolvedRef`]。
+//! - 引用处理:同文件能唯一定位就落 `EXTRACTED` 边,否则记 [`karta_core::UnresolvedRef`]。
+//!
+//! 图谱纪律(稳定 ID、作用域消歧、内建过滤、统一产出)全部交给
+//! [`karta_core::FragmentBuilder`];本文件只负责 Rust 的语法判断与路径策略。
 //!
 //! 纪律:
 //! - **不做跨文件猜测**:函数体里解析不到的目标只留名字,交给 `karta_core::link`;
@@ -13,13 +16,17 @@
 //! - **宏不展开**:`macro_rules!` 体与宏调用里的内容不产出节点/边;
 //! - `impl` 块不单独建节点(方法直接挂在类型作用域下),避免和类型节点 ID 撞车。
 
-use std::collections::{HashMap, HashSet};
-
-use karta_core::UnresolvedRef;
-use karta_core::{Confidence, Edge, FileFragment, Node, NodeId, NodeKind, Relation};
+use karta_core::{
+    FileFragment, FragmentBuilder, LocalBindings, NodeId, NodeKind, QualifierPolicy, Relation,
+    make_symbol_id,
+};
+use karta_treesitter::{end_line_of, line_of, named_children, signature_of, text_opt};
 use tree_sitter::{Node as TsNode, Tree};
 
-use crate::paths::{is_builtin_type, mod_files, module_files, signature_text, type_name};
+use crate::paths::{is_builtin_type, mod_files, module_files, type_name};
+
+/// Rust 的限定路径策略(处理 `crate`/`self`/`super`/`Self` 前缀)。
+const POLICY: QualifierPolicy = QualifierPolicy::RustPath;
 
 /// 单文件抽取入口。
 pub(crate) fn extract(file: &str, source: &str, tree: &Tree) -> FileFragment {
@@ -28,16 +35,6 @@ pub(crate) fn extract(file: &str, source: &str, tree: &Tree) -> FileFragment {
     walker.visit_container(tree.root_node(), &format!("file:{file}"));
     walker.scan_bodies();
     walker.finish()
-}
-
-/// 本文件声明的一个符号(用于同文件解析)。
-struct Item {
-    /// 展示名(短名)。
-    name: String,
-    /// 稳定 ID。
-    id: NodeId,
-    /// 节点种类。
-    kind: NodeKind,
 }
 
 /// 待扫描的函数体:条目处理完、符号表齐了再解析调用。
@@ -56,22 +53,10 @@ struct Walker<'a, 'tree> {
     file: &'a str,
     /// 源文本。
     source: &'a str,
-    /// 产出节点。
-    nodes: Vec<Node>,
-    /// 产出边。
-    edges: Vec<Edge>,
-    /// 待解析引用。
-    unresolved: Vec<UnresolvedRef>,
-    /// 本文件符号表。
-    items: Vec<Item>,
-    /// 本文件已产出的节点 ID(同文件解析用)。
-    known: HashSet<NodeId>,
-    /// 本文件定义的类型名 → 节点 ID。
-    types: HashMap<String, Vec<NodeId>>,
+    /// 图谱纪律层(节点/边/引用/符号表)。
+    builder: FragmentBuilder<'a>,
     /// 待扫描函数体。
     bodies: Vec<Body<'tree>>,
-    /// 当前作用域(模块 + impl 类型)。
-    scope: Vec<String>,
     /// 是否处在类型作用域内(impl/trait 体)。
     in_type_scope: bool,
 }
@@ -81,25 +66,15 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         Self {
             file,
             source,
-            nodes: Vec::new(),
-            edges: Vec::new(),
-            unresolved: Vec::new(),
-            items: Vec::new(),
-            known: HashSet::new(),
-            types: HashMap::new(),
+            builder: FragmentBuilder::new(file, "rust"),
             bodies: Vec::new(),
-            scope: Vec::new(),
             in_type_scope: false,
         }
     }
 
     /// 收尾:交出分片。
     fn finish(self) -> FileFragment {
-        FileFragment {
-            nodes: self.nodes,
-            edges: self.edges,
-            unresolved: self.unresolved,
-        }
+        self.builder.finish()
     }
 
     // ---- 阶段 1:预扫描类型声明 ------------------------------------------------
@@ -119,7 +94,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
                     }
                 }
                 "struct_item" | "enum_item" | "trait_item" | "type_item" => {
-                    self.record_type(child, scope)
+                    self.record_type(child, scope);
                 }
                 _ => {}
             }
@@ -130,8 +105,8 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         let Some(name) = self.name_of(node) else {
             return;
         };
-        let id = make_id(self.file, scope, &name);
-        self.types.entry(name).or_default().push(id);
+        let id = make_symbol_id(self.file, scope, &name);
+        self.builder.prescan_type(&name, &id);
     }
 
     // ---- 阶段 2:收集条目 ------------------------------------------------------
@@ -163,15 +138,18 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         let Some(name) = self.name_of(node) else {
             return;
         };
-        let id = make_id(self.file, &self.scope, &name);
+        let id = make_symbol_id(self.file, self.builder.scope(), &name);
         let kind = if self.in_type_scope {
             NodeKind::Method
         } else {
             NodeKind::Function
         };
         let line = line_of(node);
-        self.push_symbol(node, &id, &name, kind, signature_text(node, self.source));
-        self.push_edge(parent.clone(), id.clone(), Relation::Contains, line);
+        let signature = signature_of(node, None, self.source, None);
+        self.builder
+            .push_symbol(id.clone(), &name, kind, line, end_line_of(node), signature);
+        self.builder
+            .push_edge(parent.clone(), id.clone(), Relation::Contains, line);
 
         if let Some(parameters) = node.child_by_field_name("parameters") {
             self.add_type_refs(&id, parameters);
@@ -183,7 +161,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
             self.bodies.push(Body {
                 node,
                 owner: id,
-                scope: self.scope.clone(),
+                scope: self.builder.scope().to_vec(),
             });
         }
     }
@@ -192,13 +170,15 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         let Some(name) = self.name_of(node) else {
             return;
         };
-        let id = make_id(self.file, &self.scope, &name);
+        let id = make_symbol_id(self.file, self.builder.scope(), &name);
         let line = line_of(node);
         let signature = node
             .child_by_field_name("type")
-            .and_then(|type_node| text_of(type_node, self.source));
-        self.push_symbol(node, &id, &name, kind, signature);
-        self.push_edge(parent.clone(), id.clone(), Relation::Contains, line);
+            .and_then(|type_node| text_opt(type_node, self.source));
+        self.builder
+            .push_symbol(id.clone(), &name, kind, line, end_line_of(node), signature);
+        self.builder
+            .push_edge(parent.clone(), id.clone(), Relation::Contains, line);
 
         match kind {
             NodeKind::Struct | NodeKind::Enum => {
@@ -219,10 +199,18 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         let Some(name) = self.name_of(node) else {
             return;
         };
-        let id = make_id(self.file, &self.scope, &name);
+        let id = make_symbol_id(self.file, self.builder.scope(), &name);
         let line = line_of(node);
-        self.push_symbol(node, &id, &name, NodeKind::Trait, None);
-        self.push_edge(parent.clone(), id.clone(), Relation::Contains, line);
+        self.builder.push_symbol(
+            id.clone(),
+            &name,
+            NodeKind::Trait,
+            line,
+            end_line_of(node),
+            None,
+        );
+        self.builder
+            .push_edge(parent.clone(), id.clone(), Relation::Contains, line);
 
         if let Some(bounds) = node.child_by_field_name("bounds") {
             for supertrait in named_children(bounds) {
@@ -233,14 +221,14 @@ impl<'a, 'tree> Walker<'a, 'tree> {
             }
         }
 
-        let scope_len = self.scope.len();
+        let scope_len = self.builder.scope_len();
         let was_in_type = self.in_type_scope;
-        self.scope.push(name);
+        self.builder.push_scope(name);
         self.in_type_scope = true;
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_container(body, &id);
         }
-        self.scope.truncate(scope_len);
+        self.builder.truncate_scope(scope_len);
         self.in_type_scope = was_in_type;
     }
 
@@ -255,7 +243,9 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         // impl 起始行上是泛型参数,审计(和读者)在那里找不到 trait 名。
         let trait_line = trait_node.map_or(line, line_of);
 
-        let defined_here = self_type.as_ref().and_then(|name| self.unique_type(name));
+        let defined_here = self_type
+            .as_ref()
+            .and_then(|name| self.builder.unique_type(name));
         if let (Some(type_id), Some(trait_name)) = (defined_here.clone(), trait_name.as_ref()) {
             self.push_reference(&type_id, Relation::Implements, trait_name, "", trait_line);
         }
@@ -264,14 +254,14 @@ impl<'a, 'tree> Walker<'a, 'tree> {
             return;
         };
         let container = defined_here.unwrap_or_else(|| parent.clone());
-        let scope_len = self.scope.len();
+        let scope_len = self.builder.scope_len();
         let was_in_type = self.in_type_scope;
-        self.scope.push(self_type);
+        self.builder.push_scope(self_type);
         self.in_type_scope = true;
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_container(body, &container);
         }
-        self.scope.truncate(scope_len);
+        self.builder.truncate_scope(scope_len);
         self.in_type_scope = was_in_type;
     }
 
@@ -283,17 +273,25 @@ impl<'a, 'tree> Walker<'a, 'tree> {
             // `mod foo;`:内容在别的文件里,只留文件级依赖,不建空模块节点。
             let line = line_of(node);
             for target in mod_files(self.file, &name) {
-                self.push_file_import(&target, line);
+                self.builder.push_file_import(&target, line);
             }
             return;
         };
-        let id = make_id(self.file, &self.scope, &name);
+        let id = make_symbol_id(self.file, self.builder.scope(), &name);
         let line = line_of(node);
-        self.push_symbol(node, &id, &name, NodeKind::Module, None);
-        self.push_edge(parent.clone(), id.clone(), Relation::Contains, line);
-        self.scope.push(name);
+        self.builder.push_symbol(
+            id.clone(),
+            &name,
+            NodeKind::Module,
+            line,
+            end_line_of(node),
+            None,
+        );
+        self.builder
+            .push_edge(parent.clone(), id.clone(), Relation::Contains, line);
+        self.builder.push_scope(name);
         self.visit_container(body, &id);
-        self.scope.pop();
+        self.builder.pop_scope();
     }
 
     fn visit_use(&mut self, node: TsNode<'tree>) {
@@ -316,7 +314,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
                 continue;
             }
             for target in module_files(self.file, &segments, !wildcard) {
-                self.push_file_import(&target, line);
+                self.builder.push_file_import(&target, line);
             }
         }
     }
@@ -387,7 +385,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
     fn scan_bodies(&mut self) {
         let bodies = std::mem::take(&mut self.bodies);
         for body in bodies {
-            let mut locals = Locals::default();
+            let mut locals = LocalBindings::new();
             if let Some(parameters) = body.node.child_by_field_name("parameters") {
                 collect_locals(parameters, self.source, &mut locals);
             }
@@ -401,7 +399,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         node: TsNode<'tree>,
         owner: &NodeId,
         scope: &[String],
-        locals: &Locals,
+        locals: &LocalBindings,
     ) {
         for child in named_children(node) {
             if is_item_kind(child.kind()) {
@@ -419,7 +417,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         call: TsNode<'tree>,
         owner: &NodeId,
         scope: &[String],
-        locals: &Locals,
+        locals: &LocalBindings,
     ) {
         let Some(function) = call.child_by_field_name("function") else {
             return;
@@ -427,7 +425,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         // 行号指向"被调用的名字",不是整条链的起点——agent 要跳的就是那一行。
         let (name, qualifier, method, line, receiver_type) = match function.kind() {
             "identifier" => (
-                text_of(function, self.source).unwrap_or_default(),
+                text_opt(function, self.source).unwrap_or_default(),
                 String::new(),
                 false,
                 line_of(function),
@@ -448,7 +446,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
                     .child_by_field_name("value")
                     .and_then(|value| self.receiver_type(value, scope, locals));
                 (
-                    text_of(field, self.source).unwrap_or_default(),
+                    text_opt(field, self.source).unwrap_or_default(),
                     String::new(),
                     true,
                     line_of(field),
@@ -461,7 +459,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
                 };
                 match inner.kind() {
                     "identifier" => (
-                        text_of(inner, self.source).unwrap_or_default(),
+                        text_opt(inner, self.source).unwrap_or_default(),
                         String::new(),
                         false,
                         line_of(inner),
@@ -482,34 +480,22 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         if name.is_empty() || name == "Self" {
             return;
         }
-        // 局部变量/参数的调用是闭包或函数指针,名字撞上同名函数也不是同一条边。
-        if !method && locals.names.contains(&name) {
-            return;
-        }
         if method {
             // 方法调用只在 receiver 类型确定时解析:`self.x()` 或显式类型标注的变量。
             // 名字对上了不等于同一个实体(`.fmt(f)` 可能是 `Display for &str`),不猜。
             let Some(receiver_type) = receiver_type else {
                 return;
             };
-            let target = make_id(self.file, std::slice::from_ref(&receiver_type), &name);
-            if self.known.contains(&target) {
-                self.push_edge(owner.clone(), target, Relation::Calls, line);
+            let target = make_symbol_id(self.file, std::slice::from_ref(&receiver_type), &name);
+            if self.builder.contains_node(&target) {
+                self.builder
+                    .push_edge(owner.clone(), target, Relation::Calls, line);
             }
             return;
         }
-        if let Some(target) = self.resolve_call(&name, &qualifier, scope) {
-            self.push_edge(owner.clone(), target, Relation::Calls, line);
-            return;
-        }
-        self.unresolved.push(UnresolvedRef {
-            src: owner.clone(),
-            relation: Relation::Calls,
-            name,
-            qualifier,
-            file: self.file.to_string(),
-            line,
-        });
+        // 局部变量/参数的调用是闭包或函数指针,名字撞上同名函数也不是同一条边。
+        self.builder
+            .emit_call(owner, scope, locals, true, &name, &qualifier, line, POLICY);
     }
 
     /// receiver 的静态类型:`self` → 当前 impl/trait 类型;标识符 → 显式类型标注。
@@ -517,11 +503,13 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         &self,
         value: TsNode<'tree>,
         scope: &[String],
-        locals: &Locals,
+        locals: &LocalBindings,
     ) -> Option<String> {
         match value.kind() {
             "self" => scope.last().cloned(),
-            "identifier" => locals.types.get(&text_of(value, self.source)?).cloned(),
+            "identifier" => locals
+                .type_of(&text_opt(value, self.source)?)
+                .map(str::to_string),
             // `&x` / `&mut x`
             "reference_expression" => value
                 .child_by_field_name("value")
@@ -532,85 +520,6 @@ impl<'a, 'tree> Walker<'a, 'tree> {
                 .and_then(|inner| self.receiver_type(inner, scope, locals)),
             _ => None,
         }
-    }
-
-    /// 同文件解析调用目标:词法作用域 → 限定路径 → 本文件唯一同名。
-    fn resolve_call(&self, name: &str, qualifier: &str, scope: &[String]) -> Option<NodeId> {
-        if qualifier.is_empty() {
-            for depth in (0..=scope.len()).rev() {
-                let id = make_id(self.file, &scope[..depth], name);
-                if self.known.contains(&id) {
-                    return Some(id);
-                }
-            }
-            let matches: Vec<&Item> = self
-                .items
-                .iter()
-                .filter(|item| {
-                    item.name == name && matches!(item.kind, NodeKind::Function | NodeKind::Method)
-                })
-                .collect();
-            return match matches.len() {
-                1 => Some(matches[0].id.clone()),
-                _ => None,
-            };
-        }
-
-        let mut base: Vec<String> = scope.to_vec();
-        // 只有带 `crate`/`self`/`super`/`Self` 前缀时,"路径为空"才有意义;
-        // 普通类型限定(`Cell::new`)退到 depth 0 会变成"当前作用域 + 名字",
-        // 把 `Cell::new()` 错连成外层的 `App::new`。
-        let mut path_prefixed = false;
-        let mut segments: Vec<String> = qualifier
-            .split("::")
-            .map(str::trim)
-            .filter(|segment| !segment.is_empty())
-            .map(str::to_string)
-            .collect();
-        while let Some(first) = segments.first().cloned() {
-            match first.as_str() {
-                "crate" => {
-                    segments.remove(0);
-                    base.clear();
-                    path_prefixed = true;
-                }
-                "self" => {
-                    segments.remove(0);
-                    path_prefixed = true;
-                }
-                "super" => {
-                    segments.remove(0);
-                    base.pop();
-                    path_prefixed = true;
-                }
-                "Self" => {
-                    path_prefixed = true;
-                    segments.remove(0);
-                    if let Some(owner) = scope.last() {
-                        base = scope[..scope.len() - 1].to_vec();
-                        segments.insert(0, owner.clone());
-                    }
-                }
-                _ => break,
-            }
-        }
-
-        let shallowest = usize::from(!path_prefixed);
-        for depth in (shallowest..=segments.len()).rev() {
-            let mut full = base.clone();
-            full.extend(segments[..depth].iter().cloned());
-            let id = make_id(self.file, &full, name);
-            if self.known.contains(&id) {
-                return Some(id);
-            }
-        }
-        if let Some(last) = segments.last() {
-            let id = make_id(self.file, std::slice::from_ref(last), name);
-            if self.known.contains(&id) {
-                return Some(id);
-            }
-        }
-        None
     }
 
     // ---- 引用与边 -------------------------------------------------------------
@@ -665,7 +574,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         }
     }
 
-    /// 一条引用:同文件唯一就落 `EXTRACTED` 边,否则留给链接阶段。
+    /// 一条类型引用:同文件唯一就落 `EXTRACTED` 边,内建名只在本地定义时才算。
     fn push_reference(
         &mut self,
         owner: &NodeId,
@@ -674,115 +583,18 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         qualifier: &str,
         line: u32,
     ) {
-        let name = name.trim();
-        if name.is_empty() || name == "Self" {
-            return;
-        }
-        let builtin = is_builtin_type(name);
-        if builtin && !self.types.contains_key(name) {
-            return;
-        }
-        if let Some(target) = self.resolve_type(name, qualifier) {
-            if target != *owner {
-                self.push_edge(owner.clone(), target, relation, line);
-            }
-            return;
-        }
-        self.unresolved.push(UnresolvedRef {
-            src: owner.clone(),
+        self.builder.emit_type_relation(
+            owner,
+            name,
+            qualifier,
             relation,
-            name: name.to_string(),
-            qualifier: qualifier.to_string(),
-            file: self.file.to_string(),
             line,
-        });
-    }
-
-    /// 同文件类型解析:唯一 → 命中;带限定路径时按作用域尾段收窄。
-    fn resolve_type(&self, name: &str, qualifier: &str) -> Option<NodeId> {
-        let candidates = self.types.get(name)?;
-        if candidates.len() == 1 {
-            return Some(candidates[0].clone());
-        }
-        let mut segments: Vec<&str> = qualifier
-            .split("::")
-            .map(str::trim)
-            .filter(|segment| !matches!(*segment, "" | "crate" | "self" | "super" | "Self"))
-            .collect();
-        let last = segments.pop()?;
-        let narrowed: Vec<&NodeId> = candidates
-            .iter()
-            .filter(|id| {
-                id.rsplit("::")
-                    .nth(1)
-                    .is_some_and(|scope| scope.rsplit("::").next() == Some(last))
-            })
-            .collect();
-        match narrowed.len() {
-            1 => Some(narrowed[0].clone()),
-            _ => None,
-        }
-    }
-
-    /// 本文件唯一定义的同名类型。
-    fn unique_type(&self, name: &str) -> Option<NodeId> {
-        match self.types.get(name)?.as_slice() {
-            [only] => Some(only.clone()),
-            _ => None,
-        }
+            is_builtin_type(name),
+            POLICY,
+        );
     }
 
     // ---- 小工具 ---------------------------------------------------------------
-
-    fn push_symbol(
-        &mut self,
-        node: TsNode<'tree>,
-        id: &str,
-        name: &str,
-        kind: NodeKind,
-        signature: Option<String>,
-    ) {
-        let line = line_of(node);
-        let end_line = node.end_position().row as u32 + 1;
-        self.nodes.push(Node {
-            id: id.to_string(),
-            label: name.to_string(),
-            kind,
-            file: self.file.to_string(),
-            line,
-            end_line: end_line.max(line),
-            signature,
-            language: Some("rust".into()),
-        });
-        self.known.insert(id.to_string());
-        self.items.push(Item {
-            name: name.to_string(),
-            id: id.to_string(),
-            kind,
-        });
-    }
-
-    fn push_edge(&mut self, src: NodeId, dst: NodeId, relation: Relation, line: u32) {
-        self.edges.push(Edge {
-            src,
-            dst,
-            relation,
-            confidence: Confidence::Extracted,
-            file: Some(self.file.to_string()),
-            line,
-        });
-    }
-
-    fn push_file_import(&mut self, target: &str, line: u32) {
-        self.edges.push(Edge {
-            src: format!("file:{}", self.file),
-            dst: format!("file:{target}"),
-            relation: Relation::Imports,
-            confidence: Confidence::Extracted,
-            file: Some(self.file.to_string()),
-            line,
-        });
-    }
 
     fn name_of(&self, node: TsNode<'tree>) -> Option<String> {
         node.child_by_field_name("name")
@@ -790,12 +602,12 @@ impl<'a, 'tree> Walker<'a, 'tree> {
                 node.named_child(0)
                     .filter(|child| child.kind() == "identifier")
             })
-            .and_then(|name| text_of(name, self.source))
+            .and_then(|name| text_opt(name, self.source))
     }
 
     /// 路径节点的限定部分与名字。
     fn path_parts(&self, node: TsNode<'tree>) -> Option<(String, String)> {
-        let text = text_of(node, self.source)?;
+        let text = text_opt(node, self.source)?;
         let text = text.split_whitespace().collect::<String>();
         Some(match text.rsplit_once("::") {
             Some((qualifier, name)) => (qualifier.to_string(), name.to_string()),
@@ -803,57 +615,33 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         })
     }
 
+    /// `a::b::c` → 限定 `a::b`、名字 `c`。
     fn split_path(&self, node: TsNode<'tree>) -> (String, String) {
         self.path_parts(node).unwrap_or_default()
     }
 }
 
-/// 由文件、作用域、名字拼稳定 ID。
-fn make_id(file: &str, scope: &[String], name: &str) -> NodeId {
-    if scope.is_empty() {
-        format!("{file}::{name}")
-    } else {
-        format!("{file}::{scope}::{name}", scope = scope.join("::"))
-    }
-}
-
-/// 是否是"条目级"语法种类(函数体扫描不进去)。
+/// 是否是条目节点(扫描函数体时跳过,避免把嵌套函数算进调用方)。
 fn is_item_kind(kind: &str) -> bool {
     matches!(
         kind,
         "function_item"
-            | "function_signature_item"
+            | "impl_item"
+            | "trait_item"
+            | "mod_item"
             | "struct_item"
             | "enum_item"
-            | "trait_item"
-            | "impl_item"
-            | "mod_item"
             | "type_item"
             | "const_item"
             | "static_item"
             | "macro_definition"
+            | "function_signature_item"
     )
 }
 
-fn named_children<'tree>(node: TsNode<'tree>) -> Vec<TsNode<'tree>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor).collect()
-}
-
-fn line_of(node: TsNode<'_>) -> u32 {
-    node.start_position().row as u32 + 1
-}
-
-fn text_of(node: TsNode<'_>, source: &str) -> Option<String> {
-    node.utf8_text(source.as_bytes())
-        .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
-}
-
-/// 路径节点的段(用于 `use` 展开)。
+/// 路径节点的各段(`a::b::c` → `[a, b, c]`)。
 fn path_segments(node: TsNode<'_>, source: &str) -> Vec<String> {
-    text_of(node, source)
+    text_opt(node, source)
         .map(|text| {
             text.split("::")
                 .map(str::trim)
@@ -864,31 +652,22 @@ fn path_segments(node: TsNode<'_>, source: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 函数体内的局部信息:名字(过滤闭包调用)与显式类型标注(解析方法调用)。
-#[derive(Debug, Default)]
-struct Locals {
-    /// 局部变量/参数名。
-    names: HashSet<String>,
-    /// 显式类型标注:变量名 → 类型名(`graph: &Graph`、`let s: Store`）。
-    types: HashMap<String, String>,
-}
-
 /// 收集参数:名字 + 类型标注。
-fn collect_locals(node: TsNode<'_>, source: &str, out: &mut Locals) {
+fn collect_locals(node: TsNode<'_>, source: &str, out: &mut LocalBindings) {
     for child in named_children(node) {
         match child.kind() {
             "parameter" => {
                 if let Some(pattern) = child.child_by_field_name("pattern") {
-                    collect_pattern_names(pattern, source, &mut out.names);
+                    collect_pattern_names(pattern, source, out);
                     if pattern.kind() == "identifier"
                         && let (Some(name), Some(type_name)) = (
-                            text_of(pattern, source),
+                            text_opt(pattern, source),
                             child
                                 .child_by_field_name("type")
                                 .and_then(|type_node| type_name(type_node, source)),
                         )
                     {
-                        out.types.insert(name, type_name);
+                        out.note(&name, Some(type_name));
                     }
                 }
             }
@@ -899,7 +678,7 @@ fn collect_locals(node: TsNode<'_>, source: &str, out: &mut Locals) {
 }
 
 /// 收集 `let` 绑定:名字 + 显式类型标注。
-fn collect_let_locals(node: TsNode<'_>, source: &str, out: &mut Locals) {
+fn collect_let_locals(node: TsNode<'_>, source: &str, out: &mut LocalBindings) {
     for child in named_children(node) {
         if is_item_kind(child.kind()) {
             continue;
@@ -907,16 +686,16 @@ fn collect_let_locals(node: TsNode<'_>, source: &str, out: &mut Locals) {
         if child.kind() == "let_declaration"
             && let Some(pattern) = child.child_by_field_name("pattern")
         {
-            collect_pattern_names(pattern, source, &mut out.names);
+            collect_pattern_names(pattern, source, out);
             if pattern.kind() == "identifier"
                 && let (Some(name), Some(type_name)) = (
-                    text_of(pattern, source),
+                    text_opt(pattern, source),
                     child
                         .child_by_field_name("type")
                         .and_then(|type_node| type_name(type_node, source)),
                 )
             {
-                out.types.insert(name, type_name);
+                out.note(&name, Some(type_name));
             }
         }
         collect_let_locals(child, source, out);
@@ -924,11 +703,11 @@ fn collect_let_locals(node: TsNode<'_>, source: &str, out: &mut Locals) {
 }
 
 /// 收集模式里的标识符(参数、`let` 绑定)。
-fn collect_pattern_names(node: TsNode<'_>, source: &str, out: &mut HashSet<String>) {
+fn collect_pattern_names(node: TsNode<'_>, source: &str, out: &mut LocalBindings) {
     if node.kind() == "identifier"
-        && let Some(name) = text_of(node, source)
+        && let Some(name) = text_opt(node, source)
     {
-        out.insert(name);
+        out.note(&name, None);
         return;
     }
     for child in named_children(node) {

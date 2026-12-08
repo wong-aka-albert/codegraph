@@ -45,6 +45,10 @@ pub use extract::{
     event_label_from_id, event_topic_from_id, http_endpoint_id, mcp_endpoint_id, merge_fragment,
     normalize_http_method, rpc_endpoint_id, table_id, table_label_from_id,
 };
+pub use extract::{
+    DeclaredItem, FragmentBuilder, LocalBindings, QualifierPolicy, dir_of, make_symbol_id,
+    strip_quotes,
+};
 pub use graph::{Confidence, Edge, Graph, GraphStats, Node, NodeId, NodeKind, Relation};
 #[cfg(feature = "fs")]
 pub use index::{

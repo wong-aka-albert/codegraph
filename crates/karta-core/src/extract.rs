@@ -19,6 +19,13 @@
 //!
 //! 具体语言解析器在独立的 provider crate 里实现,核心不绑定语法。
 
+mod builder;
+
+pub use builder::{
+    DeclaredItem, FragmentBuilder, LocalBindings, QualifierPolicy, dir_of, make_symbol_id,
+    strip_quotes,
+};
+
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};

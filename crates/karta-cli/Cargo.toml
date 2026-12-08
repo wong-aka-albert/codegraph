@@ -10,13 +10,28 @@ license.workspace = true
 name = "karta"
 path = "src/main.rs"
 
+# 语言 provider 默认全开;嵌入端可用 `--no-default-features --features lang-rust`
+# 只带上需要的解析器,把二进制与 grammar 一起裁掉。
+[features]
+default = ["lang-rust", "lang-js", "lang-python", "lang-go", "lang-java", "lang-cpp"]
+lang-rust = ["dep:karta-rust"]
+lang-js = ["dep:karta-js"]
+lang-python = ["dep:karta-python"]
+lang-go = ["dep:karta-go"]
+lang-java = ["dep:karta-java"]
+lang-cpp = ["dep:karta-cpp"]
+
 [dependencies]
 karta-core = { path = "../karta-core" }
 karta-artifacts = { path = "../karta-artifacts" }
 karta-mcp = { path = "../karta-mcp" }
-karta-rust = { path = "../karta-rust" }
-karta-langs = { path = "../karta-langs" }
 karta-viz-server = { path = "../karta-viz-server" }
+karta-rust = { path = "../karta-rust", optional = true }
+karta-js = { path = "../karta-js", optional = true }
+karta-python = { path = "../karta-python", optional = true }
+karta-go = { path = "../karta-go", optional = true }
+karta-java = { path = "../karta-java", optional = true }
+karta-cpp = { path = "../karta-cpp", optional = true }
 clap = { workspace = true }
 notify = { workspace = true }
 serde_json = { workspace = true }

@@ -1,0 +1,55 @@
+//! `karta-go`:Go 的 tree-sitter 解析器(独立 provider crate)。
+//!
+//! 本文件包含:
+//! - [`GoExtractor`] —[`Extractor`] 的 Go 实现;
+//! - 测试模块声明。
+//!
+//! 模块划分:
+//! - `walk` —Go 独有的 AST 遍历(包作用域、接收者、字段/嵌入类型、调用分派);
+//! - `paths` —`import` 路径 → 包目录候选(按后缀展开);
+//! - `builtins` —Go 预声明标识符/内建函数过滤表。
+//!
+//! 解析纪律与 ID/作用域/消歧规则由 [`karta_core::FragmentBuilder`] 提供,
+//! 本 crate 只负责 Go 自己的 AST 判断与导入路径策略。
+//!
+//! 抽取范围:
+//! - 节点:`func`/方法(接收者进 ID 作用域)、`type X struct` → `Struct`、
+//!   `type X interface` → `Trait`、其余类型声明 → `TypeAlias`;
+//! - `EXTRACTED` 边:`contains`、同文件 `calls`、结构体字段与嵌入类型的 `has_field`、
+//!   参数/返回值的 `references`、文件级 `imports`(包目录);
+//! - 跨文件目标只记名字([`karta_core::UnresolvedRef`]),由链接阶段落成 `INFERRED` 边;
+//!   多义一律丢弃,receiver 类型不明的选择子直接丢。
+
+#![forbid(unsafe_code)]
+
+mod builtins;
+mod paths;
+mod walk;
+
+#[cfg(test)]
+mod tests;
+
+use karta_core::{Extractor, FileFragment, Language, Result, SourceFile};
+
+/// Go 解析器。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GoExtractor;
+
+impl GoExtractor {
+    /// 新建解析器。
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Extractor for GoExtractor {
+    fn language(&self) -> Language {
+        Language::Go
+    }
+
+    fn extract(&self, file: &SourceFile<'_>) -> Result<FileFragment> {
+        let tree =
+            karta_treesitter::parse(tree_sitter_go::LANGUAGE.into(), file.path, file.source)?;
+        Ok(walk::extract(file.path, file.source, &tree))
+    }
+}

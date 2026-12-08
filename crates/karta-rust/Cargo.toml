@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 karta-core = { path = "../karta-core" }
+karta-treesitter = { path = "../karta-treesitter" }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
 

@@ -6,7 +6,6 @@
 //! - [`mod_files`] —`mod foo;` → 候选子模块文件;
 //! - [`is_builtin_type`] —标准库/prelude 类型过滤表(定义感知的过滤在调用处);
 //! - [`type_name`] —从类型语法节点取展示名;
-//! - [`signature_text`] —函数签名的一行摘要。
 //!
 //! 所有函数都是纯字符串运算:解析器不碰 I/O,"文件是否存在"由索引在合并边时
 //! 丢弃(见 `karta_core::index`)。
@@ -239,19 +238,6 @@ pub(crate) fn type_name(node: tree_sitter::Node<'_>, source: &str) -> Option<Str
 }
 
 /// 函数签名的一行摘要:参数表 + 返回类型,去掉函数体与多余空白。
-pub(crate) fn signature_text(node: tree_sitter::Node<'_>, source: &str) -> Option<String> {
-    let end = node
-        .child_by_field_name("body")
-        .map_or(node.end_byte(), |body| body.start_byte());
-    let raw = source.get(node.start_byte()..end)?;
-    let mut text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    text = text.trim_end_matches('{').trim().to_string();
-    if text.is_empty() {
-        return None;
-    }
-    Some(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

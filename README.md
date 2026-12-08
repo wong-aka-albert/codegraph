@@ -121,10 +121,11 @@ karta install --target all --with-hooks
 
 | 层 | crate | 依赖 |
 |---|---|---|
-| 引擎 | `karta-core` | 无；`--no-default-features` 下零磁盘 I/O |
-| 解析与制品 | `karta-rust`、`karta-langs`、`karta-artifacts` | → `karta-core` |
+| 引擎 | `karta-core`（含 `FragmentBuilder` 纪律层） | 无；`--no-default-features` 下零磁盘 I/O |
+| 语法原语 | `karta-treesitter` | → `karta-core` + `tree-sitter`（不含任何语言 grammar） |
+| 解析与制品 | `karta-rust`、`karta-js`、`karta-python`、`karta-go`、`karta-java`、`karta-cpp`、`karta-artifacts` | → `karta-core`；六门语言彼此零依赖，只共同依赖 `karta-treesitter` |
 | 宿主接入 | `karta-mcp`、`karta-viz-server`、`karta-viz-web` | → `karta-core`（viz-web 只依赖 core，不出 WASM 边界） |
-| 入口 | `karta-cli` | → 以上全部 |
+| 入口 | `karta-cli` | → 以上全部；按 Cargo feature 装配语言 provider |
 | UI | `web`（React + ELK） | 只经 HTTP / WASM 两种 Bridge 取数 |
 
 依赖方向由 `karta.arch.toml` 守着。本仓库自身就是自举用例：`karta index` → `karta verify`
@@ -140,6 +141,7 @@ karta install --target all --with-hooks
 | [docs/large-repo-viz-plan.md](docs/large-repo-viz-plan.md) | 大仓库可视化：逐级钻取、DSM 全量矩阵 |
 | [docs/business-views-phase1-plan.md](docs/business-views-phase1-plan.md)、[phase2](docs/business-views-phase2-plan.md)、[phase3](docs/business-views-phase3-plan.md) | 跨边界业务视图三阶段 |
 | [docs/ui-redesign-plan.md](docs/ui-redesign-plan.md) | 工作台 UI 去噪与单线排障重构 |
+| [docs/lang-extractors-split-plan.md](docs/lang-extractors-split-plan.md) | 语言解析器平权拆分与薄底座（`FragmentBuilder` / `karta-treesitter`） |
 | [docs/agent-guardrails-plan.md](docs/agent-guardrails-plan.md) | MCP 工具面、架构护栏与工程交付 |
 
 ## 许可

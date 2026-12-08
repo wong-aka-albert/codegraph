@@ -2,11 +2,16 @@
 resolver = "3"
 members = [
     "crates/karta-core",
+    "crates/karta-treesitter",
     "crates/karta-artifacts",
     "crates/karta-mcp",
     "crates/karta-cli",
     "crates/karta-rust",
-    "crates/karta-langs",
+    "crates/karta-js",
+    "crates/karta-python",
+    "crates/karta-go",
+    "crates/karta-java",
+    "crates/karta-cpp",
     "crates/karta-viz-web",
     "crates/karta-viz-server",
 ]

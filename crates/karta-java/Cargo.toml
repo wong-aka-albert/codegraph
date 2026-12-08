@@ -1,0 +1,15 @@
+[package]
+name = "karta-java"
+description = "Java tree-sitter extractor for karta"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+karta-core = { path = "../karta-core" }
+karta-treesitter = { path = "../karta-treesitter" }
+tree-sitter-java = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -28,7 +28,6 @@ use karta_core::{
     display_path, impact_many, import_cycles, resolve_target, search,
 };
 use karta_mcp::{GraphService, McpServer, Toolset};
-use karta_rust::RustExtractor;
 use karta_viz_server::Bridge;
 
 mod arch_cmd;
@@ -569,13 +568,24 @@ fn index(
     Ok(())
 }
 
-/// 宿主注册解析器的地方:语言 provider 由这里注入 core,核心不认具体语法。
+/// 宿主注册解析器的地方:各语言 provider 按特性注入 core,核心不认具体语法。
 fn registry() -> ExtractorRegistry {
+    #[allow(unused_mut)]
     let mut registry = ExtractorRegistry::new();
-    registry.register(Box::new(RustExtractor::new()));
-    for extractor in karta_langs::extractors() {
+    #[cfg(feature = "lang-rust")]
+    registry.register(Box::new(karta_rust::RustExtractor::new()));
+    #[cfg(feature = "lang-js")]
+    for extractor in karta_js::extractors() {
         registry.register(extractor);
     }
+    #[cfg(feature = "lang-python")]
+    registry.register(Box::new(karta_python::PythonExtractor::new()));
+    #[cfg(feature = "lang-go")]
+    registry.register(Box::new(karta_go::GoExtractor::new()));
+    #[cfg(feature = "lang-java")]
+    registry.register(Box::new(karta_java::JavaExtractor::new()));
+    #[cfg(feature = "lang-cpp")]
+    registry.register(Box::new(karta_cpp::CppExtractor::new()));
     registry
 }
 

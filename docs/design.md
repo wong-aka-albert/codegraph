@@ -75,9 +75,15 @@ AI coding agent 每天都在做三类定位：
                │ Extractor / ArtifactExtractor
 ┌──────────────▼───────────────────┐
 │ providers                        │
-│  karta-rust      (Rust)      │
-│  karta-langs     (JS/TS/Py/…)│
-│  karta-artifacts             │
+│  karta-rust    (Rust)            │
+│  karta-js      (JS/TS)           │
+│  karta-python  (Python)          │
+│  karta-go      (Go)              │
+│  karta-java    (Java)            │
+│  karta-cpp     (C/C++)           │
+│  karta-treesitter                │
+│   薄原语(无 grammar、无遍历流)    │
+│  karta-artifacts                 │
 │   契约与 SQL/ORM 制品(非 AST)     │
 └──────────────────────────────────┘
 ```
@@ -90,9 +96,14 @@ AI coding agent 每天都在做三类定位：
 | `karta-viz-server` | 本地只读 HTTP Bridge、静态资源与安全源码读取 | 写操作、非回环监听、图算法 |
 | `karta-viz-web` | 纯内存图查询/视图的 WASM 绑定 | 磁盘 I/O、文件遍历、系统时钟、`karta-artifacts`/`sqlparser` |
 | `karta-mcp` | JSON-RPC/MCP、工具调度、图服务 | 图算法、源码解析 |
-| `karta-core` | 图模型、索引、查询、存储、抽取接口、跨文件链接、视图投影 | MCP/CLI/异步运行时/宿主类型、任何语法或 SQL 解析库 |
-| `karta-rust` | Rust 解析器（parser provider） | 图算法、落盘、查询、打印 |
-| `karta-langs` | JS/TS/Python/C++/Java/Go 解析器（通用 tree-sitter 引擎 + 语言 spec） | 图算法、落盘、查询、打印 |
+| `karta-core` | 图模型、索引、查询、存储、抽取接口与 `FragmentBuilder` 纪律层、跨文件链接、视图投影 | MCP/CLI/异步运行时/宿主类型、任何语法或 SQL 解析库 |
+| `karta-treesitter` | tree-sitter 薄原语(解析、具名子节点、1 基行号、文本、单行签名) | 任何具体语言 grammar、`Language` 枚举分支、遍历骨架或 `LangSpec` |
+| `karta-rust` | Rust 解析器(parser provider) | 图算法、落盘、查询、打印、其它语言 crate |
+| `karta-js` | JavaScript/TypeScript 解析器 | 图算法、落盘、查询、打印、其它语言 crate |
+| `karta-python` | Python 解析器 | 图算法、落盘、查询、打印、其它语言 crate |
+| `karta-go` | Go 解析器 | 图算法、落盘、查询、打印、其它语言 crate |
+| `karta-java` | Java 解析器 | 图算法、落盘、查询、打印、其它语言 crate |
+| `karta-cpp` | C/C++ 解析器 | 图算法、落盘、查询、打印、其它语言 crate |
 | `karta-artifacts` | 非 AST 制品提取器（HTTP/MCP 契约、`.proto`、白名单 OpenAPI、SQL DDL/ORM/嵌入式 SQL） | 图算法、落盘、查询、打印、文件发现 |
 
 `karta-artifacts` 是**唯一**允许依赖 `sqlparser` 的 crate；`karta-core` 保持零语法解析
@@ -110,25 +121,34 @@ AI coding agent 每天都在做三类定位：
 ```mermaid
 flowchart TB
   n0["karta-cli"]
-  n1["karta-langs"]
-  n2["karta-viz-web"]
-  n3["web"]
-  n4["karta-mcp"]
-  n5["karta-rust"]
-  n6["karta-viz-server"]
-  n7["karta-artifacts"]
-  n8["karta-core"]
-  n9["scripts · 孤立"]
-  n7 -->|×19| n8
-  n0 -->|×2| n4
-  n0 -->|×2| n5
-  n0 -->|×2| n6
-  n1 -->|×6| n8
-  n4 -->|×1| n7
-  n5 -->|×7| n8
-  n6 -->|×3| n8
-  n2 -->|×1| n8
-  n3 -->|×21| n6
+  n1["karta-cpp"]
+  n2["karta-go"]
+  n3["karta-java"]
+  n4["karta-js"]
+  n5["karta-python"]
+  n6["karta-rust"]
+  n7["karta-viz-web"]
+  n8["web"]
+  n9["karta-mcp"]
+  n10["karta-treesitter"]
+  n11["karta-viz-server"]
+  n12["karta-artifacts"]
+  n13["karta-core"]
+  n14["scripts · 孤立"]
+  n12 -->|×19| n13
+  n0 -->|×2| n9
+  n0 -->|×2| n11
+  n1 -->|×46| n10
+  n2 -->|×39| n10
+  n3 -->|×39| n10
+  n4 -->|×52| n10
+  n9 -->|×1| n12
+  n5 -->|×41| n10
+  n6 -->|×41| n10
+  n10 -->|×1| n13
+  n11 -->|×3| n13
+  n7 -->|×1| n13
+  n8 -->|×21| n11
 ```
 <!-- karta:end -->
 
@@ -324,18 +344,34 @@ pub struct UnresolvedRef {
 不做（v1）：trait 动态派发、泛型实例化、宏展开、glob import 多义消解、
 条件编译分支求值。这些都要求“宁可漏，不可错”。
 
-### 6.2.1 其它语言（已实现，见 `karta-langs`）
+### 6.2.1 其它语言（已实现，见各自的平权 crate）
 
-一份遍历引擎 + 每语言一份**声明式 spec**,语言差异只落在数据上:
+每门语言一个独立 provider crate(`karta-js` / `karta-python` / `karta-go` /
+`karta-java` / `karta-cpp`),各自握有自己的 AST 遍历控制流、作用域规则、字段提取与
+导入路径映射;**彼此零依赖**,只向下依赖 `karta-core` 与薄工具层 `karta-treesitter`。
+图谱纪律(§6.2.2)不在语言之间复制,统一收敛在 `karta-core::FragmentBuilder`。
 
-| 语言 | 条目 | 作用域 | 导入→文件 |
+| 语言 | crate | 条目 | 作用域 | 导入→文件 |
 |---|---|---|---|
-| JavaScript | `function_declaration`、`method_definition`、`const f = () => {}`、类字段箭头函数 | `class_declaration` | 相对说明符(省略扩展名/`index.*`) |
-| TypeScript | JS 的全部 + `interface`/`type`/`enum`/`abstract class`/`method_signature` | 类、`namespace` | 同上;`./x.js` 同时尝试 `x.ts`/`x.tsx`(ESM 习惯) |
-| Python | `function_definition`(类内即方法) | `class_definition` | 点分模块:绝对导入从工作区根、`from .`/`..` 按点数退目录;`x.py` 与 `x/__init__.py` |
-| Java | `method_declaration`/`constructor_declaration`(类内即方法)、`class`/`interface`/`enum`/`record` | 类/接口/枚举 | `import a.b.C;` → `a/b/C.java`,并尝试 `src/main/java`、`src/test/java`、`src` 三种源码根;`import a.b.*;` 与 `package a.b;` 落成包节点 |
-| Go | `function_declaration`、`method_declaration`(接收者即作用域) | 包(`package x` 是所有符号的作用域) | `import "example.com/mod/pkg/util"` → 按后缀匹配包目录(`mod/pkg/util`、`pkg/util`、`util`),不存在的丢掉 |
-| C/C++ | `function_definition`(含 `void Foo::bar() {}`) | `class`/`struct`/`namespace` | `#include "x.h"` → 同名 `.h` + **同名实现文件**(`.cpp`/`.cc`/`.cxx`) |
+| JavaScript | `karta-js` | `function_declaration`、`method_definition`、`const f = () => {}`、类字段箭头函数 | `class_declaration` | 相对说明符(省略扩展名/`index.*`) |
+| TypeScript | `karta-js` | JS 的全部 + `interface`/`type`/`enum`/`abstract class`/`method_signature` | 类、`namespace` | 同上;`./x.js` 同时尝试 `x.ts`/`x.tsx`(ESM 习惯) |
+| Python | `karta-python` | `function_definition`(类内即方法) | `class_definition` | 点分模块:绝对导入从工作区根、`from .`/`..` 按点数退目录;`x.py` 与 `x/__init__.py` |
+| Java | `karta-java` | `method_declaration`/`constructor_declaration`(类内即方法)、`class`/`interface`/`enum`/`record` | 类/接口/枚举 | `import a.b.C;` → `a/b/C.java`,并尝试 `src/main/java`、`src/test/java`、`src` 三种源码根;`import a.b.*;` 与 `package a.b;` 落成包节点 |
+| Go | `karta-go` | `function_declaration`、`method_declaration`(接收者即作用域) | 包(`package x` 是所有符号的作用域) | `import "example.com/mod/pkg/util"` → 按后缀匹配包目录(`mod/pkg/util`、`pkg/util`、`util`),不存在的丢掉 |
+| C/C++ | `karta-cpp` | `function_definition`(含 `void Foo::bar() {}`) | `class`/`struct`/`namespace` | `#include "x.h"` → 同名 `.h` + **同名实现文件**(`.cpp`/`.cc`/`.cxx`) |
+
+#### 6.2.2 引擎无关纪律层(`karta-core::extract::builder`)
+
+稳定 ID 拼装、作用域栈、本文件符号登记、词法消歧与限定路径收窄、定义感知的内建过滤、
+统一产出 `FileFragment` 全部收敛为 `FragmentBuilder`(见 §6.1)。语言 crate 只调用三个原语:
+
+- `push_symbol` / `push_edge` / `push_file_import` — 登记节点与确定的边;
+- `emit_call` — 调用边或未解析引用(局部变量遮蔽、限定路径至少保留一段);
+- `emit_type_relation` — `references`/`has_field`/`implements`/`inherits`(内建过滤、自引用跳过)。
+
+限定路径有两种策略:`QualifierPolicy::RustPath`(`crate`/`self`/`super`/`Self` 前缀,
+Rust 专用)与 `QualifierPolicy::Standard`(其余五门语言)。这样将来某门语言换成
+Oxc/SCIP 前端时,协议纪律零改动。
 
 共同纪律(与 Rust 相同):
 
@@ -1296,7 +1332,7 @@ max_file_bytes = 1048576
 - **单测**：图模型、查询排序、解析歧义、增量、并发、存储往返、审计；EntryFlow 验证顺序、环回、
   复用、工具停展与预算，DomainModel 验证字段、作用域、角色、降噪和旧图降级，Contracts 验证协议/健康态/
   过滤/预算与占位节点语义，DataModel 验证四种所有权状态、双风险共存、ERD 切片与预算，综合夹具比较九视图 JSON；
-- **解析器夹具**：`karta-rust/src/tests.rs` 与 `karta-langs/src/tests.rs`，
+- **解析器夹具**：`karta-rust/src/tests.rs` 与 `karta-{js,python,go,java,cpp}/src/tests.rs`，
   逐条断言节点 ID / 边 / 未解析引用；
 - **制品提取夹具（已实现）**：`karta-artifacts/src/tests.rs` 覆盖 Axum/Actix/显式 match 分支、
   Express/Fastify、FastAPI/Flask、Gin、Spring、fetch/axios/reqwest、MCP 注册+分发器交集、
@@ -1305,8 +1341,9 @@ max_file_bytes = 1048576
   `tests/self_bootstrap.rs` 对**真实** `web/src/api/client.ts` 与 `karta-viz-server/src/api.rs`
   断言 16 个 `/api/...` 端点的 `calls_endpoint`+`handled_by` 全联通，并对真实 `tools.rs`
   断言 16 个 MCP 工具端点；
-- **端到端平台**：`karta-rust/tests/cross_file.rs`、`karta-langs/tests/cross_file.rs`
-  在真实目录树上跑 index + link，含"增量结果 = 全量结果"；
+- **端到端平台**：`karta-{rust,js,python,go,java,cpp}/tests/cross_file.rs`
+  在真实目录树上跑 index + link，含"增量结果 = 全量结果"；`karta-cli/tests/multi_lang_e2e.rs`
+  用混合多语言工作区验证 coverage 覆盖每门语言、且同名符号不跨语言误连；
 - **差分（已实现）**：`karta-rust/tests/differential.rs`
   1. 定义覆盖：语法树里每个条目都必须有节点（名字 + 行号一致）；
   2. 调用完整性：语法树里每个自由函数调用都必须落成 `calls` 边或未解析引用；
@@ -1430,8 +1467,10 @@ max_file_bytes = 1048576
 | `toml` 0.9 | `karta.arch.toml` 解析 | MIT/Apache-2.0；仅核心 `fs` 特性与宿主 crate；**不进** `karta-viz-web` 依赖树 |
 | `tiny_http` 0.12 | 同步只读本地 HTTP Bridge | MIT/Apache-2.0；仅 `karta-viz-server` |
 | `wasm-bindgen` 0.2.120 | `VizEngine` WASM 绑定 | MIT/Apache-2.0；仅 `karta-viz-web` |
-| `tree-sitter` / `tree-sitter-rust` | Rust 语法树 | 仅 `karta-rust` |
-| `tree-sitter-javascript` / `-typescript` / `-python` / `-cpp` / `-java` / `-go` | 其它语言语法树 | 仅 `karta-langs` |
+| `tree-sitter` | 语法树运行期 | `karta-treesitter` 与各语言 crate；**不进** `karta-core` / `karta-viz-web` |
+| `tree-sitter-rust` | Rust 语法树 | 仅 `karta-rust` |
+| `tree-sitter-javascript` / `-typescript` | JS/TS 语法树 | 仅 `karta-js` |
+| `tree-sitter-python` / `-go` / `-java` / `-cpp` | 各语言语法树 | 分别仅 `karta-python` / `karta-go` / `karta-java` / `karta-cpp` |
 | `sqlparser` 0.58.0 | `.sql` DDL/迁移与源码嵌入式 SQL 的 AST 解析 | **Apache-2.0**；`default-features=false` + `features=["std"]`（serde/bigdecimal/visitor/recursive-protection 全关）；**仅** `karta-artifacts` 依赖，`karta-core` 与 `karta-viz-web` 的依赖树里没有它 |
 | `clap` | CLI 参数 | 仅 CLI |
 | `notify` 8 | `karta mcp --watch` 的原生 OS 文件事件（inotify / ReadDirectoryChangesW / FSEvents） | CC0-1.0 或 Artistic-2.0；**仅** `karta-cli` 依赖，`karta-core` / `karta-mcp` / `karta-viz-web` 的依赖树里没有它；不可用时退回轮询，不阻断启动 |

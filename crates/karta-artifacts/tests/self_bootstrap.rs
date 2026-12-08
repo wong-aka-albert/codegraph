@@ -24,7 +24,7 @@ const MCP_TOOLS_RS: &str = include_str!("../../karta-mcp/src/tools.rs");
 fn language_registry() -> ExtractorRegistry {
     let mut registry = ExtractorRegistry::new();
     registry.register(Box::new(karta_rust::RustExtractor::new()));
-    for extractor in karta_langs::extractors() {
+    for extractor in karta_js::extractors() {
         registry.register(extractor);
     }
     registry
