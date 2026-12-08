@@ -301,8 +301,11 @@
 .reflexion-metrics .divergent { color: var(--sem-risk); }
 .misplaced-badge {
   padding: 1px 5px; border: 1px solid var(--sem-risk); border-radius: 4px;
-  color: var(--sem-risk); font-size: 10px; font-weight: 600;
+  background: none; color: var(--sem-risk); font-size: 10px; font-weight: 600;
+  cursor: pointer; font-family: inherit; line-height: inherit;
 }
+.misplaced-badge:hover { background: var(--bg-hover); }
+.misplaced-badge:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
 .cohesion-bar { height: 4px; border-radius: 2px; background: var(--bg-hover); overflow: hidden; }
 .cohesion-bar > span { display: block; height: 100%; background: var(--sem-fn); }
 .reflexion-files { list-style: none; margin: 2px 0 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }

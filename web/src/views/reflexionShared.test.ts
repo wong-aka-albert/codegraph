@@ -18,6 +18,7 @@ import {
   reflexionEdgeTitle,
   reflexionModuleVerdict,
   divergentClass,
+  misplacedDetail,
 } from "./reflexionShared";
 
 function cluster(overrides: Partial<ClusterNode> = {}): ClusterNode {
@@ -126,6 +127,46 @@ describe("域聚类与逻辑反射的展示口径", () => {
     expect(divergentClass(0)).toBe("divergent is-zero");
     expect(divergentClass(3)).toBe("divergent");
     expect(divergentClass(-1)).toBe("divergent is-zero");
+  });
+
+  it("错位明细把「⚠ N 错位」摊成可点的文件行", () => {
+    const clean = cluster({ misplaced_count: 0, misplaced_files: [] });
+    expect(misplacedDetail(clean)).toBeNull();
+    expect(inspectorFromCluster(clean).details).toBeUndefined();
+
+    const detail = misplacedDetail(cluster({
+      misplaced_count: 3,
+      misplaced_files: [
+        {
+          file: "web/src/views/arch/ArchCanvas.tsx",
+          group: "web",
+          dominant_group: "web/src/views",
+          to_cluster_weight: 6.5,
+          to_group_weight: 0.5,
+          evidence: [
+            {
+              src: "web/src/state/recipe.ts::write",
+              dst: "web/src/views/arch/ArchCanvas.tsx::draw",
+              relation: "calls",
+              confidence: "EXTRACTED",
+              file: "web/src/state/recipe.ts",
+              line: 42,
+            },
+          ],
+        },
+      ],
+    }));
+    expect(detail?.title).toBe("错位候选 · 3");
+    expect(detail?.items).toHaveLength(1);
+    expect(detail?.items[0]).toEqual({
+      label: "web/src/views/arch/ArchCanvas.tsx",
+      note: "归 web · 域内 6.5 / 组内 0.5",
+      file: "web/src/state/recipe.ts",
+      line: 42,
+    });
+    expect(detail?.hint).toContain("另有 2 条未列出");
+    expect(inspectorFromCluster(cluster({ misplaced_count: 1, misplaced_files: [] })).details)
+      .toHaveLength(1);
   });
 
   it("模块节点 ID 与聚类 ID 不冲突", () => {

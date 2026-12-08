@@ -74,7 +74,12 @@ import {
 } from "./reflexionShared";
 
 type ClusterCardNode = Node<
-  { cluster: ClusterNode; onFile(file: string): void } & Record<string, unknown>,
+  {
+    cluster: ClusterNode;
+    onFile(file: string): void;
+    /** 点「⚠ N 错位」时把明细摊开在右侧检视器。 */
+    onInspect(): void;
+  } & Record<string, unknown>,
   "clusterCard"
 >;
 type ModuleCardNode = Node<
@@ -104,7 +109,15 @@ function ClusterCard({ data, selected }: NodeProps<ClusterCardNode>) {
         <span title="内部权重 / (内部 + 跨域) 权重">内聚 {cohesionPercent(cluster)}</span>
         <span title="跨域依赖边数">耦合 {cluster.coupling}</span>
         {misplaced && (
-          <span className="misplaced-badge" title="耦合强于自身物理分组，见右侧检视器">{misplaced}</span>
+          <button
+            type="button"
+            className="misplaced-badge nodrag"
+            title={`看 ${cluster.misplaced_count} 个错位文件：与这个域的耦合强于自身物理目录`}
+            onClick={(event) => {
+              event.stopPropagation();
+              data.onInspect();
+            }}
+          >{misplaced}</button>
         )}
         {!misplaced && heterogeneous && (
           <span className="heterogeneous-badge" title="占优物理分组不足 60%，横跨多个 crate；不做错位诊断">
@@ -336,6 +349,7 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
           data: {
             cluster: clusterNode,
             onFile: (file: string) => onNode(inspectorFromClusterFile(file)),
+            onInspect: () => onNode(inspectorFromCluster(clusterNode)),
           },
         });
       }

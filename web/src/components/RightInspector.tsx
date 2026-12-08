@@ -441,11 +441,36 @@ export function RightInspector({
           )}
           {selectedNode && !canContext && (
             <div className="context-filter-hint">
-              这是模块/目录分组节点，没有符号级引用；跨组依赖请点画布上的聚合边查看明细。
+              {selectedNode.kind === "domain"
+                ? "这是业务域分组节点，没有符号级引用；跨域依赖请点画布上的聚合边查看明细。"
+                : "这是模块/目录分组节点，没有符号级引用；跨组依赖请点画布上的聚合边查看明细。"}
             </div>
           )}
         </div>
       )}
+      {selectedNode?.details?.map((section) => (
+        <div className="inspector-details" key={section.title}>
+          <div className="section-title tabular">{section.title}</div>
+          {section.hint && <div className="context-filter-hint">{section.hint}</div>}
+          {section.items.length === 0 && <div className="empty-state">没有可列出的明细。</div>}
+          {section.items.map((item) => (
+            <button
+              key={`${item.file ?? ""}:${item.line ?? 0}:${item.label}`}
+              type="button"
+              className="detail-row"
+              disabled={!item.file}
+              title={item.file ? `${item.file}:${item.line ?? 1} · 查看源码` : item.label}
+              onClick={() => {
+                if (!item.file) return;
+                onSource(item.file, item.line ?? 1);
+              }}
+            >
+              <span className="detail-label">{shortPath(item.label, 42)}</span>
+              {item.note && <span className="detail-note tabular">{item.note}</span>}
+            </button>
+          ))}
+        </div>
+      ))}
       {value?.type === "edge" && sourcePreview}
       {value?.type === "edge" && (
         <div className="reference-list">

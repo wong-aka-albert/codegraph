@@ -211,3 +211,19 @@
   color: var(--text-muted); font-size: 12px; line-height: 1; padding: 3px 0; cursor: pointer;
 }
 .outline-expand:hover { border-color: var(--border-subtle); background: var(--bg-hover); color: var(--text-primary); }
+
+/* 检视器明细段（如业务域卡片的「错位候选」）：徽标上的计数必须在这里落到实处。 */
+.inspector-details { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px 0; }
+.inspector-details .context-filter-hint { margin: 0 0 2px; }
+.detail-row {
+  display: flex; flex-direction: column; gap: 1px; width: 100%; text-align: left;
+  padding: 4px 6px; border: 1px solid transparent; border-radius: 5px;
+  background: none; color: var(--text-primary); cursor: pointer;
+}
+.detail-row:disabled { cursor: default; color: var(--text-secondary); }
+.detail-row:not(:disabled):hover { border-color: var(--border-subtle); background: var(--bg-hover); }
+.detail-label {
+  font-family: var(--mono); font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.detail-note { color: var(--text-muted); font-size: 10px; }

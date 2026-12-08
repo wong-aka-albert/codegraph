@@ -99,6 +99,42 @@ describe("右侧检视器：源码 | 引用 双标签与跨视图枢纽", () => 
     expect(html).not.toContain('class="degree-cards');
   });
 
+  it("带明细的节点（业务域错位候选）在检视器里逐行列出并可点", () => {
+    const html = markup({
+      type: "node",
+      node: node({
+        id: "cluster:7",
+        label: "web · types.ts",
+        kind: "domain",
+        file: null,
+        line: 0,
+        end_line: 900,
+        details: [
+          {
+            title: "错位候选 · 2",
+            hint: "这些文件与这个业务域的耦合强于自身物理目录。",
+            items: [
+              {
+                label: "web/src/views/arch/ArchCanvas.tsx",
+                note: "归 web · 域内 6.5 / 组内 0.5",
+                file: "web/src/state/recipe.ts",
+                line: 42,
+              },
+              { label: "web/src/components/ui.ts" },
+            ],
+          },
+        ],
+      }),
+    }, handlers);
+    expect(html).toContain('class="inspector-details"');
+    expect(html).toContain("错位候选 · 2");
+    expect(html).toContain("域内 6.5 / 组内 0.5");
+    expect(html).toContain("ArchCanvas.tsx");
+    // 有证据的行可点，没有位置的行禁用（不假装能跳）。
+    expect(html).toContain('class="detail-row"');
+    expect(html).toContain("disabled");
+  });
+
   it("边模式不显示双标签，直接列出全部关系证据", () => {
     const html = markup({ type: "edge", title: "Contributing · a → b", links: [link(), link({ line: 9 })] });
     expect(html).not.toContain('class="inspector-tabs"');

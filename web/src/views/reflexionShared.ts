@@ -22,7 +22,7 @@ import type {
   ReflexionView,
   UnmappedFile,
 } from "../api/types";
-import type { InspectorNode } from "../components/ui";
+import type { InspectorDetailItem, InspectorDetailSection, InspectorNode } from "../components/ui";
 import type { ViewRecipe } from "../state/recipe";
 
 /** 模块节点的 React Flow/ELK ID 前缀（与聚类 ID 不冲突）。 */
@@ -125,7 +125,35 @@ export function clusterBudgetError(view: Pick<ClusterView, "clusters">): string 
   return null;
 }
 
+/**
+ * 错位候选的可读明细。
+ *
+ * 卡片上的 `⚠ N 错位` 只是个计数，真正「哪个文件错位、为什么」必须点开能看到；
+ * `misplaced_files` 由 core 按权重排序给出（最多 20 条），这里原样透出并带上
+ * 第一条位置证据，点一下就能跳到源码。
+ */
+export function misplacedDetail(cluster: ClusterNode): InspectorDetailSection | null {
+  if (cluster.misplaced_count === 0) return null;
+  const items: InspectorDetailItem[] = cluster.misplaced_files.map((entry) => {
+    const evidence = entry.evidence[0];
+    return {
+      label: entry.file,
+      note: `归 ${entry.group} · 域内 ${entry.to_cluster_weight.toFixed(1)} / 组内 ${entry.to_group_weight.toFixed(1)}`,
+      ...(evidence?.file ? { file: evidence.file, line: evidence.line } : {}),
+    };
+  });
+  const omitted = cluster.misplaced_count - items.length;
+  return {
+    title: `错位候选 · ${cluster.misplaced_count}`,
+    hint: omitted > 0
+      ? `这些文件与这个业务域的耦合强于自身物理目录，按权重取前 ${items.length} 条，另有 ${omitted} 条未列出。`
+      : "这些文件与这个业务域的耦合强于自身物理目录：它们更属于这个域，却不在占优目录下。",
+    items,
+  };
+}
+
 export function inspectorFromCluster(cluster: ClusterNode): InspectorNode {
+  const detail = misplacedDetail(cluster);
   return {
     id: cluster.id,
     label: cluster.label,
@@ -135,6 +163,7 @@ export function inspectorFromCluster(cluster: ClusterNode): InspectorNode {
     end_line: cluster.loc,
     in_degree: cluster.coupling,
     out_degree: cluster.coupling,
+    ...(detail ? { details: [detail] } : {}),
   };
 }
 

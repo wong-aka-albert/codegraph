@@ -1,5 +1,24 @@
 import type { Confidence, PathEdge, Relation } from "../api/types";
 
+/** 检视器里一条可点明细（目前用于业务域卡片的错位文件）。 */
+export interface InspectorDetailItem {
+  /** 主文案：一般是文件路径。 */
+  label: string;
+  /** 右侧灰字补充：物理分组、域内/组内权重等。 */
+  note?: string;
+  /** 有位置证据时点击直接跳到该行源码。 */
+  file?: string;
+  line?: number;
+}
+
+/** 检视器里的一段明细列表。 */
+export interface InspectorDetailSection {
+  title: string;
+  /** 一句话解释这段明细是怎么来的。 */
+  hint?: string;
+  items: InspectorDetailItem[];
+}
+
 export interface InspectorNode {
   id: string;
   label: string;
@@ -11,6 +30,8 @@ export interface InspectorNode {
   parent_scope?: string;
   in_degree?: number;
   out_degree?: number;
+  /** 结构化明细：卡片上的徽标（如「⚠ 2 错位」）必须能在这里落到实处。 */
+  details?: InspectorDetailSection[];
 }
 
 export type InspectorValue =
