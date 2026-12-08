@@ -7,6 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
 
 jobs:
@@ -15,11 +16,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
+      - name: 安装 Rust 工具链（按 rust-toolchain.toml:版本 + rustfmt/clippy + wasm 目标）
+        # 不能用 `rustup show active-toolchain`:它只负责"查询",工具链没装时直接
+        # `error: override toolchain ... is not installed` 退出 1(靠 auto-install 碰运气太脆)。
+        # `rustup toolchain install` 无参数时按 toolchain 文件安装,并带上文件里声明的
+        # components / targets,已安装时是幂等的。
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+          rustup target list --installed | grep -Fx wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: 格式
         run: cargo fmt --all -- --check
@@ -29,6 +34,9 @@ jobs:
         run: cargo test --workspace
       - name: WASM 编译
         run: cargo check -p codegraph-viz-web --target wasm32-unknown-unknown
+      - name: 核心层无默认特性编译
+        # 依赖树隔离只证明"没引进来",还得证明 `--no-default-features` 本身能编译。
+        run: cargo check -p codegraph-core --no-default-features
       - name: 依赖隔离（WASM 侧）
         run: |
           set -euo pipefail
@@ -76,7 +84,10 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: 安装 Rust 工具链（按 rust-toolchain.toml）
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
       - uses: Swatinem/rust-cache@v2
       - name: 构建 CLI
         run: cargo build --release -p codegraph-cli

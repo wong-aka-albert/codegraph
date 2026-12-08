@@ -1,6 +1,6 @@
 [toolchain]
-# bevy 0.20 要求 rustc >= 1.97.1;这里用 1.100.1,因为 1.97.1 是 minimal profile、
-# 镜像上也没有 rustfmt/clippy 组件,DoD 跑不起来。
+# 锁定 Rust 工具链版本，携带格式/静态检查组件与 WASM 目标（供本地开发、codegraph-viz-web 与 CI 复用）。
 channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
