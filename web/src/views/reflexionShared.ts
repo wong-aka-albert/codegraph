@@ -74,6 +74,16 @@ export function reflexionStateLabel(state: ReflexionEdge["state"]): {
     : { text: "一致", className: "convergent" };
 }
 
+/**
+ * 违规计数的样式类。
+ *
+ * 违规 0 只表示「没有越界」，是正常状态，不能继续用警示红——一排红字 0 会让整个
+ * 画布看起来到处是问题；只有真的 > 0 才保留红色强调。
+ */
+export function divergentClass(divergent: number): string {
+  return divergent > 0 ? "divergent" : "divergent is-zero";
+}
+
 /** 单个模块的违规/一致边计数（只统计以它为起点的跨模块边）。 */
 export function reflexionModuleVerdict(
   moduleId: string,

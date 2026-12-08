@@ -59,6 +59,7 @@ import {
   clusterBudgetError,
   clusterEdgeTitle,
   cohesionPercent,
+  divergentClass,
   inspectorFromCluster,
   inspectorFromClusterFile,
   inspectorFromReflexionModule,
@@ -147,7 +148,7 @@ function ModuleCard({ data, selected }: NodeProps<ModuleCardNode>) {
       <div className="symbol-title"><strong title={module.label}>{module.label}</strong></div>
       <div className="reflexion-metrics tabular">
         <span className="convergent" title="已声明/放行的跨模块依赖">一致 {data.convergent}</span>
-        <span className="divergent" title="命中 forbid 或 allowlist 未声明">违规 {data.divergent}</span>
+        <span className={divergentClass(data.divergent)} title="命中 forbid 或 allowlist 未声明">违规 {data.divergent}</span>
       </div>
       <div className="card-path" title={module.id}>{module.id}</div>
       <Handle type="source" position={Position.Right} />

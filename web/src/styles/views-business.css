@@ -465,3 +465,13 @@
 .reflexion-spec-input textarea:focus { outline: none; border-color: var(--accent); }
 .reflexion-spec-input .primary-button { align-self: flex-start; }
 .reflexion-spec-input .error { color: var(--sem-risk); font-size: 11px; }
+
+/*
+ * 违规 0 只是「没有越界」，属于正常状态：降级成普通灰字。
+ * 只有真的 > 0 才保留警示红，否则一屏红 0 会让人误以为到处是问题。
+ */
+.contract-summary .divergent.is-zero,
+.reflexion-metrics .divergent.is-zero {
+  color: var(--text-muted);
+  font-weight: 400;
+}

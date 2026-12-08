@@ -17,6 +17,7 @@ import {
   moduleNodeId,
   reflexionEdgeTitle,
   reflexionModuleVerdict,
+  divergentClass,
 } from "./reflexionShared";
 
 function cluster(overrides: Partial<ClusterNode> = {}): ClusterNode {
@@ -119,6 +120,12 @@ describe("域聚类与逻辑反射的展示口径", () => {
     expect(reflexionModuleVerdict("core", view)).toEqual({ divergent: 1, convergent: 0 });
     expect(reflexionModuleVerdict("web", view)).toEqual({ divergent: 0, convergent: 1 });
     expect(reflexionModuleVerdict("ghost", view)).toEqual({ divergent: 0, convergent: 0 });
+  });
+
+  it("违规 0 降级为灰字，只有真的越界才用警示红", () => {
+    expect(divergentClass(0)).toBe("divergent is-zero");
+    expect(divergentClass(3)).toBe("divergent");
+    expect(divergentClass(-1)).toBe("divergent is-zero");
   });
 
   it("模块节点 ID 与聚类 ID 不冲突", () => {

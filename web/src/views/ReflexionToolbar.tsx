@@ -11,7 +11,7 @@
 
 import type { ClusterView, ReflexionResponse } from "../api/types";
 import type { ViewRecipe } from "../state/recipe";
-import { clusterSummaryLine, hasReflexionFilters } from "./reflexionShared";
+import { clusterSummaryLine, divergentClass, hasReflexionFilters } from "./reflexionShared";
 
 export interface ReflexionToolbarProps {
   recipe: ViewRecipe;
@@ -74,7 +74,7 @@ export function ReflexionToolbar({
       {mode === "reflect" && projection && (
         <div className="contract-summary tabular" title="四态反射汇总（过滤后、边截断前）">
           <span className="convergent">✓ {projection.summary.convergent_count}</span>
-          <span className="divergent">⚠ {projection.summary.divergent_count}</span>
+          <span className={divergentClass(projection.summary.divergent_count)}>⚠ {projection.summary.divergent_count}</span>
           <span className="absent">○ {projection.summary.absent_count}</span>
           <span className="muted">未归档 {projection.summary.unmapped_files}</span>
         </div>
