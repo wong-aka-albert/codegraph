@@ -19,6 +19,7 @@ function container(overrides: Partial<ArchNode> = {}): ArchNode {
     file_count: 422,
     directory_count: 15,
     direct_child_count: 15,
+    scope_path: "src",
     symbol_count: 320,
     loc: 42_000,
     scc_id: null,

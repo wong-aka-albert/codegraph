@@ -45,6 +45,12 @@ pub struct ArchNode {
     pub directory_count: usize,
     /// 展开该容器一层时新增的直接子节点数（直接子目录数 + 直属文件数）；文件节点为 0。
     pub direct_child_count: usize,
+    /// 把该节点当作目录作用域时使用的**真实**目录前缀；文件节点为空串。
+    ///
+    /// `path` 是投影后的逻辑路径（顶层分组会省略 `src/` 源码根，以便 `expanded_containers`
+    /// 与 URL 保持稳定），而 `ArchOptions::scope` / `DsmOptions::scope` 认的是磁盘上的真实
+    /// 目录前缀。两者必须分开回传，否则点「进入此目录」会得到一个空视图。
+    pub scope_path: String,
     /// 包含的符号数。
     pub symbol_count: usize,
     /// 包含的真实 LOC 汇总。
@@ -108,7 +114,7 @@ pub struct ArchitectureView {
     pub nodes: Vec<ArchNode>,
     /// 聚合边。
     pub edges: Vec<ArchEdge>,
-    /// 零跨组连边的目录，独立停靠展示。
+    /// 既无跨组边也无内部依赖边的目录，独立停靠展示。
     pub isolated_groups: Vec<ArchNode>,
     /// 实际展开的容器（忽略图中不存在的路径）。
     pub expanded_containers: Vec<String>,
@@ -136,8 +142,10 @@ struct Placement {
 /// 单个目录容器的汇总统计与直接子项。
 #[derive(Default)]
 struct DirEntry {
-    /// 父级：容器路径或上级目录路径。
+    /// 父级：容器路径或上级目录路径（逻辑路径）。
     parent: String,
+    /// 该目录的真实磁盘前缀（逻辑路径可能省略了 `src/` 源码根）。
+    real_path: String,
     /// 目录链上的层数（容器直属目录为 1）。
     depth: usize,
     /// 直接子目录路径。
@@ -303,6 +311,7 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
             root_adjacency.entry(src_root).or_default().insert(dst_root);
         }
     }
+    let root_topology = Topology::build(&root_adjacency);
     let mut connected: OrderedSet<String> = root_adjacency
         .iter()
         .filter(|(_, targets)| !targets.is_empty())
@@ -313,26 +322,15 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
     }
     connected.extend(internal);
 
-    // 只保留真实存在（且位于联网容器内）的容器路径，回传值即"被访问到的容器"。
-    let mut expanded: Vec<String> = Vec::new();
-    for raw in &options.expanded_containers {
-        let Some(path) = normalize_scope(Some(raw)) else {
-            continue;
-        };
-        let legal = trees.iter().any(|(container, model)| {
-            connected.contains(&format!("group:{container}"))
-                && (path == *container || model.dirs.contains_key(&path))
-        });
-        if legal {
-            expanded.push(path);
-        }
-    }
-    expanded.sort();
-    expanded.dedup();
-    let expanded_set: OrderedSet<String> = expanded.iter().cloned().collect();
+    let expanded_set: OrderedSet<String> = options
+        .expanded_containers
+        .iter()
+        .filter_map(|raw| normalize_scope(Some(raw)))
+        .collect();
 
     let mut nodes: Vec<ArchNode> = Vec::new();
     let mut isolated_groups: Vec<ArchNode> = Vec::new();
+    let mut actually_expanded: Vec<String> = Vec::new();
     for (container, files) in &files_by_container {
         let Some(model) = trees.get(container) else {
             continue;
@@ -348,8 +346,10 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
         let is_expanded = node.expanded;
         nodes.push(node);
         if is_expanded {
+            actually_expanded.push(container.clone());
             emit_children(
                 &mut nodes,
+                &mut actually_expanded,
                 container,
                 &root,
                 model,
@@ -359,6 +359,8 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
             );
         }
     }
+    actually_expanded.sort();
+    actually_expanded.dedup();
     for file in &direct_files {
         nodes.push(file_node(file, None, &symbol_counts));
     }
@@ -428,9 +430,20 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
     }
 
     for node in nodes.iter_mut().chain(isolated_groups.iter_mut()) {
-        node.scc_id = topology.component(&node.id);
-        node.topo_layer = topology.layer(&node.id);
-        node.has_cycle = topology.has_cycle(&node.id);
+        let has_topology_edge = topology_adjacency
+            .get(&node.id)
+            .is_some_and(|targets| !targets.is_empty())
+            || topology_adjacency
+                .values()
+                .any(|targets| targets.contains(&node.id));
+        let source = if node.kind == ArchNodeKind::Group && node.expanded && !has_topology_edge {
+            &root_topology
+        } else {
+            &topology
+        };
+        node.scc_id = source.component(&node.id);
+        node.topo_layer = source.layer(&node.id);
+        node.has_cycle = source.has_cycle(&node.id);
     }
 
     let mut indegree: OrderedMap<&str, usize> = OrderedMap::new();
@@ -457,7 +470,7 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
         nodes,
         edges,
         isolated_groups,
-        expanded_containers: expanded,
+        expanded_containers: actually_expanded,
         scope,
     }
 }
@@ -472,54 +485,73 @@ fn build_tree(
     let mut model = TreeModel::default();
     let mut chains: OrderedMap<String, Vec<String>> = OrderedMap::new();
     for file in files {
-        let relative = if scoped {
-            relative_in_group(container, &file.file)
+        let real_relative = relative_in_group(container, &file.file);
+        let logical_relative = if scoped {
+            real_relative
         } else {
             projected_relative(container, &file.file)
         };
-        let parts: Vec<&str> = relative
-            .rsplit_once('/')
-            .map(|(directory, _)| {
-                directory
-                    .split('/')
-                    .filter(|part| !part.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut current = if container == "(root)" {
-            String::new()
-        } else {
-            container.to_string()
-        };
-        let mut chain: Vec<String> = Vec::with_capacity(parts.len());
-        for part in parts {
-            current = if current.is_empty() {
-                part.to_string()
-            } else {
-                format!("{current}/{part}")
-            };
-            chain.push(current.clone());
-        }
-        accumulate_dirs(&mut model, container, file, &chain, symbol_counts);
+        let base = if container == "(root)" { "" } else { container };
+        let chain = directory_chain(base, logical_relative);
+        let real_chain = directory_chain(base, real_relative);
+        accumulate_dirs(
+            &mut model,
+            container,
+            file,
+            &chain,
+            &real_chain,
+            symbol_counts,
+        );
         chains.insert(file.file.clone(), chain);
     }
     (model, chains)
 }
 
+/// 目录段列表 → 逐级累计的路径（`src/a/b.rs` → `["…/src", "…/src/a"]`）。
+fn directory_chain(base: &str, relative: &str) -> Vec<String> {
+    let parts: Vec<&str> = relative
+        .rsplit_once('/')
+        .map(|(directory, _)| {
+            directory
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut current = base.to_string();
+    let mut chain: Vec<String> = Vec::with_capacity(parts.len());
+    for part in parts {
+        current = if current.is_empty() {
+            part.to_string()
+        } else {
+            format!("{current}/{part}")
+        };
+        chain.push(current.clone());
+    }
+    chain
+}
+
 /// 累计目录统计与直接子项关系。
+///
+/// `chain` 是逻辑路径（用于 `dir:` ID 与 `expanded_containers`），`real_chain` 是磁盘上的
+/// 真实路径（用于 `scope`）。二者只差前导的 `src/` 源码根，因此从最深端一一对应。
 fn accumulate_dirs(
     model: &mut TreeModel,
     container: &str,
     file: &Node,
     chain: &[String],
+    real_chain: &[String],
     symbol_counts: &OrderedMap<String, usize>,
 ) {
     let symbols = symbol_counts.get(&file.file).copied().unwrap_or(0);
     let loc = u64::from(file.end_line);
     let mut parent = container.to_string();
+    let offset = real_chain.len().saturating_sub(chain.len());
     for (index, path) in chain.iter().enumerate() {
+        let real_path = real_chain.get(offset + index).unwrap_or(path).clone();
         let entry = model.dirs.entry(path.clone()).or_insert_with(|| DirEntry {
             parent: parent.clone(),
+            real_path,
             depth: index + 1,
             ..DirEntry::default()
         });
@@ -548,8 +580,10 @@ fn accumulate_dirs(
 }
 
 /// 产出容器一层子项：直属文件与一级子目录，只有已展开的子目录才继续下钻。
+#[allow(clippy::too_many_arguments)]
 fn emit_children(
     nodes: &mut Vec<ArchNode>,
+    actually_expanded: &mut Vec<String>,
     container: &str,
     parent_id: &str,
     model: &TreeModel,
@@ -592,6 +626,7 @@ fn emit_children(
         nodes.push(directory_node(path, entry, parent, expanded, model));
         visible.insert(path.clone());
         if expanded {
+            actually_expanded.push(path.clone());
             for file_path in &entry.files {
                 if let Some(file) = by_path.get(file_path.as_str()) {
                     nodes.push(file_node(file, Some(format!("dir:{path}")), symbol_counts));
@@ -618,6 +653,11 @@ fn container_node(
         file_count: files.len(),
         directory_count: model.dirs.len(),
         direct_child_count: model.root_dirs.len() + model.root_files.len(),
+        scope_path: if container == "(root)" {
+            String::new()
+        } else {
+            container.to_string()
+        },
         symbol_count: files
             .iter()
             .map(|file| symbol_counts.get(&file.file).copied().unwrap_or(0))
@@ -656,6 +696,7 @@ fn directory_node(
         file_count: entry.file_count,
         directory_count: descendant_dir_count(model, path),
         direct_child_count: entry.child_dirs.len() + entry.files.len(),
+        scope_path: entry.real_path.clone(),
         symbol_count: entry.symbol_count,
         loc: entry.loc,
         scc_id: None,
@@ -684,6 +725,7 @@ fn file_node(
         file_count: 1,
         directory_count: 0,
         direct_child_count: 0,
+        scope_path: String::new(),
         symbol_count: symbol_counts.get(&file.file).copied().unwrap_or(0),
         loc: u64::from(file.end_line),
         scc_id: None,

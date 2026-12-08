@@ -14,6 +14,7 @@ function container(overrides: Partial<ArchNode> = {}): ArchNode {
     file_count: 422,
     directory_count: 12,
     direct_child_count: 12,
+    scope_path: "web/src/api",
     symbol_count: 320,
     loc: 42_000,
     scc_id: null,
@@ -48,6 +49,7 @@ function labelsOf(buttons: ButtonElement[]): string[] {
 
 describe("架构画布的柔性护栏横幅", () => {
   it("warn 档：给出 DSM / 进入目录 / 仍然展开 / 取消四条普通按钮", () => {
+    // 夹具里 path = `src/api`（逻辑路径）, scope_path = `web/src/api`（真实目录）。
     const onOpenInDsm = vi.fn();
     const onEnterScope = vi.fn();
     const onForceExpand = vi.fn();
@@ -67,10 +69,11 @@ describe("架构画布的柔性护栏横幅", () => {
     expect(text).toContain("620");
     expect(text).toContain("250");
 
+    // 作用域用的是真实目录前缀（`path` 是省略了 `src/` 源码根的逻辑路径）。
     buttons[0]!.props.onClick!();
-    expect(onOpenInDsm).toHaveBeenCalledWith("src/api", true);
+    expect(onOpenInDsm).toHaveBeenCalledWith("web/src/api", true);
     buttons[1]!.props.onClick!();
-    expect(onEnterScope).toHaveBeenCalledWith("src/api");
+    expect(onEnterScope).toHaveBeenCalledWith("web/src/api");
     buttons[2]!.props.onClick!();
     expect(onForceExpand).toHaveBeenCalledWith(pending.node);
     buttons[3]!.props.onClick!();
@@ -103,7 +106,7 @@ describe("架构画布的柔性护栏横幅", () => {
       onDismiss: vi.fn(),
     });
     buttonsOf(tree)[0]!.props.onClick!();
-    expect(onOpenInDsm).toHaveBeenCalledWith("src/api", false);
+    expect(onOpenInDsm).toHaveBeenCalledWith("web/src/api", false);
   });
 });
 

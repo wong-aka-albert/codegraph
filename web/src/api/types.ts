@@ -99,6 +99,13 @@ export interface ArchNode {
   directory_count: number;
   /** 展开该容器一层时新增的直接子节点数（直接子目录数 + 直属文件数）；文件节点为 0。 */
   direct_child_count: number;
+  /**
+   * 把该节点当作目录作用域时使用的**真实**目录前缀；文件节点为空串。
+   *
+   * `path` 是投影后的逻辑路径（顶层分组省略 `src/` 源码根，供 `expanded` 与 URL 使用），
+   * `scope` 认的是磁盘上的真实目录，两者不能混用。
+   */
+  scope_path: string;
   symbol_count: number;
   loc: number;
   scc_id: number | null;

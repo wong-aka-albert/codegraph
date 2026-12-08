@@ -1341,6 +1341,35 @@ fn dsm_directory_granularity_and_scope_drilldown() {
         ids(&unscoped),
         vec!["dir:deploy", "dir:src", "dir:src/api", "dir:src/db"]
     );
+
+    let scoped_files = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::File,
+            scope: Some("src".into()),
+            ..DsmOptions::default()
+        },
+    );
+    assert_eq!(
+        ids(&scoped_files),
+        vec![
+            "file:src/api/auth.rs",
+            "file:src/api/routes.rs",
+            "file:src/db/repo.rs",
+            "file:src/main.rs",
+        ],
+        "带作用域切到 File 粒度必须展平作用域内全部文件,不能仍按子目录聚合"
+    );
+    assert!(has_cell(
+        &scoped_files,
+        "file:src/main.rs",
+        "file:src/api/routes.rs"
+    ));
+    assert!(has_cell(
+        &scoped_files,
+        "file:src/api/routes.rs",
+        "file:src/db/repo.rs"
+    ));
 }
 
 /// 单 crate 仓库：全部代码都在 `src/` 下、没有任何跨组边，分组仍必须出现在画布里。
@@ -1391,4 +1420,155 @@ fn single_root_repository_is_not_isolated() {
     assert!(ids.contains(&"dir:src/api"));
     assert!(ids.contains(&"file:src/lib.rs"));
     assert!(!ids.contains(&"file:src/api/routes.rs"), "目录未展开");
+}
+
+#[test]
+fn arch_keeps_cycle_flag_on_expanded_groups_and_omits_orphan_expanded_echo() {
+    let (graph, _, _) = fixture();
+    let cycle_view = architecture_view(
+        &graph,
+        &ArchOptions {
+            expanded_containers: vec!["crates/cycle_a".into(), "crates/cycle_b".into()],
+            ..ArchOptions::default()
+        },
+    );
+    for group_id in ["group:crates/cycle_a", "group:crates/cycle_b"] {
+        let group = cycle_view
+            .nodes
+            .iter()
+            .find(|node| node.id == group_id)
+            .unwrap_or_else(|| panic!("缺少 {group_id}"));
+        assert!(group.expanded);
+        assert!(
+            group.has_cycle,
+            "{group_id} 展开后外层容器卡片仍应保留循环标记"
+        );
+    }
+
+    let drill = drill_fixture();
+    let orphan = architecture_view(
+        &drill,
+        &ArchOptions {
+            expanded_containers: vec!["src/a".into()],
+            ..ArchOptions::default()
+        },
+    );
+    assert!(
+        orphan.expanded_containers.is_empty(),
+        "父容器 src 未展开时不应误回显未渲染的 src/a: {:?}",
+        orphan.expanded_containers
+    );
+}
+
+/// 逻辑路径（顶层分组省略 `src/` 源码根）与真实目录前缀必须分开回传。
+///
+/// `↘` 进入作用域用的是磁盘上的真实目录；若把展开用的逻辑路径当 scope 传下去，
+/// 单 crate / 带 `src/` 的仓库会得到一个空视图。
+#[test]
+fn arch_dir_nodes_expose_real_scope_path() {
+    let mut graph = Graph::new();
+    for path in [
+        "crates/demo/src/lib.rs",
+        "crates/demo/src/view/arch.rs",
+        "crates/other/src/lib.rs",
+    ] {
+        add_file(&mut graph, path, 10);
+    }
+    let run = add_symbol(
+        &mut graph,
+        "crates/demo/src/lib.rs",
+        "run",
+        NodeKind::Function,
+        2,
+    );
+    let arch = add_symbol(
+        &mut graph,
+        "crates/demo/src/view/arch.rs",
+        "arch",
+        NodeKind::Function,
+        2,
+    );
+    let other = add_symbol(
+        &mut graph,
+        "crates/other/src/lib.rs",
+        "other",
+        NodeKind::Function,
+        2,
+    );
+    add_edge(
+        &mut graph,
+        &run,
+        &arch,
+        Relation::Calls,
+        "crates/demo/src/lib.rs",
+        3,
+    );
+    add_edge(
+        &mut graph,
+        &arch,
+        &other,
+        Relation::Calls,
+        "crates/demo/src/view/arch.rs",
+        3,
+    );
+
+    let collapsed = architecture_view(&graph, &ArchOptions::default());
+    let group = collapsed
+        .nodes
+        .iter()
+        .find(|node| node.id == "group:crates/demo")
+        .expect("分组");
+    assert_eq!(group.scope_path, "crates/demo");
+    assert_eq!(group.direct_child_count, 2, "lib.rs 直属 + view/");
+
+    let expanded = architecture_view(
+        &graph,
+        &ArchOptions {
+            expanded_containers: vec!["crates/demo".into()],
+            ..ArchOptions::default()
+        },
+    );
+    let directory = expanded
+        .nodes
+        .iter()
+        .find(|node| node.id == "dir:crates/demo/view")
+        .expect("目录");
+    assert_eq!(directory.path, "crates/demo/view", "展开在逻辑路径上");
+    assert_eq!(
+        directory.scope_path, "crates/demo/src/view",
+        "进入作用域必须用真实前缀"
+    );
+    assert!(
+        expanded
+            .nodes
+            .iter()
+            .any(|node| node.id == "file:crates/demo/src/lib.rs" && node.scope_path.is_empty())
+    );
+
+    let focused = architecture_view(
+        &graph,
+        &ArchOptions {
+            scope: Some(directory.scope_path.clone()),
+            ..ArchOptions::default()
+        },
+    );
+    assert_eq!(focused.scope.as_deref(), Some("crates/demo/src/view"));
+    assert!(
+        focused
+            .nodes
+            .iter()
+            .any(|node| node.path == "crates/demo/src/view/arch.rs")
+    );
+
+    let wrong = architecture_view(
+        &graph,
+        &ArchOptions {
+            scope: Some(directory.path.clone()),
+            ..ArchOptions::default()
+        },
+    );
+    assert!(
+        wrong.nodes.is_empty() && wrong.isolated_groups.is_empty(),
+        "逻辑路径不是磁盘目录，必须为空而不是给出错误视图"
+    );
 }

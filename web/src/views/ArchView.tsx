@@ -225,7 +225,8 @@ export function ArchView({
             audit,
             impact,
             onToggle: () => onToggleExpand(arch),
-            onEnterScope: () => onEnterScope(arch.path),
+            // 作用域认磁盘上的真实目录（逻辑路径省略了 `src/` 源码根）。
+            onEnterScope: () => onEnterScope(arch.scope_path || null),
           },
         }];
       });

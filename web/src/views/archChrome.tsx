@@ -73,9 +73,15 @@ export function ArchGuardrailBanner({ pending, onOpenInDsm, onEnterScope, onForc
         <button
           type="button"
           className="primary"
-          onClick={() => onOpenInDsm(pending.node.path, pending.node.directory_count > 0)}
+          onClick={() => onOpenInDsm(
+            pending.node.scope_path || null,
+            pending.node.directory_count > 0,
+          )}
         >转到该目录 DSM</button>
-        <button type="button" onClick={() => onEnterScope(pending.node.path)}>进入此目录单独看</button>
+        <button
+          type="button"
+          onClick={() => onEnterScope(pending.node.scope_path || null)}
+        >进入此目录单独看</button>
         {pending.status === "warn" && (
           <button type="button" onClick={() => onForceExpand(pending.node)}>仍然展开</button>
         )}

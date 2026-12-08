@@ -4,6 +4,11 @@ import type { ElkNode } from "elkjs/lib/elk-api";
 import type { ArchNode } from "../api/types";
 import { ARCH_LAYOUT_OPTIONS, archEdgeVisual, architectureLayoutGraph } from "./archGraph";
 
+/** `file:`/`dir:`/`group:` 前缀后的语义路径。 */
+function path_of(id: string): string {
+  return id.replace(/^(file|dir|group):/, "");
+}
+
 function node(
   id: string,
   kind: ArchNode["kind"],
@@ -12,13 +17,14 @@ function node(
   return {
     id,
     label: id.split("/").pop() ?? id,
-    path: id.replace(/^(file|dir|group):/, ""),
+    path: path_of(id),
     kind,
     ...(parent ? { parent } : {}),
     expanded: kind !== "file",
     file_count: kind === "file" ? 1 : 0,
     directory_count: 0,
     direct_child_count: 0,
+    scope_path: kind === "file" ? "" : path_of(id),
     symbol_count: 0,
     loc: 0,
     scc_id: null,
