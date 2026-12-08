@@ -243,7 +243,7 @@
   display: flex; align-items: center; flex-wrap: wrap; gap: 2px;
   max-width: calc(100% - 20px);
   padding: 3px 6px; border: 1px solid var(--border-subtle); border-radius: 6px;
-  background: var(--bg-surface); color: var(--text-secondary); font-size: 11.5px;
+  background: var(--bg-shell); color: var(--text-secondary); font-size: 11.5px;
 }
 .arch-breadcrumb button {
   border: 0; border-radius: 4px; background: none; color: var(--text-secondary);
@@ -262,8 +262,8 @@
   position: absolute; z-index: 7; left: 50%; bottom: 16px; transform: translateX(-50%);
   display: flex; flex-direction: column; gap: 8px;
   max-width: min(640px, calc(100% - 24px));
-  padding: 10px 12px; border: 1px solid var(--sem-warn); border-radius: 8px;
-  background: var(--bg-surface); box-shadow: var(--card-shadow);
+  padding: 10px 12px; border: 1px solid var(--sem-fn); border-radius: 8px;
+  background: var(--bg-card); box-shadow: var(--card-shadow);
   color: var(--text-primary); font-size: 12px;
 }
 .arch-guardrail-text { line-height: 1.5; }
