@@ -53,11 +53,16 @@ describe("首屏单根自动展开", () => {
     expect(pickAutoExpandGroup(data, [])).toBeNull();
   });
 
-  it("估算节点数超过护栏时放弃自动展开", () => {
-    const data = view([...padding(20), group("src", 300)]);
+  it("422 个文件但只有 12 个直接子项时仍自动展开（按直接子项数估算）", () => {
+    const data = view([...padding(20), group("src", 422, { direct_child_count: 12 })]);
+    expect(pickAutoExpandGroup(data, [])).toBe("src");
+  });
+
+  it("直接子项过多时放弃自动展开", () => {
+    const data = view([...padding(20), group("src", 300, { direct_child_count: 400 })]);
     expect(pickAutoExpandGroup(data, [])).toBeNull();
     // 同一份数据在更宽护栏下就应当展开。
-    expect(pickAutoExpandGroup(data, [], 400)).toBe("src");
+    expect(pickAutoExpandGroup(data, [], 600)).toBe("src");
   });
 
   it("已经展开的分组与空仓库都不是候选", () => {

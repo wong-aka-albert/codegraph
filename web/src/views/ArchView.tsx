@@ -21,6 +21,7 @@ import { useElkLayout } from "../layout/useElkLayout";
 import { kindIcon, nodeKindLabel, semanticCategory, shortPath, type InspectorNode } from "../components/ui";
 import { CanvasLegend } from "../components/CanvasLegend";
 import { ARCH_LEGEND_ITEMS } from "../components/legendItems";
+import { ArchBreadcrumb, ArchGuardrailBanner, type PendingExpansion } from "./archChrome";
 
 type LodLevel = "macro" | "mid" | "micro";
 
@@ -44,10 +45,16 @@ interface Props {
   data: ArchitectureView | null;
   loading: boolean;
   error: string | null;
+  scope: string | null;
+  pendingExpansion: PendingExpansion | null;
   audit: AuditOverlay | null;
   impact: ImpactOverlay | null;
   onNode(node: InspectorNode): void;
   onToggleExpand(group: ArchNode): void;
+  onEnterScope(path: string | null): void;
+  onForceExpand(node: ArchNode): void;
+  onDismissExpansion(): void;
+  onOpenInDsm(path: string | null, hasSubdirs: boolean): void;
   onEdge(srcGroup: string, dstGroup: string, title: string, samples: PathEdge[]): void;
 }
 
@@ -57,11 +64,14 @@ type CardNode = Node<{
   audit: AuditOverlay | null;
   impact: ImpactOverlay | null;
   onToggle(): void;
+  onEnterScope(): void;
 } & Record<string, unknown>, "archCard">;
 
 function ArchCard({ data, selected }: NodeProps<CardNode>) {
   const node = data.arch;
   const container = node.kind === "directory" || node.expanded;
+  // 分组与「真的还有文件」的目录都能逐级点开/收起。
+  const drillable = node.kind === "group" || (node.kind === "directory" && node.file_count > 0);
   const depth = impactDepth(data.impact, node.id, node.file ?? null, node.path);
   const impactTag = impactLabel(depth);
   const diagnostics = auditCount(data.audit, node.id, node.file ?? null, node.path);
@@ -73,7 +83,7 @@ function ArchCard({ data, selected }: NodeProps<CardNode>) {
     <div
       className={`arch-card sem-${category} ${node.has_cycle ? "has-cycle" : ""} ${container ? "is-container" : ""} ${selected ? "selected" : ""} ${impactClass(depth)} ${flagged ? "audit-flag" : ""}`}
       onDoubleClick={(event) => {
-        if (node.kind === "group") {
+        if (drillable) {
           event.stopPropagation();
           data.onToggle();
         }
@@ -100,18 +110,28 @@ function ArchCard({ data, selected }: NodeProps<CardNode>) {
         <span>{node.symbol_count} 符号</span>
         <span>{node.loc} LOC</span>
       </div>
-      {node.kind === "group" && (
-        <button
-          className="expand-button"
-          title={node.expanded ? "收起模块（也可双击卡片）" : "展开内部目录（也可双击卡片）"}
-          aria-label={node.expanded ? `收起 ${node.label}` : `展开 ${node.label}`}
-          onClick={(event) => { event.stopPropagation(); data.onToggle(); }}
-        >{node.expanded ? "−" : "+"}</button>
+      {drillable && (
+        <div className="arch-card-actions">
+          <button
+            className="expand-button"
+            title={node.expanded ? "收起一层（也可双击卡片）" : `展开一层（新增 ${node.direct_child_count} 个直接子项）`}
+            aria-label={node.expanded ? `收起 ${node.label}` : `展开 ${node.label}`}
+            onClick={(event) => { event.stopPropagation(); data.onToggle(); }}
+          >{node.expanded ? "−" : "+"}</button>
+          <button
+            className="enter-scope-button"
+            title="仅看此目录内部架构"
+            aria-label={`进入 ${node.label} 目录`}
+            onClick={(event) => { event.stopPropagation(); data.onEnterScope(); }}
+          >↘</button>
+        </div>
       )}
       <Handle type="source" position={sourcePos} />
     </div>
   );
 }
+
+export type { PendingExpansion } from "./archChrome";
 
 const nodeTypes = { archCard: ArchCard };
 const edgeTypes = { elk: ElkOrthogonalEdge };
@@ -130,7 +150,22 @@ export function inspectorFromArch(node: ArchNode): InspectorNode {
   };
 }
 
-export function ArchView({ data, loading, error, audit, impact, onNode, onToggleExpand, onEdge }: Props) {
+export function ArchView({
+  data,
+  loading,
+  error,
+  scope,
+  pendingExpansion,
+  audit,
+  impact,
+  onNode,
+  onToggleExpand,
+  onEnterScope,
+  onForceExpand,
+  onDismissExpansion,
+  onOpenInDsm,
+  onEdge,
+}: Props) {
   const [direction, setDirection] = useState<"DOWN" | "RIGHT">("DOWN");
   const [lod, setLod] = useState<LodLevel>("mid");
   const [viewWidth, setViewWidth] = useState(960);
@@ -190,10 +225,11 @@ export function ArchView({ data, loading, error, audit, impact, onNode, onToggle
             audit,
             impact,
             onToggle: () => onToggleExpand(arch),
+            onEnterScope: () => onEnterScope(arch.path),
           },
         }];
       });
-  }, [data, layout.positions, direction, onToggleExpand, audit, impact]);
+  }, [data, layout.positions, direction, onToggleExpand, onEnterScope, audit, impact]);
 
   const baseEdges = useMemo<ArchFlowEdge[]>(() => {
     if (!data) return [];
@@ -259,6 +295,16 @@ export function ArchView({ data, loading, error, audit, impact, onNode, onToggle
         >{direction === "DOWN" ? "方向: TB ↓" : "方向: LR →"}</button>
         <button className="layout-reset" disabled={!interaction.canReset} onClick={interaction.resetLayout}>重置布局</button>
       </div>
+      <ArchBreadcrumb scope={scope} onEnterScope={onEnterScope} onOpenInDsm={onOpenInDsm} />
+      {pendingExpansion && (
+        <ArchGuardrailBanner
+          pending={pendingExpansion}
+          onOpenInDsm={onOpenInDsm}
+          onEnterScope={onEnterScope}
+          onForceExpand={onForceExpand}
+          onDismiss={onDismissExpansion}
+        />
+      )}
       <ReactFlow
         nodes={interaction.nodes}
         edges={interaction.edges}

@@ -48,6 +48,8 @@ interface Props {
   onReduce(): void;
   onExpandCross(): void;
   onSelect(node: ArchNode): void;
+  /** 与画布同一口径的逐级展开/收起（分组与含文件的目录都可用）。 */
+  onToggleExpand(node: ArchNode): void;
   onClose(): void;
 }
 
@@ -79,6 +81,10 @@ export function LeftSidebar(props: Props) {
   const roots = nodes.filter((node) => !node.parent);
   const childrenOf = (id: string) => nodes.filter((node) => node.parent === id);
 
+  /** 分组与「还有文件」的目录都能在左栏直接展开一层（与画布卡片同口径）。 */
+  const drillable = (node: ArchNode): boolean =>
+    node.kind === "group" || (node.kind === "directory" && node.file_count > 0);
+
   const renderNode = (node: ArchNode, depth = 0): React.ReactNode => {
     const children = childrenOf(node.id);
     const isCollapsed = collapsed.has(node.id);
@@ -101,6 +107,14 @@ export function LeftSidebar(props: Props) {
           <button className={`outline-label ${node.has_cycle ? "cycle" : ""}`} onClick={() => props.onSelect(node)}>
             <span>{node.label}</span><small>{node.kind === "group" ? node.file_count : node.symbol_count}</small>
           </button>
+          {drillable(node) && (
+            <button
+              className="outline-expand"
+              aria-label={props.recipe.expanded.includes(node.path) ? `收起 ${node.label}` : `展开 ${node.label}`}
+              title={props.recipe.expanded.includes(node.path) ? "收起一层" : `展开一层（新增 ${node.direct_child_count} 个直接子项）`}
+              onClick={() => props.onToggleExpand(node)}
+            >{props.recipe.expanded.includes(node.path) ? "−" : "+"}</button>
+          )}
         </div>
         {!isCollapsed && children.map((child) => renderNode(child, depth + 1))}
       </div>

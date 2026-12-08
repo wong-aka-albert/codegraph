@@ -24,6 +24,7 @@ function markup(options: {
       onReduce={noop}
       onExpandCross={noop}
       onSelect={noop}
+      onToggleExpand={noop}
       onClose={noop}
     />,
   );

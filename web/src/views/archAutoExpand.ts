@@ -38,7 +38,7 @@ export function pickAutoExpandGroup(
   }
   if (!dominant) return null;
 
-  const estimated = data.nodes.length + dominant.file_count + dominant.directory_count;
+  const estimated = data.nodes.length + dominant.direct_child_count;
   if (estimated > guardLimit) return null;
   return dominant.path;
 }

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { clientFromLocation } from "./api/client";
 import { archParams } from "./api/params";
-import type { DataClient, SymbolHit, ViewFilters, ViewKind } from "./api/types";
+import type { ArchNode, DataClient, SymbolHit, ViewFilters, ViewKind } from "./api/types";
 import { AuditPanel } from "./components/AuditPanel";
 import { BlastPanel } from "./components/BlastPanel";
 import { LeftSidebar } from "./components/LeftSidebar";
@@ -20,13 +20,13 @@ import {
 } from "./state/navCategories";
 import { defaultRecipe, migrateLegacyRecipe, normalizeRecipe, type ViewRecipe } from "./state/recipe";
 import { parseRecipe, serializeRecipe } from "./state/recipeUrl";
-import { ArchView, inspectorFromArch } from "./views/ArchView";
+import { ArchView, inspectorFromArch, type PendingExpansion } from "./views/ArchView";
 import { pickAutoExpandGroup } from "./views/archAutoExpand";
 import { ButterflyView } from "./views/ButterflyView";
 import { DsmView } from "./views/DsmView";
 import { PathView } from "./views/PathView";
 import { TreemapView } from "./views/TreemapView";
-import { expansionDecision } from "./views/expansion";
+import { assessExpansion, collapseWithDescendants } from "./views/expansion";
 import { initialImpactTargets } from "./views/overlayStyle";
 
 const RECIPE_STORAGE_KEY = "codegraph.view-recipe.v2";
@@ -108,6 +108,8 @@ function Workbench({ client }: { client: DataClient }) {
   const [impactTargets, setImpactTargets] = useState<string[]>([]);
   const [impactDepthLimit, setImpactDepthLimit] = useState(3);
   const [dismissedStale, setDismissedStale] = useState<string | null>(null);
+  /** 触碰软护栏的待确认展开；由画布内横幅处理，绝不弹原生 confirm。 */
+  const [pendingExpansion, setPendingExpansion] = useState<PendingExpansion | null>(null);
   /**
    * 首屏单根自动展开只做一次：URL/缓存里已带 `expanded=` 或用户手动点过
    * `+`／`−` 之后就不再介入。
@@ -266,24 +268,50 @@ function Workbench({ client }: { client: DataClient }) {
       setInspector({ type: "edge", title: `${title} · 明细加载失败: ${detail}`, links: samples });
     });
   };
-  const toggleExpand = (group: import("./api/types").ArchNode) => {
-    if (group.kind !== "group") return;
+  /**
+   * 逐级展开/收起：分组与目录都能点开，一层只放直接子目录与直属文件。
+   *
+   * 超过软护栏时不再弹浏览器原生确认框：改为在画布内挂一条柔性横幅，
+   * 由用户选择「转到该目录 DSM」「进入此目录单独看」或「仍然展开」。
+   */
+  const toggleExpand = (node: ArchNode) => {
+    if (node.kind !== "group" && node.kind !== "directory") return;
     // 用户亲手展开/收起过：首屏自动展开从此不再介入。
     autoExpandedRef.current = true;
-    const expanded = recipe.expanded.includes(group.path);
-    if (!expanded) {
-      const decision = expansionDecision(
-        architecture.data?.nodes.length ?? 0,
-        group,
-        (count) => window.confirm(`活跃节点将触达 ${count}（护栏 250）。确定切换 DSM；取消则先折叠其他容器。`),
-      );
-      if (decision === "switch-dsm") commit({ ...recipe, view: "dsm" });
-      if (decision !== "allow") return;
+    setPendingExpansion(null);
+    if (recipe.expanded.includes(node.path)) {
+      commit({ ...recipe, expanded: collapseWithDescendants(recipe.expanded, node.path) });
+      return;
     }
-    const expanded_containers = expanded
-      ? recipe.expanded.filter((path) => path !== group.path)
-      : [...recipe.expanded, group.path];
-    commit({ ...recipe, expanded: expanded_containers });
+    const assessment = assessExpansion(architecture.data?.nodes.length ?? 0, node);
+    if (assessment.status === "allow") {
+      commit({ ...recipe, expanded: [...recipe.expanded, node.path] });
+      return;
+    }
+    setPendingExpansion({ node, status: assessment.status, projected: assessment.projected });
+  };
+  const forceExpand = (node: ArchNode) => {
+    setPendingExpansion(null);
+    autoExpandedRef.current = true;
+    if (recipe.expanded.includes(node.path)) return;
+    commit({ ...recipe, expanded: [...recipe.expanded, node.path] });
+  };
+  /** 进入某个目录作用域；空作用域即回到「全部」。 */
+  const enterScope = (path: string | null) => {
+    setPendingExpansion(null);
+    autoExpandedRef.current = false;
+    commit({ ...recipe, view: "architecture", archScope: path, expanded: [] });
+  };
+  /** 转到 DSM：目录里有子目录就按目录矩阵看，纯文件目录直接摊平成文件矩阵。 */
+  const openInDsm = (scopePath: string | null, hasSubdirs: boolean) => {
+    setPendingExpansion(null);
+    commit({
+      ...recipe,
+      view: "dsm",
+      dsmScope: scopePath,
+      dsmGranularity: hasSubdirs ? "directory" : "file",
+      dsmLimit: 0,
+    });
   };
   const toggleImpact = () => {
     if (recipe.impact) {
@@ -466,6 +494,7 @@ function Workbench({ client }: { client: DataClient }) {
               onReduce={() => commit({ ...recipe, reduce: !recipe.reduce })}
               onExpandCross={() => commit({ ...recipe, expandCross: !recipe.expandCross })}
               onSelect={(node) => chooseNode(inspectorFromArch(node))}
+              onToggleExpand={toggleExpand}
               onClose={() => setLeftOpen(false)}
             />
             <div
@@ -522,10 +551,16 @@ function Workbench({ client }: { client: DataClient }) {
                 data={architecture.data}
                 loading={architecture.loading}
                 error={architecture.error}
+                scope={recipe.archScope}
+                pendingExpansion={pendingExpansion}
                 audit={audit.data}
                 impact={impact.data}
                 onNode={chooseNode}
                 onToggleExpand={toggleExpand}
+                onEnterScope={enterScope}
+                onForceExpand={forceExpand}
+                onDismissExpansion={() => setPendingExpansion(null)}
+                onOpenInDsm={openInDsm}
                 onEdge={chooseArchEdge}
               />
             )}

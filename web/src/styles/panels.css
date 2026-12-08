@@ -203,3 +203,11 @@
 .impact-row.impact-1 { border-left: 3px solid var(--impact-1); }
 .impact-row.impact-2 { border-left: 3px solid var(--impact-2); }
 .impact-row.impact-3 { border-left: 3px solid var(--impact-3); }
+
+/* 目录大纲里逐级展开一层的按钮（分组与含文件的目录）。 */
+.outline-expand {
+  flex: none; width: 20px; margin-left: 2px;
+  border: 1px solid transparent; border-radius: 5px; background: none;
+  color: var(--text-muted); font-size: 12px; line-height: 1; padding: 3px 0; cursor: pointer;
+}
+.outline-expand:hover { border-color: var(--border-subtle); background: var(--bg-hover); color: var(--text-primary); }
