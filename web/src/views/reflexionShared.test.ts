@@ -105,10 +105,10 @@ const view: ReflexionView = {
 };
 
 describe("域聚类与逻辑反射的展示口径", () => {
-  it("内聚度按百分比四舍五入，错位角标为 0 时不渲染", () => {
+  it("内聚度按百分比四舍五入，可能放错的角标为 0 时不渲染", () => {
     expect(cohesionPercent(cluster())).toBe("83%");
     expect(misplacedLabel(cluster())).toBe("");
-    expect(misplacedLabel(cluster({ misplaced_count: 2 }))).toBe("⚠ 2 错位");
+    expect(misplacedLabel(cluster({ misplaced_count: 2 }))).toBe("⚠ 2 可能放错");
     expect(heterogeneousLabel(cluster())).toBe("");
     expect(heterogeneousLabel(cluster({ heterogeneous: true }))).toBe("跨组复合域");
     expect(clusterTitle(cluster())).toBe("orders · api.rs · 4 文件");
@@ -129,7 +129,7 @@ describe("域聚类与逻辑反射的展示口径", () => {
     expect(divergentClass(-1)).toBe("divergent is-zero");
   });
 
-  it("错位明细把「⚠ N 错位」摊成可点的文件行", () => {
+  it("「⚠ N 可能放错」点开是具体文件、现址与权重", () => {
     const clean = cluster({ misplaced_count: 0, misplaced_files: [] });
     expect(misplacedDetail(clean)).toBeNull();
     expect(inspectorFromCluster(clean).details).toBeUndefined();
@@ -156,15 +156,15 @@ describe("域聚类与逻辑反射的展示口径", () => {
         },
       ],
     }));
-    expect(detail?.title).toBe("错位候选 · 3");
+    expect(detail?.title).toBe("可能放错目录的文件 · 3");
     expect(detail?.items).toHaveLength(1);
     expect(detail?.items[0]).toEqual({
       label: "web/src/views/arch/ArchCanvas.tsx",
-      note: "归 web · 域内 6.5 / 组内 0.5",
+      note: "现在在 web · 本域 6.5 / 本目录 0.5",
       file: "web/src/state/recipe.ts",
       line: 42,
     });
-    expect(detail?.hint).toContain("另有 2 条未列出");
+    expect(detail?.hint).toContain("另外 2 个没列");
     expect(inspectorFromCluster(cluster({ misplaced_count: 1, misplaced_files: [] })).details)
       .toHaveLength(1);
   });

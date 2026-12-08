@@ -99,7 +99,7 @@ describe("右侧检视器：源码 | 引用 双标签与跨视图枢纽", () => 
     expect(html).not.toContain('class="degree-cards');
   });
 
-  it("带明细的节点（业务域错位候选）在检视器里逐行列出并可点", () => {
+  it("带明细的节点（业务域可能放错的文件）在检视器里逐行列出并可点", () => {
     const html = markup({
       type: "node",
       node: node({
@@ -111,12 +111,12 @@ describe("右侧检视器：源码 | 引用 双标签与跨视图枢纽", () => 
         end_line: 900,
         details: [
           {
-            title: "错位候选 · 2",
-            hint: "这些文件与这个业务域的耦合强于自身物理目录。",
+            title: "可能放错目录的文件 · 2",
+            hint: "这些文件跟本域的来往比跟自己所在目录还多。",
             items: [
               {
                 label: "web/src/views/arch/ArchCanvas.tsx",
-                note: "归 web · 域内 6.5 / 组内 0.5",
+                note: "现在在 web · 本域 6.5 / 本目录 0.5",
                 file: "web/src/state/recipe.ts",
                 line: 42,
               },
@@ -127,8 +127,8 @@ describe("右侧检视器：源码 | 引用 双标签与跨视图枢纽", () => 
       }),
     }, handlers);
     expect(html).toContain('class="inspector-details"');
-    expect(html).toContain("错位候选 · 2");
-    expect(html).toContain("域内 6.5 / 组内 0.5");
+    expect(html).toContain("可能放错目录的文件 · 2");
+    expect(html).toContain("本域 6.5 / 本目录 0.5");
     expect(html).toContain("ArchCanvas.tsx");
     // 有证据的行可点，没有位置的行禁用（不假装能跳）。
     expect(html).toContain('class="detail-row"');

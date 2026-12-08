@@ -77,7 +77,7 @@ type ClusterCardNode = Node<
   {
     cluster: ClusterNode;
     onFile(file: string): void;
-    /** 点「⚠ N 错位」时把明细摊开在右侧检视器。 */
+    /** 点「⚠ N 可能放错」时把明细摊开在右侧检视器。 */
     onInspect(): void;
   } & Record<string, unknown>,
   "clusterCard"
@@ -112,7 +112,7 @@ function ClusterCard({ data, selected }: NodeProps<ClusterCardNode>) {
           <button
             type="button"
             className="misplaced-badge nodrag"
-            title={`看 ${cluster.misplaced_count} 个错位文件：与这个域的耦合强于自身物理目录`}
+            title={`看看这 ${cluster.misplaced_count} 个文件为什么可疑`}
             onClick={(event) => {
               event.stopPropagation();
               data.onInspect();

@@ -42,15 +42,15 @@ export function clusterTitle(cluster: ClusterNode): string {
   return `${cluster.label} · ${cluster.file_count} 文件`;
 }
 
-/** 错位角标：没有错位候选时给空串，调用方据此不渲染角标。 */
+/** 可能放错位置的文件角标：没有候选时给空串，调用方据此不渲染角标。 */
 export function misplacedLabel(cluster: ClusterNode): string {
   if (cluster.misplaced_count === 0) return "";
-  return `⚠ ${cluster.misplaced_count} 错位`;
+  return `⚠ ${cluster.misplaced_count} 可能放错`;
 }
 
 /**
  * 复合域角标：占优物理分组不足 60% 时，这个域横跨多个 crate，
- * core 不做错位诊断（没有唯一物理归属），UI 也不显示「N 错位」。
+ * core 不做这个诊断（没有唯一物理归属），UI 也不显示角标。
  */
 export function heterogeneousLabel(cluster: ClusterNode): string {
   return cluster.heterogeneous ? "跨组复合域" : "";
@@ -126,11 +126,11 @@ export function clusterBudgetError(view: Pick<ClusterView, "clusters">): string 
 }
 
 /**
- * 错位候选的可读明细。
+ * 「可能放错位置的文件」明细。
  *
- * 卡片上的 `⚠ N 错位` 只是个计数，真正「哪个文件错位、为什么」必须点开能看到；
- * `misplaced_files` 由 core 按权重排序给出（最多 20 条），这里原样透出并带上
- * 第一条位置证据，点一下就能跳到源码。
+ * 判定:这个文件与本域的来往比与自己所在目录还多。卡片上的 `⚠ N 可能放错` 只是个
+ * 计数，点开必须能看到具体是哪些文件、现在在哪、凭什么可疑，并一键跳到证据行。
+ * `misplaced_files` 由 core 按权重排序给出（最多 20 条）。
  */
 export function misplacedDetail(cluster: ClusterNode): InspectorDetailSection | null {
   if (cluster.misplaced_count === 0) return null;
@@ -138,16 +138,16 @@ export function misplacedDetail(cluster: ClusterNode): InspectorDetailSection | 
     const evidence = entry.evidence[0];
     return {
       label: entry.file,
-      note: `归 ${entry.group} · 域内 ${entry.to_cluster_weight.toFixed(1)} / 组内 ${entry.to_group_weight.toFixed(1)}`,
+      note: `现在在 ${entry.group} · 本域 ${entry.to_cluster_weight.toFixed(1)} / 本目录 ${entry.to_group_weight.toFixed(1)}`,
       ...(evidence?.file ? { file: evidence.file, line: evidence.line } : {}),
     };
   });
   const omitted = cluster.misplaced_count - items.length;
   return {
-    title: `错位候选 · ${cluster.misplaced_count}`,
+    title: `可能放错目录的文件 · ${cluster.misplaced_count}`,
     hint: omitted > 0
-      ? `这些文件与这个业务域的耦合强于自身物理目录，按权重取前 ${items.length} 条，另有 ${omitted} 条未列出。`
-      : "这些文件与这个业务域的耦合强于自身物理目录：它们更属于这个域，却不在占优目录下。",
+      ? `这些文件跟本域的来往比跟自己所在目录还多，按来往多少只列前 ${items.length} 个，另外 ${omitted} 个没列。`
+      : "这些文件跟本域的来往比跟自己所在目录还多，可能放错了地方。",
     items,
   };
 }

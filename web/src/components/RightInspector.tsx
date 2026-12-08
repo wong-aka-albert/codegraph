@@ -417,7 +417,14 @@ export function RightInspector({
           {selectedNode.parent_scope && <div className="scope-card">作用域 · {selectedNode.parent_scope}</div>}
           {selectedNode.file && <div className="location-card tabular">{selectedNode.file}:{selectedNode.line}–{selectedNode.end_line}</div>}
           {selectedNode.signature && <pre className="signature-card">{selectedNode.signature}</pre>}
-          {showDegrees && (
+          {showDegrees && selectedNode?.kind === "domain" && (
+            <div className="degree-cards tabular">
+              <span className="degree-static">
+                跨域连线 {degreeIn ?? 0} 条
+              </span>
+            </div>
+          )}
+          {showDegrees && selectedNode?.kind !== "domain" && (
             <div className="degree-cards tabular">
               {canContext ? (
                 <>
@@ -442,7 +449,7 @@ export function RightInspector({
           {selectedNode && !canContext && (
             <div className="context-filter-hint">
               {selectedNode.kind === "domain"
-                ? "这是业务域分组节点，没有符号级引用；跨域依赖请点画布上的聚合边查看明细。"
+                ? "这是整个业务域，不是某个函数或文件，所以没有「谁引用了它」的清单；域和域之间的连线在画布上看。"
                 : "这是模块/目录分组节点，没有符号级引用；跨组依赖请点画布上的聚合边查看明细。"}
             </div>
           )}
@@ -459,7 +466,7 @@ export function RightInspector({
               type="button"
               className="detail-row"
               disabled={!item.file}
-              title={item.file ? `${item.file}:${item.line ?? 1} · 查看源码` : item.label}
+              title={item.file ? `跳到 ${item.file}:${item.line ?? 1}` : item.label}
               onClick={() => {
                 if (!item.file) return;
                 onSource(item.file, item.line ?? 1);
