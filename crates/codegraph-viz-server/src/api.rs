@@ -416,6 +416,7 @@ impl Bridge {
                         filters: filters(&query, FilterOptions::default()),
                         granularity,
                         limit: query.usize("limit", 1_000)?.clamp(1, 2_000),
+                        scope: None,
                     },
                 );
                 Ok(ApiResponse::json(200, view))

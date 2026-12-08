@@ -60,7 +60,9 @@ pub use domain::{
     DomainContainer, DomainEdge, DomainEdgeKind, DomainModelView, DomainOptions, DomainRole,
     DomainTypeNode, domain_model_view,
 };
-pub use dsm::{DsmCell, DsmCycleBlock, DsmGranularity, DsmItem, DsmOptions, DsmView, dsm_view};
+pub use dsm::{
+    DSM_MAX_LIMIT, DsmCell, DsmCycleBlock, DsmGranularity, DsmItem, DsmOptions, DsmView, dsm_view,
+};
 pub use events::{
     DEFAULT_EVENT_LIMIT, EventBroker, EventChannelCard, EventChannelHealth, EventContainer,
     EventEdge, EventPartyNode, EventSide, EventSummary, EventsOptions, EventsView, MAX_EVENT_EDGES,
@@ -237,6 +239,14 @@ pub struct ViewRecipe {
     pub to: Option<String>,
     /// 展开的容器路径。
     pub expanded_containers: Vec<String>,
+    /// 架构图目录作用域(None 表示全仓顶层分组)。
+    pub arch_scope: Option<String>,
+    /// DSM 聚合粒度。
+    pub dsm_granularity: DsmGranularity,
+    /// DSM 目录作用域前缀(None 表示全仓)。
+    pub dsm_scope: Option<String>,
+    /// DSM 行列上限;0 表示全部(受 [`DSM_MAX_LIMIT`] 封顶)。
+    pub dsm_limit: usize,
     /// 共用过滤器。
     pub filters: FilterOptions,
     /// 是否隐藏传递冗余边。
@@ -305,6 +315,10 @@ impl Default for ViewRecipe {
             from: None,
             to: None,
             expanded_containers: Vec::new(),
+            arch_scope: None,
+            dsm_granularity: DsmGranularity::Group,
+            dsm_scope: None,
+            dsm_limit: 0,
             filters: FilterOptions::default(),
             reduce: false,
             expand_cross_edges: false,
@@ -343,6 +357,11 @@ impl ViewRecipe {
     pub fn normalize(&mut self) {
         self.expanded_containers.sort();
         self.expanded_containers.dedup();
+        self.arch_scope = arch::normalize_scope(self.arch_scope.as_deref());
+        self.dsm_scope = arch::normalize_scope(self.dsm_scope.as_deref());
+        if self.dsm_limit > 0 {
+            self.dsm_limit = self.dsm_limit.clamp(1, DSM_MAX_LIMIT);
+        }
         self.filters
             .relations
             .sort_by_key(|relation| relation.as_str());

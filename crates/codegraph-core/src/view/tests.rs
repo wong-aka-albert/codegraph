@@ -733,6 +733,18 @@ fn grouping_and_recipe_are_stable() {
     assert_eq!(recipe.flow_depth, 5);
     assert!(recipe.hide_scaffolding);
     assert!(recipe.filters.relations.contains(&Relation::HasField));
+    assert_eq!(ViewRecipe::default().dsm_limit, 0);
+    assert_eq!(ViewRecipe::default().dsm_granularity, DsmGranularity::Group);
+    let mut scoped = ViewRecipe {
+        arch_scope: Some("/src/api/".into()),
+        dsm_scope: Some(" . ".into()),
+        dsm_limit: 50_000,
+        ..ViewRecipe::default()
+    };
+    scoped.normalize();
+    assert_eq!(scoped.arch_scope.as_deref(), Some("src/api"));
+    assert_eq!(scoped.dsm_scope, None, "`.` 归一化为无作用域");
+    assert_eq!(scoped.dsm_limit, DSM_MAX_LIMIT);
 
     let legacy: ViewRecipe = serde_json::from_str("{\"view\":\"domain\"}").expect("旧配方兼容");
     assert_eq!(legacy.view, ViewKind::Domain);
@@ -749,6 +761,11 @@ fn grouping_and_recipe_are_stable() {
     assert_eq!(legacy.data_scope, None);
     assert!(!legacy.shared_writes_only);
     assert_eq!(legacy.erd_hops, 1);
+    // DSM/架构作用域的新字段对旧配方全部取默认值。
+    assert_eq!(legacy.arch_scope, None);
+    assert_eq!(legacy.dsm_scope, None);
+    assert_eq!(legacy.dsm_granularity, DsmGranularity::Group);
+    assert_eq!(legacy.dsm_limit, 0);
 }
 
 #[test]
@@ -1177,5 +1194,151 @@ fn arch_scope_focuses_into_subdirectory_as_root() {
                 .nodes
                 .iter()
                 .all(|node| node.path.starts_with("src/a"))
+    );
+}
+
+/// 默认 `limit = 0` 必须是「全部不截断」,而不是退回某个历史默认值。
+#[test]
+fn dsm_limit_zero_returns_all_items_beyond_2000() {
+    let mut graph = Graph::new();
+    for index in 0..2_100 {
+        add_file(&mut graph, &format!("pkg{}/mod_{index}.rs", index % 7), 10);
+    }
+    let alpha = add_symbol(&mut graph, "pkg0/mod_0.rs", "alpha", NodeKind::Function, 2);
+    let beta = add_symbol(&mut graph, "pkg1/mod_1.rs", "beta", NodeKind::Function, 2);
+    add_edge(
+        &mut graph,
+        &alpha,
+        &beta,
+        Relation::Calls,
+        "pkg0/mod_0.rs",
+        3,
+    );
+
+    let full = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::File,
+            ..DsmOptions::default()
+        },
+    );
+    assert_eq!(DsmOptions::default().limit, 0);
+    assert_eq!(full.items.len(), 2_100);
+    assert!(!full.truncated);
+    assert_eq!(full.total_items, 2_100);
+
+    let capped = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::File,
+            limit: 500,
+            ..DsmOptions::default()
+        },
+    );
+    assert_eq!(capped.items.len(), 500);
+    assert!(capped.truncated);
+    assert_eq!(capped.total_items, 2_100);
+}
+
+/// 目录粒度 + 作用域下钻:作用域内按直接子目录分桶,钻到只有直属文件的目录时自动摊平成文件项。
+#[test]
+fn dsm_directory_granularity_and_scope_drilldown() {
+    let mut graph = Graph::new();
+    for path in [
+        "src/api/routes.rs",
+        "src/api/auth.rs",
+        "src/db/repo.rs",
+        "src/main.rs",
+        "deploy/job.sh",
+    ] {
+        add_file(&mut graph, path, 10);
+    }
+    let main = add_symbol(&mut graph, "src/main.rs", "main", NodeKind::Function, 2);
+    let routes = add_symbol(
+        &mut graph,
+        "src/api/routes.rs",
+        "routes",
+        NodeKind::Function,
+        2,
+    );
+    let repo = add_symbol(&mut graph, "src/db/repo.rs", "repo", NodeKind::Function, 2);
+    add_edge(
+        &mut graph,
+        &main,
+        &routes,
+        Relation::Calls,
+        "src/main.rs",
+        3,
+    );
+    add_edge(
+        &mut graph,
+        &routes,
+        &repo,
+        Relation::Calls,
+        "src/api/routes.rs",
+        3,
+    );
+
+    let ids = |view: &DsmView| {
+        let mut ids: Vec<String> = view.items.iter().map(|item| item.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    let has_cell = |view: &DsmView, src: &str, dst: &str| {
+        let row = view
+            .items
+            .iter()
+            .position(|item| item.id == src)
+            .unwrap_or_else(|| panic!("缺少行 {src}"));
+        let column = view
+            .items
+            .iter()
+            .position(|item| item.id == dst)
+            .unwrap_or_else(|| panic!("缺少列 {dst}"));
+        view.cells
+            .iter()
+            .any(|cell| cell.row == row && cell.column == column)
+    };
+
+    let scoped = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::Directory,
+            scope: Some("src".into()),
+            ..DsmOptions::default()
+        },
+    );
+    assert_eq!(scoped.scope.as_deref(), Some("src"));
+    assert_eq!(
+        ids(&scoped),
+        vec!["dir:src/api", "dir:src/db", "file:src/main.rs"]
+    );
+    assert!(has_cell(&scoped, "file:src/main.rs", "dir:src/api"));
+    assert!(has_cell(&scoped, "dir:src/api", "dir:src/db"));
+
+    let drilled = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::Directory,
+            scope: Some("src/api".into()),
+            ..DsmOptions::default()
+        },
+    );
+    assert_eq!(
+        ids(&drilled),
+        vec!["file:src/api/auth.rs", "file:src/api/routes.rs"],
+        "目录下只有直属文件时必须摊平成文件项,不能退化成 1×1 黑盒"
+    );
+
+    let unscoped = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::Directory,
+            ..DsmOptions::default()
+        },
+    );
+    assert_eq!(
+        ids(&unscoped),
+        vec!["dir:deploy", "dir:src", "dir:src/api", "dir:src/db"]
     );
 }

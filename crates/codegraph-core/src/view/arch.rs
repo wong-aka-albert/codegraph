@@ -831,7 +831,8 @@ fn is_pure_module_declaration(link: &DependencyLink) -> bool {
     direct_file || direct_module
 }
 
-fn relative_in_group<'a>(group: &str, file: &'a str) -> &'a str {
+/// 文件相对于所属容器的逻辑路径(不含容器前缀)。
+pub(crate) fn relative_in_group<'a>(group: &str, file: &'a str) -> &'a str {
     file.strip_prefix(group)
         .and_then(|rest| rest.strip_prefix('/'))
         .unwrap_or(file)

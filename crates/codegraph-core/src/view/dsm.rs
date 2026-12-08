@@ -6,19 +6,27 @@ use crate::ordered::{OrderedMap, OrderedSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::arch::{ArchNodeKind, DependencyLink, dependency_links, symbol_counts};
+use super::arch::{
+    ArchNodeKind, DependencyLink, dependency_links, file_in_scope, normalize_scope,
+    relative_in_group, symbol_counts,
+};
 use super::topology::Topology;
 use super::{FilterOptions, group_of, label_of_group};
 use crate::graph::{Graph, Node, NodeKind};
 use crate::query::PathEdge;
 
+/// DSM 矩阵安全上限(稀疏单元格 + Canvas 2D 虚拟视口可流畅支撑 20,000 行/列)。
+pub const DSM_MAX_LIMIT: usize = 20_000;
+
 /// DSM 的聚合粒度。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DsmGranularity {
-    /// 顶层分组。
+    /// 顶层分组(或当前 `scope` 下的直接子模块)。
     #[default]
     Group,
+    /// 目录/子模块粒度。
+    Directory,
     /// 文件。
     File,
 }
@@ -29,10 +37,12 @@ pub enum DsmGranularity {
 pub struct DsmOptions {
     /// 降噪与关系过滤。
     pub filters: FilterOptions,
-    /// 分组或文件矩阵。
+    /// 分组、目录或文件矩阵。
     pub granularity: DsmGranularity,
-    /// 最大行列数（1–2,000）。
+    /// 最大行列数;`0` 表示全部(受 [`DSM_MAX_LIMIT`] 封顶)。
     pub limit: usize,
+    /// 可选作用域目录前缀(如 `"src"` 或 `"src/api"`);给出时仅矩阵化该目录内部依赖。
+    pub scope: Option<String>,
 }
 
 impl Default for DsmOptions {
@@ -40,7 +50,8 @@ impl Default for DsmOptions {
         Self {
             filters: FilterOptions::default(),
             granularity: DsmGranularity::Group,
-            limit: 1_000,
+            limit: 0,
+            scope: None,
         }
     }
 }
@@ -52,7 +63,7 @@ pub struct DsmItem {
     pub id: String,
     /// 短名。
     pub label: String,
-    /// 分组或文件路径。
+    /// 分组、目录或文件路径。
     pub path: String,
     /// 节点种类。
     pub kind: ArchNodeKind,
@@ -73,28 +84,28 @@ pub struct DsmItem {
 /// 稀疏矩阵单元格。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DsmCell {
-    /// 起点项下标（行）。
+    /// 起点项下标(行)。
     pub row: usize,
-    /// 终点项下标（列）。
+    /// 终点项下标(列)。
     pub column: usize,
     /// 去重后的引用数。
     pub count: usize,
     /// 是否位于循环 SCC 内。
     pub is_cycle: bool,
-    /// 是否落在右上三角；非环依赖正常应全在左下。
+    /// 是否落在右上三角;非环依赖正常应全在左下。
     pub in_upper_triangle: bool,
     /// 最多 10 条精确引用证据。
     pub sample_callsites: Vec<PathEdge>,
 }
 
-/// 主对角线上的循环块，`end` 为开区间。
+/// 主对角线上的循环块,`end` 为开区间。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DsmCycleBlock {
     /// SCC 编号。
     pub scc_id: usize,
     /// 起始下标。
     pub start: usize,
-    /// 结束下标（不含）。
+    /// 结束下标(不含)。
     pub end: usize,
     /// 块内节点 ID。
     pub items: Vec<String>,
@@ -105,15 +116,18 @@ pub struct DsmCycleBlock {
 pub struct DsmView {
     /// 三角化后的行列项。
     pub items: Vec<DsmItem>,
-    /// 非零单元格，按 row/column 排序。
+    /// 非零单元格,按 row/column 排序。
     pub cells: Vec<DsmCell>,
     /// 对角线循环块。
     pub cycle_blocks: Vec<DsmCycleBlock>,
     /// 是否达到行列数上限。
     pub truncated: bool,
-    /// 截断前的分组/文件总数（用于诚实地写出「已显示 N / 总数」）。
+    /// 截断前的分组/文件总数(用于诚实地写出「已显示 N / 总数」)。
     #[serde(default)]
     pub total_items: usize,
+    /// 回显归一化后的作用域目录前缀(无作用域时省略)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 #[derive(Default)]
@@ -123,24 +137,75 @@ struct CellAccumulator {
     samples: Vec<PathEdge>,
 }
 
-/// 计算三角化 DSM；缩点拓扑反转后，无环 src→dst 全落在左下三角。
+/// 一行/一列的分桶累计,`file_to_item` 与它是唯一真值来源。
+struct Bucket {
+    id: String,
+    label: String,
+    path: String,
+    kind: ArchNodeKind,
+    file_count: usize,
+    symbol_count: usize,
+    loc: u64,
+    degree: usize,
+}
+
+/// 计算三角化 DSM;缩点拓扑反转后,无环 src→dst 全落在左下三角。
 pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
     let filters = &options.filters;
-    let links = dependency_links(graph, filters);
+    let scope = normalize_scope(options.scope.as_deref());
+    let scope_ref = scope.as_deref();
+    let links: Vec<DependencyLink> = dependency_links(graph, filters)
+        .into_iter()
+        .filter(|link| {
+            file_in_scope(&link.src_file, scope_ref) && file_in_scope(&link.dst_file, scope_ref)
+        })
+        .collect();
     let symbol_counts = symbol_counts(graph, filters);
     let files: Vec<Node> = graph
         .nodes()
         .filter(|node| node.kind == NodeKind::File && filters.allows_node(node))
+        .filter(|node| file_in_scope(&node.file, scope_ref))
         .cloned()
         .collect();
-    let limit = options.limit.clamp(1, 2_000);
-    // 截断时优先保留耦合最重的行/列：按路径字典序切前 N 会让大仓库的矩阵
-    // 只剩"文件名靠前"的那一段，看起来像项目真的没有别的依赖。
-    let degree = link_degree(&links);
-    let (mut items, selected_files, truncated, total_items) = match options.granularity {
-        DsmGranularity::Group => group_items(&files, &symbol_counts, &degree, limit),
-        DsmGranularity::File => file_items(files, &symbol_counts, &degree, limit),
+    let limit = if options.limit == 0 {
+        DSM_MAX_LIMIT
+    } else {
+        options.limit.clamp(1, DSM_MAX_LIMIT)
     };
+    // 截断时优先保留耦合最重的行/列:按路径字典序切前 N 会让大仓库的矩阵
+    // 只剩"文件名靠前"的那一段,看起来像项目真的没有别的依赖。
+    let degree = link_degree(&links);
+    let (mut buckets, file_to_item) = buckets(
+        &files,
+        &symbol_counts,
+        &degree,
+        options.granularity,
+        scope_ref,
+    );
+    let total_items = buckets.len();
+    let truncated = total_items > limit;
+    buckets.sort_by(|left, right| {
+        right
+            .degree
+            .cmp(&left.degree)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    buckets.truncate(limit);
+    let mut items: Vec<DsmItem> = buckets
+        .into_iter()
+        .map(|bucket| DsmItem {
+            id: bucket.id,
+            label: bucket.label,
+            path: bucket.path,
+            kind: bucket.kind,
+            file_count: bucket.file_count,
+            symbol_count: bucket.symbol_count,
+            loc: bucket.loc,
+            scc_id: None,
+            topo_layer: 0,
+            is_cycle: false,
+        })
+        .collect();
     let selected_items: OrderedSet<String> = items.iter().map(|item| item.id.clone()).collect();
     let mut adjacency: OrderedMap<String, OrderedSet<String>> = items
         .iter()
@@ -148,17 +213,20 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
         .collect();
     let mut cells: OrderedMap<(String, String), CellAccumulator> = OrderedMap::new();
     for link in links {
-        let Some((src, dst)) = projected_pair(&link, options.granularity, &selected_files) else {
+        let (Some(src), Some(dst)) = (
+            file_to_item.get(&link.src_file),
+            file_to_item.get(&link.dst_file),
+        ) else {
             continue;
         };
-        if src == dst || !selected_items.contains(&src) || !selected_items.contains(&dst) {
+        if src == dst || !selected_items.contains(src) || !selected_items.contains(dst) {
             continue;
         }
         adjacency
             .entry(src.clone())
             .or_default()
             .insert(dst.clone());
-        let accumulator = cells.entry((src, dst)).or_default();
+        let accumulator = cells.entry((src.clone(), dst.clone())).or_default();
         if accumulator.seen.insert(link.evidence.clone()) {
             accumulator.count += 1;
             accumulator.samples.push(link.evidence);
@@ -202,6 +270,8 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
     }
     items.sort_by_key(|item| positions.get(&item.id).copied().unwrap_or(usize::MAX));
 
+    // 大矩阵逐格只留少量样本:计数与环标记精度不变,JSON 体积与首屏可交互性显著改善。
+    let sample_cap = if items.len() > 1_000 { 3 } else { 10 };
     let mut sparse_cells: Vec<DsmCell> = cells
         .into_iter()
         .filter_map(|((src, dst), mut accumulator)| {
@@ -209,7 +279,7 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
             let column = positions.get(&dst).copied()?;
             accumulator.samples.sort_by(super::arch::compare_evidence);
             accumulator.samples.dedup();
-            accumulator.samples.truncate(10);
+            accumulator.samples.truncate(sample_cap);
             Some(DsmCell {
                 row,
                 column,
@@ -231,10 +301,11 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
         cycle_blocks,
         truncated,
         total_items,
+        scope,
     }
 }
 
-/// 文件参与的去重引用条数（出边 + 入边）；仅用于稳定排序，不进入序列化结果。
+/// 文件参与的去重引用条数(出边 + 入边);仅用于稳定排序,不进入序列化结果。
 fn link_degree(links: &[DependencyLink]) -> OrderedMap<String, usize> {
     let mut degree: OrderedMap<String, usize> = OrderedMap::new();
     for link in links {
@@ -244,112 +315,105 @@ fn link_degree(links: &[DependencyLink]) -> OrderedMap<String, usize> {
     degree
 }
 
-fn group_items(
+/// 按粒度(与作用域)把文件分桶;返回分桶累计与「文件 → 行/列 ID」映射。
+fn buckets(
     files: &[Node],
     symbol_counts: &OrderedMap<String, usize>,
     degree: &OrderedMap<String, usize>,
-    limit: usize,
-) -> (Vec<DsmItem>, OrderedSet<String>, bool, usize) {
-    let mut grouped: OrderedMap<String, Vec<&Node>> = OrderedMap::new();
-    for file in files {
-        grouped.entry(group_of(&file.file)).or_default().push(file);
-    }
-    let total_items = grouped.len();
-    let truncated = total_items > limit;
-    // 分组强度 = 组内文件的出入引用总数；同分再按分组路径，保证确定性。
-    let mut ranked: Vec<(String, Vec<&Node>)> = grouped.into_iter().collect();
-    ranked.sort_by(|(left_group, left_files), (right_group, right_files)| {
-        let left_degree: usize = left_files
-            .iter()
-            .map(|file| degree.get(&file.file).copied().unwrap_or(0))
-            .sum();
-        let right_degree: usize = right_files
-            .iter()
-            .map(|file| degree.get(&file.file).copied().unwrap_or(0))
-            .sum();
-        right_degree
-            .cmp(&left_degree)
-            .then_with(|| left_group.cmp(right_group))
-    });
-    let selected_files: OrderedSet<String> = ranked
-        .iter()
-        .take(limit)
-        .flat_map(|(_, files)| files.iter().map(|file| file.file.clone()))
-        .collect();
-    let items = ranked
-        .into_iter()
-        .take(limit)
-        .map(|(group, files)| DsmItem {
-            id: format!("group:{group}"),
-            label: label_of_group(&group),
-            path: group.clone(),
-            kind: ArchNodeKind::Group,
-            file_count: files.len(),
-            symbol_count: files
-                .iter()
-                .map(|file| symbol_counts.get(&file.file).copied().unwrap_or(0))
-                .sum(),
-            loc: files.iter().map(|file| u64::from(file.end_line)).sum(),
-            scc_id: None,
-            topo_layer: 0,
-            is_cycle: false,
-        })
-        .collect();
-    (items, selected_files, truncated, total_items)
-}
-
-fn file_items(
-    mut files: Vec<Node>,
-    symbol_counts: &OrderedMap<String, usize>,
-    degree: &OrderedMap<String, usize>,
-    limit: usize,
-) -> (Vec<DsmItem>, OrderedSet<String>, bool, usize) {
-    let total_items = files.len();
-    // 耦合最重的文件先占坑；同分按路径，切片结果对同一份图完全确定。
-    files.sort_by(|left, right| {
-        let left_degree = degree.get(&left.file).copied().unwrap_or(0);
-        let right_degree = degree.get(&right.file).copied().unwrap_or(0);
-        right_degree
-            .cmp(&left_degree)
-            .then_with(|| left.file.cmp(&right.file))
-    });
-    let truncated = total_items > limit;
-    files.truncate(limit);
-    let selected_files = files.iter().map(|file| file.file.clone()).collect();
-    let items = files
-        .into_iter()
-        .map(|file| DsmItem {
-            id: file.id.clone(),
-            label: file.label.clone(),
-            path: file.file.clone(),
-            kind: ArchNodeKind::File,
-            file_count: 1,
-            symbol_count: symbol_counts.get(&file.file).copied().unwrap_or(0),
-            loc: u64::from(file.end_line),
-            scc_id: None,
-            topo_layer: 0,
-            is_cycle: false,
-        })
-        .collect();
-    (items, selected_files, truncated, total_items)
-}
-
-fn projected_pair(
-    link: &DependencyLink,
     granularity: DsmGranularity,
-    selected_files: &OrderedSet<String>,
-) -> Option<(String, String)> {
-    if !selected_files.contains(&link.src_file) || !selected_files.contains(&link.dst_file) {
-        return None;
+    scope: Option<&str>,
+) -> (Vec<Bucket>, OrderedMap<String, String>) {
+    let mut by_id: OrderedMap<String, Bucket> = OrderedMap::new();
+    let mut file_to_item: OrderedMap<String, String> = OrderedMap::new();
+    for file in files {
+        let (id, kind, path, label) = bucket_of(file, granularity, scope);
+        let bucket = by_id.entry(id.clone()).or_insert_with(|| Bucket {
+            id: id.clone(),
+            label,
+            path,
+            kind,
+            file_count: 0,
+            symbol_count: 0,
+            loc: 0,
+            degree: 0,
+        });
+        bucket.file_count += 1;
+        bucket.symbol_count += symbol_counts.get(&file.file).copied().unwrap_or(0);
+        bucket.loc += u64::from(file.end_line);
+        bucket.degree += degree.get(&file.file).copied().unwrap_or(0);
+        file_to_item.insert(file.file.clone(), id);
     }
-    Some(match granularity {
-        DsmGranularity::Group => (
-            format!("group:{}", group_of(&link.src_file)),
-            format!("group:{}", group_of(&link.dst_file)),
-        ),
+    (by_id.into_values().collect(), file_to_item)
+}
+
+/// 单个文件落到哪一行/列。
+///
+/// - 有作用域时:作用域直接下一级子目录成 `dir:{scope}/{child}`,作用域直属文件成 `file:` 项;
+/// - 无作用域时:`Group` 按 [`group_of`] 分桶,`Directory` 按直接父目录分桶,`File` 每个文件一项。
+fn bucket_of(
+    file: &Node,
+    granularity: DsmGranularity,
+    scope: Option<&str>,
+) -> (String, ArchNodeKind, String, String) {
+    let path = file.file.as_str();
+    if let Some(scope) = scope {
+        let relative = relative_in_group(scope, path);
+        return match relative.split_once('/') {
+            Some((segment, _)) => {
+                let directory = format!("{scope}/{segment}");
+                (
+                    format!("dir:{directory}"),
+                    ArchNodeKind::Directory,
+                    directory,
+                    segment.to_string(),
+                )
+            }
+            None => (
+                file.id.clone(),
+                ArchNodeKind::File,
+                path.to_string(),
+                file.label.clone(),
+            ),
+        };
+    }
+    match granularity {
+        DsmGranularity::Group => {
+            let group = group_of(path);
+            (
+                format!("group:{group}"),
+                ArchNodeKind::Group,
+                group.clone(),
+                label_of_group(&group),
+            )
+        }
+        DsmGranularity::Directory => match path.rsplit_once('/') {
+            Some((parent, _)) => (
+                format!("dir:{parent}"),
+                ArchNodeKind::Directory,
+                parent.to_string(),
+                last_segment(parent),
+            ),
+            None => (
+                file.id.clone(),
+                ArchNodeKind::File,
+                path.to_string(),
+                file.label.clone(),
+            ),
+        },
         DsmGranularity::File => (
-            format!("file:{}", link.src_file),
-            format!("file:{}", link.dst_file),
+            file.id.clone(),
+            ArchNodeKind::File,
+            path.to_string(),
+            file.label.clone(),
         ),
-    })
+    }
+}
+
+/// 路径最后一段;`(root)` 之类没有分隔符的路径原样返回。
+fn last_segment(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or(path)
+        .to_string()
 }
