@@ -13,10 +13,10 @@ const client = {
 
 function node(overrides: Partial<InspectorNode> = {}): InspectorNode {
   return {
-    id: "crates/codegraph-core/src/view/arch.rs::architecture_view",
+    id: "crates/karta-core/src/view/arch.rs::architecture_view",
     label: "architecture_view",
     kind: "function",
-    file: "crates/codegraph-core/src/view/arch.rs",
+    file: "crates/karta-core/src/view/arch.rs",
     line: 41,
     end_line: 96,
     ...overrides,

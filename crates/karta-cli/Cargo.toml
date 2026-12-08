@@ -1,0 +1,25 @@
+[package]
+name = "karta-cli"
+description = "Command-line entry for indexing and querying code graphs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "karta"
+path = "src/main.rs"
+
+[dependencies]
+karta-core = { path = "../karta-core" }
+karta-artifacts = { path = "../karta-artifacts" }
+karta-mcp = { path = "../karta-mcp" }
+karta-rust = { path = "../karta-rust" }
+karta-langs = { path = "../karta-langs" }
+karta-viz-server = { path = "../karta-viz-server" }
+clap = { workspace = true }
+notify = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

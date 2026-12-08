@@ -78,8 +78,8 @@ exclude = []
     expect(() => parseArchSpec("id core")).toThrow(/期望 key = value/);
   });
 
-  it("能解析本仓库的 codegraph.arch.toml", () => {
-    const text = readFileSync(resolve(process.cwd(), "..", "codegraph.arch.toml"), "utf8");
+  it("能解析本仓库的 karta.arch.toml", () => {
+    const text = readFileSync(resolve(process.cwd(), "..", "karta.arch.toml"), "utf8");
     const spec = parseArchSpec(text);
     expect(spec.version).toBe(1);
     expect(spec.modules.length).toBeGreaterThanOrEqual(8);

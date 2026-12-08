@@ -41,17 +41,17 @@ describe("导出参数与 Markdown 围栏", () => {
     expect(exportParams(recipe, "mermaid")).toEqual({ view: "treemap", format: "mermaid" });
   });
 
-  it("围栏属性可被 codegraph export --sync 解析,且剥掉 // 头注释", () => {
+  it("围栏属性可被 karta export --sync 解析,且剥掉 // 头注释", () => {
     const recipe = defaultRecipe();
     recipe.view = "architecture";
     recipe.reduce = true;
     recipe.expanded = ["crates/core"];
     const fence = markdownFence(recipe, "mermaid", "// header\nflowchart TB\n  n0[\"src\"]\n");
-    expect(fence).toContain("<!-- codegraph:start view=architecture format=mermaid reduce=1 expand=crates/core -->");
+    expect(fence).toContain("<!-- karta:start view=architecture format=mermaid reduce=1 expand=crates/core -->");
     expect(fence).toContain("```mermaid");
     expect(fence).toContain('flowchart TB');
     expect(fence).not.toContain("// header");
-    expect(fence.trimEnd().endsWith("<!-- codegraph:end -->")).toBe(true);
+    expect(fence.trimEnd().endsWith("<!-- karta:end -->")).toBe(true);
   });
 
   it("数据模型只在非默认模式时写 mode", () => {

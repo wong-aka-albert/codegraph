@@ -150,10 +150,10 @@ export function ExportMenu({ client, recipe }: Props) {
             className="export-fence"
             role="menuitem"
             disabled={busy !== null}
-            title="复制可直接粘进设计文档、且能被 `codegraph export --sync` 校对的围栏"
+            title="复制可直接粘进设计文档、且能被 `karta export --sync` 校对的围栏"
             onClick={() => void run("mermaid", "fence")}
           >复制 Markdown 围栏</button>
-          <p className="export-hint">Mermaid 围栏可直接被 `codegraph export --check` 做文档防过期门禁。</p>
+          <p className="export-hint">Mermaid 围栏可直接被 `karta export --check` 做文档防过期门禁。</p>
         </div>
       )}
       {status && <span className="export-status" role="status">{status}</span>}

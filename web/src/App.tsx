@@ -30,10 +30,13 @@ import { assessExpansion, collapseWithDescendants } from "./views/expansion";
 import { commonDirectory } from "./views/dsmDrill";
 import { initialImpactTargets } from "./views/overlayStyle";
 
-const RECIPE_STORAGE_KEY = "codegraph.view-recipe.v2";
-/** v1 旧键只用于一次性迁移：读出来升级后写回 v2 并删掉。 */
+const RECIPE_STORAGE_KEY = "karta.view-recipe.v2";
+/**
+ * 改名前的旧键只用于一次性迁移：读出来升级后写回 v2 并删掉。
+ * 这里刻意保留改名前的前缀字面量，否则老浏览器里的配方再也读不到。
+ */
 const LEGACY_RECIPE_STORAGE_KEY = "codegraph.view-recipe.v1";
-const THEME_STORAGE_KEY = "codegraph.theme.v2";
+const THEME_STORAGE_KEY = "karta.theme.v2";
 
 const FlowView = lazy(() => import("./views/FlowView").then((module) => ({ default: module.FlowView })));
 const DomainView = lazy(() => import("./views/DomainView").then((module) => ({ default: module.DomainView })));
@@ -86,7 +89,7 @@ export default function App() {
       setError(reason instanceof Error ? reason.message : String(reason));
     });
   }, []);
-  if (error) return <div className="fatal-message"><strong>无法加载 codegraph 数据</strong><span>{error}</span></div>;
+  if (error) return <div className="fatal-message"><strong>无法加载 karta 数据</strong><span>{error}</span></div>;
   if (!client) return <div className="fatal-message"><span className="spinner" /><strong>正在连接工作区…</strong></div>;
   return <Workbench client={client} />;
 }

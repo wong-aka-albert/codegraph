@@ -22,7 +22,7 @@ const endpoint: ContractEndpointCard = {
   path: "/api/view/arch",
   label: "GET /api/view/arch",
   health: "connected",
-  file: "crates/codegraph-viz-server/src/api.rs",
+  file: "crates/karta-viz-server/src/api.rs",
   line: 10,
   caller_count: 1,
   handler_count: 1,
@@ -40,11 +40,11 @@ const client: ContractPartyNode = {
 
 const server: ContractPartyNode = {
   side: "server",
-  container_id: "container:crates/codegraph-viz-server",
-  id: "crates/codegraph-viz-server/src/api.rs::Bridge::api",
+  container_id: "container:crates/karta-viz-server",
+  id: "crates/karta-viz-server/src/api.rs::Bridge::api",
   label: "Bridge::api",
   kind: "function",
-  file: "crates/codegraph-viz-server/src/api.rs",
+  file: "crates/karta-viz-server/src/api.rs",
   line: 12,
 };
 
@@ -62,7 +62,7 @@ const handleEdge: ContractEdge = {
   dst: server.id,
   relation: "handled_by",
   confidence: "EXTRACTED",
-  file: "crates/codegraph-viz-server/src/api.rs",
+  file: "crates/karta-viz-server/src/api.rs",
   line: 11,
 };
 
@@ -76,9 +76,9 @@ function sampleView(overrides: Partial<ContractsView> = {}): ContractsView {
     },
     client_groups: [{ id: "container:web", label: "web", path: "web", endpoint_count: 1, party_count: 1 }],
     server_groups: [{
-      id: "container:crates/codegraph-viz-server",
-      label: "codegraph-viz-server",
-      path: "crates/codegraph-viz-server",
+      id: "container:crates/karta-viz-server",
+      label: "karta-viz-server",
+      path: "crates/karta-viz-server",
       endpoint_count: 1,
       party_count: 1,
     }],
@@ -103,7 +103,7 @@ describe("契约三段 ELK 图", () => {
       edges: [
         { ...callEdge, src: "web/src/api/client.ts::missing" },
         handleEdge,
-        { ...handleEdge, dst: "crates/codegraph-viz-server/src/api.rs::missing" },
+        { ...handleEdge, dst: "crates/karta-viz-server/src/api.rs::missing" },
       ],
     }));
     expect(dangling.map((link) => link.id)).toEqual(["e1"]);
@@ -114,7 +114,7 @@ describe("契约三段 ELK 图", () => {
     expect(graph.children?.map((node) => node.id)).toEqual([
       contractContainerKey("client", "container:web"),
       CONTRACT_BUS_ID,
-      contractContainerKey("server", "container:crates/codegraph-viz-server"),
+      contractContainerKey("server", "container:crates/karta-viz-server"),
     ]);
     expect(graph.children?.[0]?.children?.map((node) => node.id))
       .toEqual([contractPartyKey(client)]);
@@ -133,7 +133,7 @@ describe("契约三段 ELK 图", () => {
     const extracted = extractElkLayout(laidOut);
 
     const clientContainer = extracted.positions[contractContainerKey("client", "container:web")];
-    const serverContainer = extracted.positions[contractContainerKey("server", "container:crates/codegraph-viz-server")];
+    const serverContainer = extracted.positions[contractContainerKey("server", "container:crates/karta-viz-server")];
     const bus = extracted.positions[CONTRACT_BUS_ID];
     const endpointPosition = extracted.positions[endpoint.id];
     const clientPosition = extracted.positions[contractPartyKey(client)];
@@ -144,7 +144,7 @@ describe("契约三段 ELK 图", () => {
     expect(bus).toBeDefined();
     expect(endpointPosition).toMatchObject({ parent: CONTRACT_BUS_ID });
     expect(clientPosition).toMatchObject({ parent: contractContainerKey("client", "container:web") });
-    expect(serverPosition).toMatchObject({ parent: contractContainerKey("server", "container:crates/codegraph-viz-server") });
+    expect(serverPosition).toMatchObject({ parent: contractContainerKey("server", "container:crates/karta-viz-server") });
 
     // 三段顺序：左容器 → 端点总线 → 右容器；端点在总线内部。
     const endpointX = bus!.x + endpointPosition!.x;
@@ -212,10 +212,10 @@ describe("契约三段 ELK 图", () => {
     };
     const serverB: ContractPartyNode = {
       ...server,
-      id: "crates/codegraph-mcp/src/tools.rs::query_contracts",
+      id: "crates/karta-mcp/src/tools.rs::query_contracts",
       label: "query_contracts",
-      file: "crates/codegraph-mcp/src/tools.rs",
-      container_id: "container:crates/codegraph-mcp",
+      file: "crates/karta-mcp/src/tools.rs",
+      container_id: "container:crates/karta-mcp",
     };
     const view = sampleView({
       client_groups: [
@@ -223,16 +223,16 @@ describe("契约三段 ELK 图", () => {
       ],
       server_groups: [
         {
-          id: "container:crates/codegraph-viz-server",
-          label: "codegraph-viz-server",
-          path: "crates/codegraph-viz-server",
+          id: "container:crates/karta-viz-server",
+          label: "karta-viz-server",
+          path: "crates/karta-viz-server",
           endpoint_count: 1,
           party_count: 1,
         },
         {
-          id: "container:crates/codegraph-mcp",
-          label: "codegraph-mcp",
-          path: "crates/codegraph-mcp",
+          id: "container:crates/karta-mcp",
+          label: "karta-mcp",
+          path: "crates/karta-mcp",
           endpoint_count: 1,
           party_count: 1,
         },
@@ -263,7 +263,7 @@ describe("契约三段 ELK 图", () => {
     }
     expect(extracted.positions[contractContainerKey("client", "container:web")])
       .toBeDefined();
-    expect(extracted.positions[contractContainerKey("server", "container:crates/codegraph-mcp")])
+    expect(extracted.positions[contractContainerKey("server", "container:crates/karta-mcp")])
       .toBeDefined();
     expect(extracted.edges.e0?.points.length).toBeGreaterThanOrEqual(2);
     expect(extracted.edges.e1?.points.length).toBeGreaterThanOrEqual(2);

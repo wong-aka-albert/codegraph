@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "codegraph arch check --changed --hook-exit"
+            "command": "karta arch check --changed --hook-exit"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "codegraph arch check --changed --hook-exit"
+            "command": "karta arch check --changed --hook-exit"
           }
         ]
       }

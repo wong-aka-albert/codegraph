@@ -12,7 +12,7 @@ import {
   contractFocusViewport,
 } from "./contractsFocus";
 
-const CONTAINER = "server:container:crates/codegraph-viz-server";
+const CONTAINER = "server:container:crates/karta-viz-server";
 const CLIENT_CONTAINER = "client:container:web";
 
 function endpoint(overrides: Partial<ContractEndpointCard> = {}): ContractEndpointCard {
@@ -23,7 +23,7 @@ function endpoint(overrides: Partial<ContractEndpointCard> = {}): ContractEndpoi
     path: "/api/one",
     label: "GET /api/one",
     health: "connected",
-    file: "crates/codegraph-viz-server/src/api.rs",
+    file: "crates/karta-viz-server/src/api.rs",
     line: 10,
     caller_count: 1,
     handler_count: 1,
@@ -34,11 +34,11 @@ function endpoint(overrides: Partial<ContractEndpointCard> = {}): ContractEndpoi
 function party(overrides: Partial<ContractPartyNode> = {}): ContractPartyNode {
   return {
     side: "server",
-    container_id: "container:crates/codegraph-viz-server",
-    id: "crates/codegraph-viz-server/src/api.rs::Bridge::api",
+    container_id: "container:crates/karta-viz-server",
+    id: "crates/karta-viz-server/src/api.rs::Bridge::api",
     label: "Bridge::api",
     kind: "function",
-    file: "crates/codegraph-viz-server/src/api.rs",
+    file: "crates/karta-viz-server/src/api.rs",
     line: 12,
     ...overrides,
   };
@@ -72,7 +72,7 @@ function handleEdge(src: string): ContractEdge {
     dst: serverParty.id,
     relation: "handled_by",
     confidence: "EXTRACTED",
-    file: "crates/codegraph-viz-server/src/api.rs",
+    file: "crates/karta-viz-server/src/api.rs",
     line: 11,
   };
 }

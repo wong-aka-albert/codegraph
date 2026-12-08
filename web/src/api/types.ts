@@ -610,7 +610,7 @@ export interface DataModelView {
   hints: string[];
 }
 
-/** 视图 10 模式：确定性业务域聚类 / 基于 codegraph.arch.toml 的四态逻辑反射。 */
+/** 视图 10 模式：确定性业务域聚类 / 基于 karta.arch.toml 的四态逻辑反射。 */
 export type ReflexionMode = "cluster" | "reflect";
 
 /** 聚类参数（Bridge `GET /api/view/cluster` / core `ClusterOptions` 的扁平口径）。 */
@@ -770,7 +770,7 @@ export interface ReflexionResponse {
   hints: string[];
 }
 
-/** Bridge `/api/arch/draft`：当前图的 `codegraph.arch.toml` 草案。 */
+/** Bridge `/api/arch/draft`：当前图的 `karta.arch.toml` 草案。 */
 export interface ArchDraft {
   content: string;
   modules: number;
@@ -1007,11 +1007,11 @@ export interface DataClient {
   /** 业务域聚类（确定性 Leiden）；HTTP 与 WASM 同口径。 */
   cluster(params: ClusterParams): Promise<ClusterView>;
   /**
-   * 四态逻辑反射。Bridge 读工作区根的 `codegraph.arch.toml`；离线 WASM 没有文件系统，
+   * 四态逻辑反射。Bridge 读工作区根的 `karta.arch.toml`；离线 WASM 没有文件系统，
    * 由宿主/页面把 `ArchSpec` JSON（`specJson`）传进来，缺省才返回 `configured: false`。
    */
   reflexion(params: ReflexionParams, specJson?: string): Promise<ReflexionResponse>;
-  /** `codegraph.arch.toml` 草案（只读，不写磁盘）。 */
+  /** `karta.arch.toml` 草案（只读，不写磁盘）。 */
   archDraft(params: ClusterParams): Promise<ArchDraft>;
   /** 异步事件流：发布方 → 通道 → 消费方三段投影；HTTP 与 WASM 同口径。 */
   events(params: EventsParams): Promise<EventsView>;

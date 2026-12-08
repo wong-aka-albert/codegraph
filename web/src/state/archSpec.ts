@@ -1,15 +1,15 @@
 /**
- * `codegraph.arch.toml` → `ArchSpec` JSON 的最小 TOML 子集解析。
+ * `karta.arch.toml` → `ArchSpec` JSON 的最小 TOML 子集解析。
  *
  * 本文件包含:
  * - [`parseArchSpec`] —只认 `version`/`mode`、`[[modules]]`、`[[allow]]`、`[[forbid]]` 的键值；
  * - [`ArchSpecJson`]/[`ArchModuleJson`]/[`ArchRuleJson`] —与 core `ArchSpec` 的 serde 字段同名。
  *
- * 为什么在 TS 里解析:TOML 解析在 Rust 侧只属于宿主层（`fs` 特性），`codegraph-viz-web`
+ * 为什么在 TS 里解析:TOML 解析在 Rust 侧只属于宿主层（`fs` 特性），`karta-viz-web`
  * 的依赖树里不许出现 `toml`（AGENTS.md §3 / 计划 §6.1）。离线工作台于是用这份**极小子集**
- * 把用户粘贴的 `codegraph.arch.toml` 转成 ArchSpec JSON，再交给 `VizEngine::reflexion(spec, options)`。
+ * 把用户粘贴的 `karta.arch.toml` 转成 ArchSpec JSON，再交给 `VizEngine::reflexion(spec, options)`。
  *
- * 支持的语法（够覆盖 `codegraph arch init` 生成的全部形状）:
+ * 支持的语法（够覆盖 `karta arch init` 生成的全部形状）:
  * `#` 注释、`key = "字符串"`、`key = 整数`、`key = ["a", "b"]`（可跨行）、
  * `[[modules]]`/`[[allow]]`/`[[forbid]]` 表头；其它键忽略，未知表头报错（避免静默丢规则）。
  */
@@ -41,7 +41,7 @@ export interface ArchSpecJson {
 
 type Table = "modules" | "allow" | "forbid";
 
-/** 解析 `codegraph.arch.toml`；格式不对时抛错并带行号。 */
+/** 解析 `karta.arch.toml`；格式不对时抛错并带行号。 */
 export function parseArchSpec(text: string): ArchSpecJson {
   const spec: ArchSpecJson = { version: 1, mode: "allowlist", modules: [], allow: [], forbid: [] };
   let table: Table | null = null;

@@ -16,18 +16,18 @@ import {
 describe("关系端点展示", () => {
   it("符号端点保留限定名与完整文件路径", () => {
     expect(endpointPresentation(
-      "crates/codegraph-viz-web/src/lib.rs::VizEngine::path",
+      "crates/karta-viz-web/src/lib.rs::VizEngine::path",
     )).toEqual({
       name: "VizEngine::path",
-      file: "crates/codegraph-viz-web/src/lib.rs",
+      file: "crates/karta-viz-web/src/lib.rs",
     });
   });
 
   it("不同 crate 的同名文件不会再显示成同一个端点", () => {
-    const source = endpointPresentation("file:crates/codegraph-viz-web/src/lib.rs");
-    const target = endpointPresentation("file:crates/codegraph-core/src/lib.rs");
-    expect(source.name).toBe("crates/codegraph-viz-web/src/lib.rs");
-    expect(target.name).toBe("crates/codegraph-core/src/lib.rs");
+    const source = endpointPresentation("file:crates/karta-viz-web/src/lib.rs");
+    const target = endpointPresentation("file:crates/karta-core/src/lib.rs");
+    expect(source.name).toBe("crates/karta-viz-web/src/lib.rs");
+    expect(target.name).toBe("crates/karta-core/src/lib.rs");
     expect(source.name).not.toBe(target.name);
   });
 
@@ -53,8 +53,8 @@ describe("关系端点展示", () => {
       name: "query_contracts",
       file: null,
     });
-    expect(endpointPresentation("endpoint:rpc:codegraph.Bridge/Arch")).toEqual({
-      name: "codegraph.Bridge/Arch",
+    expect(endpointPresentation("endpoint:rpc:karta.Bridge/Arch")).toEqual({
+      name: "karta.Bridge/Arch",
       file: null,
     });
     expect(endpointPresentation("table:orders")).toEqual({ name: "orders", file: null });
@@ -113,7 +113,7 @@ describe("关系端点展示", () => {
 
   it("长路径执行中间截断并保留 crate 锚点", () => {
     expect(shortPath("src/lib.rs")).toBe("src/lib.rs");
-    expect(shortPath("crates/codegraph-core/src/view/arch.rs")).toBe("codegraph-core/…/arch.rs");
+    expect(shortPath("crates/karta-core/src/view/arch.rs")).toBe("karta-core/…/arch.rs");
     expect(shortPath("web/src/components/ElkOrthogonalEdge.tsx", 32)).toBe("web/…/ElkOrthogonalEdge.tsx");
   });
 

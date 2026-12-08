@@ -152,107 +152,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "codegraph-artifacts"
-version = "0.1.0"
-dependencies = [
- "codegraph-core",
- "codegraph-langs",
- "codegraph-rust",
- "serde_json",
- "sqlparser",
- "tempfile",
-]
-
-[[package]]
-name = "codegraph-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "codegraph-artifacts",
- "codegraph-core",
- "codegraph-langs",
- "codegraph-mcp",
- "codegraph-rust",
- "codegraph-viz-server",
- "notify",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "codegraph-core"
-version = "0.1.0"
-dependencies = [
- "ignore",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "toml",
-]
-
-[[package]]
-name = "codegraph-langs"
-version = "0.1.0"
-dependencies = [
- "codegraph-core",
- "serde_json",
- "tempfile",
- "tree-sitter",
- "tree-sitter-cpp",
- "tree-sitter-go",
- "tree-sitter-java",
- "tree-sitter-javascript",
- "tree-sitter-python",
- "tree-sitter-typescript",
-]
-
-[[package]]
-name = "codegraph-mcp"
-version = "0.1.0"
-dependencies = [
- "codegraph-artifacts",
- "codegraph-core",
- "codegraph-rust",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "codegraph-rust"
-version = "0.1.0"
-dependencies = [
- "codegraph-core",
- "serde_json",
- "tempfile",
- "tree-sitter",
- "tree-sitter-rust",
-]
-
-[[package]]
-name = "codegraph-viz-server"
-version = "0.1.0"
-dependencies = [
- "codegraph-core",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tiny_http",
-]
-
-[[package]]
-name = "codegraph-viz-web"
-version = "0.1.0"
-dependencies = [
- "codegraph-core",
- "serde",
- "serde_json",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -416,6 +315,107 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "karta-artifacts"
+version = "0.1.0"
+dependencies = [
+ "karta-core",
+ "karta-langs",
+ "karta-rust",
+ "serde_json",
+ "sqlparser",
+ "tempfile",
+]
+
+[[package]]
+name = "karta-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "karta-artifacts",
+ "karta-core",
+ "karta-langs",
+ "karta-mcp",
+ "karta-rust",
+ "karta-viz-server",
+ "notify",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "karta-core"
+version = "0.1.0"
+dependencies = [
+ "ignore",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "karta-langs"
+version = "0.1.0"
+dependencies = [
+ "karta-core",
+ "serde_json",
+ "tempfile",
+ "tree-sitter",
+ "tree-sitter-cpp",
+ "tree-sitter-go",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-typescript",
+]
+
+[[package]]
+name = "karta-mcp"
+version = "0.1.0"
+dependencies = [
+ "karta-artifacts",
+ "karta-core",
+ "karta-rust",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "karta-rust"
+version = "0.1.0"
+dependencies = [
+ "karta-core",
+ "serde_json",
+ "tempfile",
+ "tree-sitter",
+ "tree-sitter-rust",
+]
+
+[[package]]
+name = "karta-viz-server"
+version = "0.1.0"
+dependencies = [
+ "karta-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tiny_http",
+]
+
+[[package]]
+name = "karta-viz-web"
+version = "0.1.0"
+dependencies = [
+ "karta-core",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "kqueue"

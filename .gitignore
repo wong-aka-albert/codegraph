@@ -1,13 +1,13 @@
 /target
-/.codegraph
+/.karta
 /.talli
 .agents/local.md
 .env
 .env.*
 
 # wasm / Web 构建产物
-/crates/codegraph-viz-web/pkg*/
-/crates/codegraph-viz-web/dist/
+/crates/karta-viz-web/pkg*/
+/crates/karta-viz-web/dist/
 /web/node_modules/
 /web/dist/
 /web/public/wasm/

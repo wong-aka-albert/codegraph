@@ -42,13 +42,13 @@ function flatten(graph: ElkNode): ElkNode[] {
 
 describe("architectureLayoutGraph", () => {
   it("嵌套空目录与文件叶节点可完成真实 ELK 布局", async () => {
-    // 从 codegraph-core 展开崩溃缩小得到：旧 forceNodeModelOrder 配置必失败。
+    // 从 karta-core 展开崩溃缩小得到：旧 forceNodeModelOrder 配置必失败。
     const graph = architectureLayoutGraph({
       nodes: [
-        node("file:crates/codegraph-core/src/lib.rs", "file", "dir:crates/codegraph-core/src"),
-        node("group:crates/codegraph-core", "group"),
-        node("dir:crates/codegraph-core/src", "directory", "group:crates/codegraph-core"),
-        node("dir:crates/codegraph-core/src/view", "directory", "dir:crates/codegraph-core/src"),
+        node("file:crates/karta-core/src/lib.rs", "file", "dir:crates/karta-core/src"),
+        node("group:crates/karta-core", "group"),
+        node("dir:crates/karta-core/src", "directory", "group:crates/karta-core"),
+        node("dir:crates/karta-core/src/view", "directory", "dir:crates/karta-core/src"),
       ],
       edges: [],
     });
@@ -56,10 +56,10 @@ describe("architectureLayoutGraph", () => {
     const layout = await new ELK().layout(graph, { layoutOptions: ARCH_LAYOUT_OPTIONS });
     const laidOut = flatten(layout);
     expect(laidOut.map((entry) => entry.id).sort()).toEqual([
-      "dir:crates/codegraph-core/src",
-      "dir:crates/codegraph-core/src/view",
-      "file:crates/codegraph-core/src/lib.rs",
-      "group:crates/codegraph-core",
+      "dir:crates/karta-core/src",
+      "dir:crates/karta-core/src/view",
+      "file:crates/karta-core/src/lib.rs",
+      "group:crates/karta-core",
       "root",
     ]);
     for (const entry of laidOut) {

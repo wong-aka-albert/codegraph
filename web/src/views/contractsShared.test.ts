@@ -35,7 +35,7 @@ const endpoint: ContractEndpointCard = {
   path: "/api/view/arch",
   label: "GET /api/view/arch",
   health: "connected",
-  file: "crates/codegraph-viz-server/src/api.rs",
+  file: "crates/karta-viz-server/src/api.rs",
   line: 10,
   caller_count: 1,
   handler_count: 1,
@@ -53,11 +53,11 @@ const client: ContractPartyNode = {
 
 const server: ContractPartyNode = {
   side: "server",
-  container_id: "container:crates/codegraph-viz-server",
-  id: "crates/codegraph-viz-server/src/api.rs::Bridge::api",
+  container_id: "container:crates/karta-viz-server",
+  id: "crates/karta-viz-server/src/api.rs::Bridge::api",
   label: "Bridge::api",
   kind: "function",
-  file: "crates/codegraph-viz-server/src/api.rs",
+  file: "crates/karta-viz-server/src/api.rs",
   line: 12,
 };
 
@@ -75,7 +75,7 @@ const handleEdge: ContractEdge = {
   dst: server.id,
   relation: "handled_by",
   confidence: "EXTRACTED",
-  file: "crates/codegraph-viz-server/src/api.rs",
+  file: "crates/karta-viz-server/src/api.rs",
   line: 11,
 };
 
@@ -89,9 +89,9 @@ function view(overrides: Partial<ContractsView> = {}): ContractsView {
     },
     client_groups: [{ id: "container:web", label: "web", path: "web", endpoint_count: 1, party_count: 1 }],
     server_groups: [{
-      id: "container:crates/codegraph-viz-server",
-      label: "codegraph-viz-server",
-      path: "crates/codegraph-viz-server",
+      id: "container:crates/karta-viz-server",
+      label: "karta-viz-server",
+      path: "crates/karta-viz-server",
       endpoint_count: 1,
       party_count: 1,
     }],

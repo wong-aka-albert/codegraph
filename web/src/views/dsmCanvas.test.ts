@@ -188,16 +188,16 @@ describe("行头命中与热力档最小格", () => {
   it("同名文件的行头标签退化到最短可区分路径，唯一名保持短名", () => {
     const labels = dsmItemLabels([
       { label: "App.tsx", path: "web/src/App.tsx" },
-      { label: "lib.rs", path: "crates/codegraph-core/src/lib.rs" },
-      { label: "lib.rs", path: "crates/codegraph-artifacts/src/lib.rs" },
-      { label: "lib.rs", path: "crates/codegraph-langs/src/lib.rs" },
-      { label: "tests.rs", path: "crates/codegraph-core/src/view/tests.rs" },
-      { label: "tests.rs", path: "crates/codegraph-core/src/view/data_model/tests.rs" },
+      { label: "lib.rs", path: "crates/karta-core/src/lib.rs" },
+      { label: "lib.rs", path: "crates/karta-artifacts/src/lib.rs" },
+      { label: "lib.rs", path: "crates/karta-langs/src/lib.rs" },
+      { label: "tests.rs", path: "crates/karta-core/src/view/tests.rs" },
+      { label: "tests.rs", path: "crates/karta-core/src/view/data_model/tests.rs" },
     ]);
     expect(labels[0]).toBe("App.tsx"); // 唯一名不动
-    expect(labels[1]).toBe("codegraph-core/src/lib.rs");
-    expect(labels[2]).toBe("codegraph-artifacts/src/lib.rs");
-    expect(labels[3]).toBe("codegraph-langs/src/lib.rs");
+    expect(labels[1]).toBe("karta-core/src/lib.rs");
+    expect(labels[2]).toBe("karta-artifacts/src/lib.rs");
+    expect(labels[3]).toBe("karta-langs/src/lib.rs");
     // 同一 crate 内重名：继续加段直到只剩最后一层目录还能区分
     expect(labels[4]).toBe("view/tests.rs");
     expect(labels[5]).toBe("data_model/tests.rs");

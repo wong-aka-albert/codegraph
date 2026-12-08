@@ -27,11 +27,11 @@ function fixture(): ContractsViewModel {
 function party(overrides: Partial<ContractPartyNode> = {}): ContractPartyNode {
   return {
     side: "server",
-    container_id: "container:crates/codegraph-viz-server",
-    id: "crates/codegraph-viz-server/src/api.rs::Bridge::api",
+    container_id: "container:crates/karta-viz-server",
+    id: "crates/karta-viz-server/src/api.rs::Bridge::api",
     label: "Bridge::api",
     kind: "method",
-    file: "crates/codegraph-viz-server/src/api.rs",
+    file: "crates/karta-viz-server/src/api.rs",
     line: 42,
     ...overrides,
   };

@@ -1,4 +1,4 @@
-# codegraph 第二阶段跨边界业务视图与导航升级设计计划
+# karta 第二阶段跨边界业务视图与导航升级设计计划
 
 > 状态：待实施（架构与三项关键决策已锁定）
 > 范围：新增 **视图 8：接口契约与跨端通信图（`Contracts`）** 与 **视图 9：数据模型与表读写所有权图（`DataModel`）**，并将顶栏升级为 **3 大类 + 二级子视图条**
@@ -10,12 +10,12 @@
 
 | 阶段 | 步骤 | 核心内容 | 状态 |
 |---|---|---|---|
-| Phase 2A | Step 1 | `codegraph-core` 模型与链接/审计管道扩展（`ApiEndpoint`/`DbTable`、5 种新关系、`ArtifactExtractor`、增量占位物化、`ViewKind`） | 待实施 |
-| Phase 2A | Step 2 | 新建 `crates/codegraph-artifacts` 并交付 2A 契约提取器（HTTP 路由/Client、MCP、`.proto`、OpenAPI JSON） | 待实施 |
-| Phase 2A | Step 3 | `codegraph-core/src/view/contracts.rs` + Bridge `/api/view/contracts` + WASM `contracts()` + MCP `query_contracts` | 待实施 |
+| Phase 2A | Step 1 | `karta-core` 模型与链接/审计管道扩展（`ApiEndpoint`/`DbTable`、5 种新关系、`ArtifactExtractor`、增量占位物化、`ViewKind`） | 待实施 |
+| Phase 2A | Step 2 | 新建 `crates/karta-artifacts` 并交付 2A 契约提取器（HTTP 路由/Client、MCP、`.proto`、OpenAPI JSON） | 待实施 |
+| Phase 2A | Step 3 | `karta-core/src/view/contracts.rs` + Bridge `/api/view/contracts` + WASM `contracts()` + MCP `query_contracts` | 待实施 |
 | Phase 2A | Step 4 | Web 顶栏 3 大类 + 32px 二级子视图条升级、`ContractsView.tsx`、`Flow → Path` 联动及 **2A 阶段验收** | 待实施 |
-| Phase 2B | Step 5 | `codegraph-artifacts` 引入 Apache-2.0 `sqlparser`，落地 SQL DDL/迁移、Diesel/Prisma/SQLAlchemy 与嵌入式 SQL 提取 | 待实施 |
-| Phase 2B | Step 6 | `codegraph-core/src/view/data_model.rs` + Bridge `/api/view/data` + WASM `data_model()` + MCP `query_tables` | 待实施 |
+| Phase 2B | Step 5 | `karta-artifacts` 引入 Apache-2.0 `sqlparser`，落地 SQL DDL/迁移、Diesel/Prisma/SQLAlchemy 与嵌入式 SQL 提取 | 待实施 |
+| Phase 2B | Step 6 | `karta-core/src/view/data_model.rs` + Bridge `/api/view/data` + WASM `data_model()` + MCP `query_tables` | 待实施 |
 | Phase 2B | Step 7 | Web `DataModelView.tsx`（所有权多域共写视图 / 局部聚合 ERD 双模式 + 诚实空态） | 待实施 |
 | Phase 2B | Step 8 | 同步 `design.md`/`protocol.md`/`README.md`、多语言 SQL/ORM 夹具全量回归与 **2B 阶段验收** | 待实施 |
 
@@ -27,37 +27,37 @@
 
 第一阶段完成了进程内函数级 `EntryFlow` 与类型级 `DomainModel`，但在前后端分离和持久化重业务的代码库中，静态图谱仍会在两处硬边界断开：
 
-1. **网络与协议契约断链**：前端（如 [client.ts](../web/src/api/client.ts)）发起 HTTP 请求或微服务调用 `.proto` RPC 时，AST 只看得到字符串路径或生成桩，无法连通后端 Router（如 [api.rs](../crates/codegraph-viz-server/src/api.rs)）。改接口字段或 URL 路径时，无法评估跨端影响面，也看不出孤立接口与悬空调用（契约漂移）。
+1. **网络与协议契约断链**：前端（如 [client.ts](../web/src/api/client.ts)）发起 HTTP 请求或微服务调用 `.proto` RPC 时，AST 只看得到字符串路径或生成桩，无法连通后端 Router（如 [api.rs](../crates/karta-viz-server/src/api.rs)）。改接口字段或 URL 路径时，无法评估跨端影响面，也看不出孤立接口与悬空调用（契约漂移）。
 2. **数据库表隐性耦合断链**：两个业务模块之间可能没有任何函数调用或 `import`，却同时读写同一张数据库表。只看源码导入图会遗漏“多域共写同一核心表”的强耦合与表结构变更波及范围。
 3. **顶层视图扩展承载上限**：工作台已有 7 个平铺 Tab，继续直接追加视图 8、视图 9 会导致 1280–1440px 宽度顶栏拥挤折行，需同步收敛为正交分组导航。
 
 ### 1.2 更新后的 Crate 依赖拓扑
 
-严格遵守 [AGENTS.md](../AGENTS.md) §3 向下依赖纪律，**新建独立 crate `crates/codegraph-artifacts`**，使 `sqlparser` 等制品解析依赖与 `codegraph-core` / `codegraph-viz-web` 完全隔离：
+严格遵守 [AGENTS.md](../AGENTS.md) §3 向下依赖纪律，**新建独立 crate `crates/karta-artifacts`**，使 `sqlparser` 等制品解析依赖与 `karta-core` / `karta-viz-web` 完全隔离：
 
 ```text
-                codegraph-cli ──────────────────────────┐
+                karta-cli ──────────────────────────┐
                       │                                 ▼
-                codegraph-mcp ──► codegraph-core ◄── codegraph-artifacts
+                karta-mcp ──► karta-core ◄── karta-artifacts
                       ▲                 ▲              (仅此 crate 依赖 sqlparser)
-                      │                 ├────────── codegraph-rust
-                      │                 ├────────── codegraph-langs
-                      │                 ├────────── codegraph-viz-server
-                      └─────────────────┴────────── codegraph-viz-web (纯内存 WASM，零 fs / 零 sqlparser)
+                      │                 ├────────── karta-rust
+                      │                 ├────────── karta-langs
+                      │                 ├────────── karta-viz-server
+                      └─────────────────┴────────── karta-viz-web (纯内存 WASM，零 fs / 零 sqlparser)
 ```
 
-- `codegraph-core` 保持纯同步、零语法解析库依赖；
-- `codegraph-viz-web` 仍以 `default-features = false` 编译，体积预算保持不变；
-- `codegraph-artifacts` 不得实现图遍历、查询或落盘，只负责从源码及工程制品产出 `FileFragment`（节点、边、`UnresolvedRef`）。
+- `karta-core` 保持纯同步、零语法解析库依赖；
+- `karta-viz-web` 仍以 `default-features = false` 编译，体积预算保持不变；
+- `karta-artifacts` 不得实现图遍历、查询或落盘，只负责从源码及工程制品产出 `FileFragment`（节点、边、`UnresolvedRef`）。
 
 ### 1.3 实码基线对账
 
 | 维度 | 当前仓库实码现状 | 第二阶段改造要点 |
 |---|---|---|
-| **1. 节点与关系枚举** | [graph.rs](../crates/codegraph-core/src/graph.rs) 含 13 种 `NodeKind`、9 种 `Relation`；`SCHEMA_VERSION = 1`；`EXTRACTOR_VERSION = 7` | 新增 `NodeKind::ApiEndpoint` / `DbTable` 与 5 种跨边界关系；保持 `SCHEMA_VERSION = 1` 兼容旧图，`EXTRACTOR_VERSION` 升至 `8` |
-| **2. 文件发现与扫描白名单** | [extract.rs](../crates/codegraph-core/src/extract.rs) 与 [index.rs](../crates/codegraph-core/src/index.rs) 按代码扩展名过滤；`sql` 在 `code_tag` 中但无解析器；不支持 `.prisma` 与 OpenAPI JSON | 扩展扫描允许注册的制品文件（`.sql`、`.proto`、`.prisma` 与白名单 OpenAPI/Swagger JSON）；支持源码文件先跑主语言 AST、再追加制品扫描 |
-| **3. 跨文件/跨语言链接** | [link.rs](../crates/codegraph-core/src/link.rs) 通过 `UnresolvedRef` 解析跨文件引用，多义丢弃，找不到节点直接丢弃并计入 `missing` | 当 `UnresolvedRef` 目标为 `endpoint:` / `table:` 规范 ID 时，若图内已有定义则直接跨越 `language` 隔离连边；若无定义则由链接阶段确定性物化占位节点（防增量缓存与漂移漏检） |
-| **4. 精度审计与影响面** | [audit.rs](../crates/codegraph-core/src/audit.rs) 逐条读源码核对行文本；[query.rs](../crates/codegraph-core/src/query.rs) `DEFAULT_IMPACT_RELATIONS` 走反向边 | 5 种新关系纳入 `DEFAULT_IMPACT_RELATIONS`；`audit.rs::locate()` 针对规范节点放宽匹配规则（允许匹配端点核心路径片段或表名，避免 URL/SQL 引号/大小写误报） |
+| **1. 节点与关系枚举** | [graph.rs](../crates/karta-core/src/graph.rs) 含 13 种 `NodeKind`、9 种 `Relation`；`SCHEMA_VERSION = 1`；`EXTRACTOR_VERSION = 7` | 新增 `NodeKind::ApiEndpoint` / `DbTable` 与 5 种跨边界关系；保持 `SCHEMA_VERSION = 1` 兼容旧图，`EXTRACTOR_VERSION` 升至 `8` |
+| **2. 文件发现与扫描白名单** | [extract.rs](../crates/karta-core/src/extract.rs) 与 [index.rs](../crates/karta-core/src/index.rs) 按代码扩展名过滤；`sql` 在 `code_tag` 中但无解析器；不支持 `.prisma` 与 OpenAPI JSON | 扩展扫描允许注册的制品文件（`.sql`、`.proto`、`.prisma` 与白名单 OpenAPI/Swagger JSON）；支持源码文件先跑主语言 AST、再追加制品扫描 |
+| **3. 跨文件/跨语言链接** | [link.rs](../crates/karta-core/src/link.rs) 通过 `UnresolvedRef` 解析跨文件引用，多义丢弃，找不到节点直接丢弃并计入 `missing` | 当 `UnresolvedRef` 目标为 `endpoint:` / `table:` 规范 ID 时，若图内已有定义则直接跨越 `language` 隔离连边；若无定义则由链接阶段确定性物化占位节点（防增量缓存与漂移漏检） |
+| **4. 精度审计与影响面** | [audit.rs](../crates/karta-core/src/audit.rs) 逐条读源码核对行文本；[query.rs](../crates/karta-core/src/query.rs) `DEFAULT_IMPACT_RELATIONS` 走反向边 | 5 种新关系纳入 `DEFAULT_IMPACT_RELATIONS`；`audit.rs::locate()` 针对规范节点放宽匹配规则（允许匹配端点核心路径片段或表名，避免 URL/SQL 引号/大小写误报） |
 | **5. 顶层导航与视图数** | [TopBar.tsx](../web/src/components/TopBar.tsx) 平铺 7 个按钮；[recipe.ts](../web/src/state/recipe.ts) 定义 `ViewKind` | `ViewKind` 扩至 9 视图；顶栏改为 3 大类（44px）+ 二级子视图条（32px）；所有旧 `#v=...` URL 100% 向后兼容 |
 
 ---
@@ -68,7 +68,7 @@
 
 跨前端 TypeScript、后端 Rust/Python/Go、IDL、SQL 之间的调用，**绝不直接按函数名猜测跨端连边**，而是统一通过**语言无关（`language: None`）的规范中间节点**精确汇合：
 
-1. **新增 `NodeKind`（[graph.rs](../crates/codegraph-core/src/graph.rs)）**：
+1. **新增 `NodeKind`（[graph.rs](../crates/karta-core/src/graph.rs)）**：
    - `ApiEndpoint`（序列化 `"api_endpoint"`，`from_token` 兼容 `"endpoint" | "api_endpoint" | "route"`）；
    - `DbTable`（序列化 `"db_table"`，`from_token` 兼容 `"table" | "db_table"`）。
 2. **规范 ID 命名协议**：
@@ -85,7 +85,7 @@
 
    - **`CallsEndpoint`**（`"calls_endpoint"`）：`ClientFn/File --[calls_endpoint]--> ApiEndpoint`（发起调用处为 `file:line`）；
    - **`HandledBy`**（`"handled_by"`）：`ApiEndpoint --[handled_by]--> ServerHandlerFn/File`（路由注册/处理器绑定处为 `file:line`）；
-     > **关键流向效果**：前端函数 `HttpBridgeClient::arch` `--[calls_endpoint]-->` `endpoint:http:GET:/api/view/arch` `--[handled_by]-->` `Bridge::api`（或对应处理函数）。正向走 `trace_paths` 可直接从前端走到后端；反向走 `impact` 改后端接口可直接波及 `web/src/api/client.ts`；`architecture_view` 无需额外规则即自动连出 `web → codegraph-viz-server` 聚合跨组边！
+     > **关键流向效果**：前端函数 `HttpBridgeClient::arch` `--[calls_endpoint]-->` `endpoint:http:GET:/api/view/arch` `--[handled_by]-->` `Bridge::api`（或对应处理函数）。正向走 `trace_paths` 可直接从前端走到后端；反向走 `impact` 改后端接口可直接波及 `web/src/api/client.ts`；`architecture_view` 无需额外规则即自动连出 `web → karta-viz-server` 聚合跨组边！
    - **`ReadsTable`**（`"reads_table"`）：`Fn/File --[reads_table]--> DbTable`；
    - **`WritesTable`**（`"writes_table"`）：`Fn/File --[writes_table]--> DbTable`；
    - **`ForeignKey`**（`"foreign_key"`）：`ChildTable --[foreign_key]--> ParentTable`。
@@ -96,7 +96,7 @@
 
 ### 2.2 增量保真与占位节点物化机制
 
-在 [index.rs](../crates/codegraph-core/src/index.rs) 的增量缓存模型中，未改动的文件会原样复用其旧分片。如果前端文件与后端路由文件各自往图里 `add_node(ApiEndpoint)`，不仅会产生多个定义归属文件，而且当其中一侧被删除/增量跳过时极易被覆盖或丢失元数据。因此强制采用**“定义归文件、引用走链接、缺省即占位”**两阶段协议：
+在 [index.rs](../crates/karta-core/src/index.rs) 的增量缓存模型中，未改动的文件会原样复用其旧分片。如果前端文件与后端路由文件各自往图里 `add_node(ApiEndpoint)`，不仅会产生多个定义归属文件，而且当其中一侧被删除/增量跳过时极易被覆盖或丢失元数据。因此强制采用**“定义归文件、引用走链接、缺省即占位”**两阶段协议：
 
 1. **权威定义方（单文件抽取阶段）**：
    - 只有**路由定义 / MCP 工具注册 / `.proto` / OpenAPI JSON / SQL DDL / ORM Schema** 直接产出 `ApiEndpoint` 或 `DbTable` 节点，并同时产出 `HandledBy` / `ForeignKey`（其中 `ForeignKey` 可产出 `UnresolvedRef { relation: ForeignKey, name: "table:<parent>" }`）边，节点 `file:line` 锚定权威定义位置（若同时存在 OpenAPI/DDL 与框架路由，定义合并优先级确定性规定：**DDL/Schema/.proto > 框架路由 > OpenAPI 镜像**）。
@@ -112,15 +112,15 @@
          line,
      }
      ```
-3. **链接阶段解析与确定性占位物化（[link.rs](../crates/codegraph-core/src/link.rs)）**：
+3. **链接阶段解析与确定性占位物化（[link.rs](../crates/karta-core/src/link.rs)）**：
    - `link_into` 识别到 `relation` 为 `CallsEndpoint | ReadsTable | WritesTable | ForeignKey` 且 `reference.name` 以 `endpoint:` 或 `table:` 开头时：
      - **跳过语言隔离限制**（JS/TS 前端调 Rust 后端合法）；
      - 若 `graph.node(&reference.name)` 已存在（有真实定义方），直接落 `Confidence::Inferred` 边（若由 DDL/同文件直接定义则为 `Extracted`）；
      - 若图中尚无该规范节点（例如只有前端调用但无后端路由 = **契约漂移 `DanglingClient`**；或只有 ORM 遗留查询但仓库无对应迁移 DDL = **`ImplicitTable`**），链接阶段按确定性顺序自动物化一个占位节点（`file: reference.file, line: reference.line, signature: Some("unresolved_endpoint")` 或 `Some("implicit_table")`）再落边——既保证 `Graph::validate()` 零悬空边，又能让 `ContractsView` 与 `DataModelView` 精确标出契约缺失与隐式表。
 
-### 2.3 独立插件 Crate `crates/codegraph-artifacts`
+### 2.3 独立插件 Crate `crates/karta-artifacts`
 
-1. **扩展核心抽取抽象（[extract.rs](../crates/codegraph-core/src/extract.rs)）**：
+1. **扩展核心抽取抽象（[extract.rs](../crates/karta-core/src/extract.rs)）**：
    - 新增 `ArtifactFileKind`（`Proto` / `Sql` / `Prisma` / `OpenApiJson`）与 `ArtifactExtractor` Trait：
      ```rust
      pub trait ArtifactExtractor: Send + Sync {
@@ -137,13 +137,13 @@
          ) -> Result<FileFragment>;
      }
      ```
-   - 在 [index.rs](../crates/codegraph-core/src/index.rs) `process_files()` 中：
+   - 在 [index.rs](../crates/karta-core/src/index.rs) `process_files()` 中：
      - 独立制品文件直接交 `ArtifactExtractor::extract_artifact`，并像普通源码一样进入 `FileStamp` 增量复用；
-     - 普通源码文件先跑 Rust / `codegraph-langs` AST 提取，再串行（同线程局部）跑 `ArtifactExtractor::enrich_source` 并把产出的边与 `UnresolvedRef` 追加合并进该文件的 `FileFragment`，增量复用逻辑零改造即可直接覆盖制品边！
+     - 普通源码文件先跑 Rust / `karta-langs` AST 提取，再串行（同线程局部）跑 `ArtifactExtractor::enrich_source` 并把产出的边与 `UnresolvedRef` 追加合并进该文件的 `FileFragment`，增量复用逻辑零改造即可直接覆盖制品边！
 2. **扫描安全与扩展白名单（`scan_files`）**：
    - `scan_files` 新增接纳 `.sql`、`.proto`、`.prisma`，以及文件名精确匹配白名单的 OpenAPI JSON（文件名小写为 `openapi.json`、`swagger.json` 或满足 `openapi.*.json` / `*.openapi.json`）——**严禁打开通用 `.json` 扫描**，彻底规避 `package-lock.json`、`tsconfig.json`、`graph.json` 污染。
 3. **第三方依赖登记**：
-   - 仅 `crates/codegraph-artifacts/Cargo.toml` 引入 `sqlparser`（Apache-2.0 许可证，开启最小必要特性 `serde` 关闭可选重型特性，Phase 2B 接入；Phase 2A 可仅含骨架零外部解析依赖）。
+   - 仅 `crates/karta-artifacts/Cargo.toml` 引入 `sqlparser`（Apache-2.0 许可证，开启最小必要特性 `serde` 关闭可选重型特性，Phase 2B 接入；Phase 2A 可仅含骨架零外部解析依赖）。
 
 ---
 
@@ -153,7 +153,7 @@
 
 | 协议与来源 | 静态提取匹配规则（宁漏不猜） | 产出的端点与边 |
 |---|---|---|
-| **Rust HTTP 路由** | Axum `Router::route("/path", get(handler).post(handler2))` / `.nest("/prefix", ...)`；Actix `#[get("/path")]`；**显式方法-路径分支匹配**（如 `("GET", "/api/status") => ...`，覆盖本仓 `codegraph-viz-server/src/api.rs`） | `NodeKind::ApiEndpoint`（归属路由文件对应行）+ `HandledBy` 指向对应 Handler 函数（若为内联 match arm，指向所在分发方法 `Bridge::api` 或处理函数） |
+| **Rust HTTP 路由** | Axum `Router::route("/path", get(handler).post(handler2))` / `.nest("/prefix", ...)`；Actix `#[get("/path")]`；**显式方法-路径分支匹配**（如 `("GET", "/api/status") => ...`，覆盖本仓 `karta-viz-server/src/api.rs`） | `NodeKind::ApiEndpoint`（归属路由文件对应行）+ `HandledBy` 指向对应 Handler 函数（若为内联 match arm，指向所在分发方法 `Bridge::api` 或处理函数） |
 | **JS/TS / Python / Go / Java HTTP 路由** | Express/Fastify `app.get("/...", handler)`；FastAPI `@app.get("/...")`；Gin `r.GET("/...", handler)`；Spring `@RequestMapping` / `@GetMapping` | 同上 |
 | **HTTP Client 调用** | 浏览器/TS `fetch("/api/...")`、`axios.get/post("/...")`、封装调用如 `this.request(\`/api/...\`)`；Rust `reqwest::Client::get/post("...")` | `UnresolvedRef { relation: CallsEndpoint, name: "endpoint:http:..." }`（从调用包裹函数中定位外层所属符号 `src`） |
 | **MCP 工具契约** | 扫描 `tools/list` 注册列表与分发器（如 `"name": "entry_flow"` 配合 `"entry_flow" => ...`） | `NodeKind::ApiEndpoint`（`endpoint:mcp:<name>`）+ `HandledBy` 指向处理函数 |
@@ -165,7 +165,7 @@
 - 模板字符串如 `` `/api/view/arch?${queryString(...)}` `` 自动剥离 `?` 后查询串，仅保留路径 `` `/api/view/arch` ``；`` `/api/users/${id}` `` 归一化为 `/api/users/{param}`；
 - 多层嵌套路由拼接超过 2 层动态拼接时保守丢弃或记录诊断 warning，不猜路径。
 
-### 3.2 核心视图投影（`codegraph-core/src/view/contracts.rs`）
+### 3.2 核心视图投影（`karta-core/src/view/contracts.rs`）
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -215,7 +215,7 @@ pub struct ContractOptions {
 - 布局结构：`ELK layered (RIGHT)`：
   - **左栏**：调用方模块复合容器（如 `web`）与调用函数卡片（如 `HttpBridgeClient::arch`）；
   - **中栏**：契约总线卡片（展示协议徽章 `HTTP`/`MCP`/`RPC`、方法+路径、健康态：`✓ 已联通` 绿、`⚠ 悬空调用` 红、`○ 无站内调用方` 灰）；
-  - **右栏**：服务端模块复合容器（如 `codegraph-viz-server` / `codegraph-mcp`）与路由/Handler 卡片；
+  - **右栏**：服务端模块复合容器（如 `karta-viz-server` / `karta-mcp`）与路由/Handler 卡片；
 - 交互能力：
   - 顶部工具栏展示健康汇总与一键筛选胶囊（`全部` / `仅已联通` / `仅漂移/孤立` + 协议筛选），严格 `nowrap`；
   - 点击任意契约连线或卡片：右侧 Inspector 直接定位至调用处 `fetch` / 路由定义行；点击任意端点支持一键切换 `Blast Radius` 展示跨端爆炸半径。
@@ -245,7 +245,7 @@ pub struct ContractOptions {
 
 ## 4. Phase 2B 详细设计：数据模型与表读写所有权图（`DataModelView`）
 
-### 4.1 SQL 与 ORM 静态提取规则（`crates/codegraph-artifacts/src/data.rs`）
+### 4.1 SQL 与 ORM 静态提取规则（`crates/karta-artifacts/src/data.rs`）
 
 1. **SQL DDL 与迁移脚本（`.sql`）**：
    - 使用 Apache-2.0 的 `sqlparser`（遍历支持通用 `GenericDialect` 与 `PostgreSqlDialect`/`MySqlDialect`/`SQLiteDialect` 回退）解析 `.sql` 文件：
@@ -264,7 +264,7 @@ pub struct ContractOptions {
      4. 从 AST 递归提取表名（涵盖 CTE `WITH` 排除虚拟临时表别名、普通 `SELECT`/`JOIN` → `ReadsTable`，`INSERT`/`UPDATE`/`DELETE` → `WritesTable`），挂载到当前外层函数/方法节点上（找不到外层函数时挂文件节点）。
    - **常见 ORM 写/读模式补充**（精确字面量识别）：Diesel `.load`/`diesel::insert_into(<table>)`/`diesel::update(<table>)`/`diesel::delete(<table>)`（将 `table` 映射到已识别的 Diesel 表）。
 
-### 4.2 核心视图投影（`codegraph-core/src/view/data_model.rs`）
+### 4.2 核心视图投影（`karta-core/src/view/data_model.rs`）
 
 ```rust
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,21 +327,21 @@ pub struct DataModelOptions {
 
 ### Phase 2A（Step 1 → Step 4，完成后即可独立验收）
 
-- **Step 1：`codegraph-core` 模型与基础管道扩展**
-  - 修改 [graph.rs](../crates/codegraph-core/src/graph.rs)：`NodeKind` 新增 `ApiEndpoint` / `DbTable`；`Relation` 新增 `CallsEndpoint` / `HandledBy` / `ReadsTable` / `WritesTable` / `ForeignKey`（更新 `is_symbol`/排序/别名解析）；
-  - 修改 [manifest.rs](../crates/codegraph-core/src/manifest.rs)：`EXTRACTOR_VERSION` 递增为 `8`；
-  - 修改 [extract.rs](../crates/codegraph-core/src/extract.rs)：新增 `ArtifactFileKind`、`ArtifactExtractor` 与规范 ID 辅助函数；
-  - 修改 [link.rs](../crates/codegraph-core/src/link.rs) 与 [index.rs](../crates/codegraph-core/src/index.rs)：接入 `ArtifactExtractor` 列表与源码补充扫描 pass、扩展白名单制品发现；`link_into` 补齐跨语言 `endpoint:` / `table:` 链接与确定性占位节点物化；
-  - 修改 [audit.rs](../crates/codegraph-core/src/audit.rs)：针对 5 种新关系接入默认审计与位置口径匹配；
-  - 修改 [query.rs](../crates/codegraph-core/src/query.rs) & [view/mod.rs](../crates/codegraph-core/src/view/mod.rs)：更新 `DEFAULT_IMPACT_RELATIONS`、`FilterOptions`、`ViewKind`（新增 `Contracts` / `DataModel`）与 `ViewRecipe`。
-- **Step 2：新建 `crates/codegraph-artifacts` 与 2A 契约提取**
-  - 在工作区 `Cargo.toml` 注册 `crates/codegraph-artifacts`；
+- **Step 1：`karta-core` 模型与基础管道扩展**
+  - 修改 [graph.rs](../crates/karta-core/src/graph.rs)：`NodeKind` 新增 `ApiEndpoint` / `DbTable`；`Relation` 新增 `CallsEndpoint` / `HandledBy` / `ReadsTable` / `WritesTable` / `ForeignKey`（更新 `is_symbol`/排序/别名解析）；
+  - 修改 [manifest.rs](../crates/karta-core/src/manifest.rs)：`EXTRACTOR_VERSION` 递增为 `8`；
+  - 修改 [extract.rs](../crates/karta-core/src/extract.rs)：新增 `ArtifactFileKind`、`ArtifactExtractor` 与规范 ID 辅助函数；
+  - 修改 [link.rs](../crates/karta-core/src/link.rs) 与 [index.rs](../crates/karta-core/src/index.rs)：接入 `ArtifactExtractor` 列表与源码补充扫描 pass、扩展白名单制品发现；`link_into` 补齐跨语言 `endpoint:` / `table:` 链接与确定性占位节点物化；
+  - 修改 [audit.rs](../crates/karta-core/src/audit.rs)：针对 5 种新关系接入默认审计与位置口径匹配；
+  - 修改 [query.rs](../crates/karta-core/src/query.rs) & [view/mod.rs](../crates/karta-core/src/view/mod.rs)：更新 `DEFAULT_IMPACT_RELATIONS`、`FilterOptions`、`ViewKind`（新增 `Contracts` / `DataModel`）与 `ViewRecipe`。
+- **Step 2：新建 `crates/karta-artifacts` 与 2A 契约提取**
+  - 在工作区 `Cargo.toml` 注册 `crates/karta-artifacts`；
   - 实现 HTTP 服务端路由（Rust Axum/Actix/`match (method, path)` + JS/TS Express + Python FastAPI + Go Gin + Spring）、HTTP 客户端（`fetch`/`axios`/`reqwest` 及带 `/api/` 字面量的内部请求方法）、MCP 工具契约、`.proto` 与白名单 OpenAPI JSON 提取；
-  - 在 `codegraph-cli` 与 `codegraph-mcp` 注册 `ArtifactExtractor`，补充本仓 `web/src/api/client.ts` ↔ `codegraph-viz-server/src/api.rs` 端到端链路测试。
+  - 在 `karta-cli` 与 `karta-mcp` 注册 `ArtifactExtractor`，补充本仓 `web/src/api/client.ts` ↔ `karta-viz-server/src/api.rs` 端到端链路测试。
 - **Step 3：核心 `contracts.rs` + Bridge + WASM + MCP `query_contracts`**
-  - 新增 `crates/codegraph-core/src/view/contracts.rs`（含契约健康度统计、三段容器投影与单测）；
-  - `codegraph-viz-server` 新增 `/api/view/contracts`，`codegraph-viz-web` 新增 `VizEngine::contracts()`；
-  - `codegraph-mcp/src/tools.rs` 新增工具 #15 `query_contracts` 及单测。
+  - 新增 `crates/karta-core/src/view/contracts.rs`（含契约健康度统计、三段容器投影与单测）；
+  - `karta-viz-server` 新增 `/api/view/contracts`，`karta-viz-web` 新增 `VizEngine::contracts()`；
+  - `karta-mcp/src/tools.rs` 新增工具 #15 `query_contracts` 及单测。
 - **Step 4：Web 顶栏三类导航升级与 `ContractsView`（2A 阶段验收）**
   - `TopBar.tsx` 改造为 3 大类（`模块结构` / `调用流转` / `领域与契约`）+ 紧贴下方 32px 二级子视图条，保持全部旧 URL Hash 兼容；
   - 新增 `web/src/views/ContractsView.tsx`（三段式 ELK 水平流 + 协议/健康过滤 + 右侧源码面板跳转）；
@@ -351,12 +351,12 @@ pub struct DataModelOptions {
 ### Phase 2B（Step 5 → Step 8，基于 2A 底座独立交付验收）
 
 - **Step 5：`sqlparser` 与 SQL/ORM 静态提取**
-  - 在 `crates/codegraph-artifacts/Cargo.toml` 接入 Apache-2.0 `sqlparser`；
+  - 在 `crates/karta-artifacts/Cargo.toml` 接入 Apache-2.0 `sqlparser`；
   - 实现 `.sql` DDL/迁移解析、Diesel `table!`/`joinable!`、Prisma `.prisma`、SQLAlchemy 模型解析，以及源码嵌入式 SQL 预筛 + 占位符归一化 + AST 校验读写提取，配多语言单元测试夹具。
 - **Step 6：核心 `data_model.rs` + Bridge + WASM + MCP `query_tables`**
-  - 新增 `crates/codegraph-core/src/view/data_model.rs`（`SingleOwner`/`ReadOnly`/`SharedWrite`/`ImplicitOnly` 诊断、Viewpoint 局部 1–2 跳 ERD 投影及单测）；
-  - `codegraph-viz-server` 新增 `/api/view/data`，`codegraph-viz-web` 新增 `VizEngine::data_model()`；
-  - `codegraph-mcp/src/tools.rs` 新增工具 #16 `query_tables` 及单测。
+  - 新增 `crates/karta-core/src/view/data_model.rs`（`SingleOwner`/`ReadOnly`/`SharedWrite`/`ImplicitOnly` 诊断、Viewpoint 局部 1–2 跳 ERD 投影及单测）；
+  - `karta-viz-server` 新增 `/api/view/data`，`karta-viz-web` 新增 `VizEngine::data_model()`；
+  - `karta-mcp/src/tools.rs` 新增工具 #16 `query_tables` 及单测。
 - **Step 7：Web `DataModelView` 实现**
   - 新增 `web/src/views/DataModelView.tsx`（所有权模式 / Viewpoint 局部 ERD 切换、`⚠ 多域共写` 高亮、表节点点击直达 DDL/ORM 与读写源码、无 DB 表工作区的诚实空态），接入 `Domain` 同大类的 `领域与契约` 二级条。
 - **Step 8：文档同步与 2B 全量验收**
@@ -369,7 +369,7 @@ pub struct DataModelOptions {
 
 ### 6.1 硬约束规范
 
-1. **依赖与 WASM 红线**：`sqlparser` **严禁**出现在 `codegraph-core` 或 `codegraph-viz-web` 的依赖树中；`codegraph-viz-web` 仍保持零磁盘 I/O 与 `< 500 KB` 尺寸预算。
+1. **依赖与 WASM 红线**：`sqlparser` **严禁**出现在 `karta-core` 或 `karta-viz-web` 的依赖树中；`karta-viz-web` 仍保持零磁盘 I/O 与 `< 500 KB` 尺寸预算。
 2. **源码安全与代码质量**：全仓保持 `#![forbid(unsafe_code)]`，非测试代码禁止 `unwrap()`/`expect()` 与核心层打印；所有输出排序完全确定性，严禁依赖 `HashMap` 迭代顺序。
 3. **保守抽取原则**：动态构造的 URL/SQL 一律不猜；所有视图与 MCP 结果受预算上限约束并带可核实的 `file:line`。
 4. **布局与 UI 高度红线**：ELK 仅运行在 Web Worker 并保留 `sections` 转绝对坐标；`ReactFlow` 复合容器视图统一配置 `elevateNodesOnSelect={false}`；主顶栏（44px）+ 二级子视图条（32px）合计仅多占 `32px`，必须复验 900px 屏高下左侧栏不被裁切。
@@ -396,20 +396,20 @@ pub struct DataModelOptions {
 
 1. **自动化门禁**：
    - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；
-   - `cargo check --target wasm32-unknown-unknown -p codegraph-viz-web` 通过且确认 `sqlparser` 未进入 `codegraph-core`/`codegraph-viz-web` 依赖树；
+   - `cargo check --target wasm32-unknown-unknown -p karta-viz-web` 通过且确认 `sqlparser` 未进入 `karta-core`/`karta-viz-web` 依赖树；
    - `web/` `npm test` 与 `npm run build` 通过。
 2. **本仓自举实测**：
-   - 对本仓库重跑 `codegraph index` 与 `codegraph verify`：位置精度与身份可解释率均保持 **`100.0%`**，且审计报告明确列出 `calls_endpoint` 与 `handled_by` 计数；
-   - 打开 `ContractsView` 与调用 MCP `query_contracts`：能自动打通 [client.ts](../web/src/api/client.ts) ↔ [api.rs](../crates/codegraph-viz-server/src/api.rs) 全部 HTTP `/api/...` 端点（可准确识别是否联通或漂移），同时列出 `codegraph-mcp` 的 14–15 个 MCP 工具契约；
+   - 对本仓库重跑 `karta index` 与 `karta verify`：位置精度与身份可解释率均保持 **`100.0%`**，且审计报告明确列出 `calls_endpoint` 与 `handled_by` 计数；
+   - 打开 `ContractsView` 与调用 MCP `query_contracts`：能自动打通 [client.ts](../web/src/api/client.ts) ↔ [api.rs](../crates/karta-viz-server/src/api.rs) 全部 HTTP `/api/...` 端点（可准确识别是否联通或漂移），同时列出 `karta-mcp` 的 14–15 个 MCP 工具契约；
    - 对任意服务端接口 handler（或端点）运行 `impact` 与 `trace_paths`，验证能跨语言穿透命中前端调用处与触发入口；
    - 浏览器 1440×900 与 ~920px 实测：3 大类顶栏 + 32px 二级子视图条单行整洁、不遮挡左侧栏底部选项；旧 `#v=flow`/`#v=domain` URL 无损恢复；0 console error、0 failed request。
 
 ### 7.2 Phase 2B 检出条件
 
 1. **自动化门禁与依赖审计**：
-   - 四条 Rust 门禁 + `wasm32` 检查 + Web 构建全绿；确认 `sqlparser` 仅被 `crates/codegraph-artifacts` 依赖且许可证（Apache-2.0）已登记在 [design.md](../docs/design.md)。
+   - 四条 Rust 门禁 + `wasm32` 检查 + Web 构建全绿；确认 `sqlparser` 仅被 `crates/karta-artifacts` 依赖且许可证（Apache-2.0）已登记在 [design.md](../docs/design.md)。
 2. **多语言 SQL/ORM 夹具端到端实测**：
    - 构造覆盖 `.sql` DDL 迁移（含 PK/FK）、Diesel `schema.rs`、`.prisma`、SQLAlchemy 模型及 Rust/TS/Python 嵌入式 SQL 的集成夹具；
-   - `codegraph verify` 对夹具索引的位置精度与身份可解释率保持 **`100.0%`**（覆盖 `reads_table`/`writes_table`/`foreign_key`）；
+   - `karta verify` 对夹具索引的位置精度与身份可解释率保持 **`100.0%`**（覆盖 `reads_table`/`writes_table`/`foreign_key`）；
    - `DataModelView` 与 MCP `query_tables` 能准确识别跨业务分组写同一表的 `SharedWrite`（多域共写）并能在 Viewpoint 局部 ERD 中展开 1–2 跳外键与精准源码行；
    - 本仓打开 `DataModelView` 显示诚实空态说明，浏览器 0 console error。

@@ -114,7 +114,7 @@ export const SOURCE_RELATIONS: Relation[] = [
 /**
  * 跨边界关系：客户端→端点（HTTP/RPC/MCP）、端点→Handler、读写表、外键与异步事件。
  *
- * 默认参与投影：web → codegraph-viz-server 的 HTTP 耦合、以及业务目录经共享表产生的
+ * 默认参与投影：web → karta-viz-server 的 HTTP 耦合、以及业务目录经共享表产生的
  * 耦合都是真实的架构依赖。默认关掉会让「分层架构」与「接口契约 / 数据模型」对同一个
  * 仓库给出互相矛盾的结论（web 无跨组连边 vs 16 条已联通 HTTP 边）。
  * 事件通道同理：发布方与消费方只靠 broker+topic 相连，屏蔽后「事件流」视图与

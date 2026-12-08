@@ -130,9 +130,9 @@ window.addEventListener("message", (event: MessageEvent<JsonRpcMessage>) => {
 document.querySelector<HTMLButtonElement>("#open")!.addEventListener("click", () => {
   if (!current) return;
   const hash = recipeHash(current.recipe);
-  const base = workbenchUrl ?? "codegraph://workbench/";
+  const base = workbenchUrl ?? "karta://workbench/";
   const url = `${base.split("#")[0]}#${hash}`;
   post("ui/open-link", { url, recipe: current.recipe }, nextId++);
 });
 
-post("ui/initialize", { appInfo: { name: "codegraph-micro-view", version: "1" }, capabilities: {} }, initializeId);
+post("ui/initialize", { appInfo: { name: "karta-micro-view", version: "1" }, capabilities: {} }, initializeId);

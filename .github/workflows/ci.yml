@@ -33,21 +33,21 @@ jobs:
       - name: 单元/集成测试
         run: cargo test --workspace
       - name: WASM 编译
-        run: cargo check -p codegraph-viz-web --target wasm32-unknown-unknown
+        run: cargo check -p karta-viz-web --target wasm32-unknown-unknown
       - name: 核心层无默认特性编译
         # 依赖树隔离只证明"没引进来",还得证明 `--no-default-features` 本身能编译。
-        run: cargo check -p codegraph-core --no-default-features
+        run: cargo check -p karta-core --no-default-features
       - name: 依赖隔离（WASM 侧）
         run: |
           set -euo pipefail
-          # codegraph-viz-web 的依赖树里不允许出现磁盘/配置/SQL 相关依赖。
-          if cargo tree -p codegraph-viz-web | grep -E '(notify|toml|sqlparser|codegraph-artifacts) v[0-9]'; then
-            echo "::error::codegraph-viz-web 依赖树被污染"
+          # karta-viz-web 的依赖树里不允许出现磁盘/配置/SQL 相关依赖。
+          if cargo tree -p karta-viz-web | grep -E '(notify|toml|sqlparser|karta-artifacts) v[0-9]'; then
+            echo "::error::karta-viz-web 依赖树被污染"
             exit 1
           fi
           # 核心层 --no-default-features 必须零磁盘 I/O 依赖。
-          if cargo tree -p codegraph-core --no-default-features | grep -E '(notify|toml|sqlparser|ignore) v[0-9]'; then
-            echo "::error::codegraph-core --no-default-features 依赖树被污染"
+          if cargo tree -p karta-core --no-default-features | grep -E '(notify|toml|sqlparser|ignore) v[0-9]'; then
+            echo "::error::karta-core --no-default-features 依赖树被污染"
             exit 1
           fi
 
@@ -90,22 +90,22 @@ jobs:
           rustc --version --verbose
       - uses: Swatinem/rust-cache@v2
       - name: 构建 CLI
-        run: cargo build --release -p codegraph-cli
+        run: cargo build --release -p karta-cli
       - name: 索引本仓库
-        run: ./target/release/codegraph index .
+        run: ./target/release/karta index .
       - name: 边精度审计
-        run: ./target/release/codegraph verify --min-precision 0.99
+        run: ./target/release/karta verify --min-precision 0.99
       - name: 设计文档围栏一致性
-        run: ./target/release/codegraph export --sync docs/design.md --check
+        run: ./target/release/karta export --sync docs/design.md --check
       - name: 安装器 dry-run
-        run: ./target/release/codegraph install --target all --with-hooks --dry-run
+        run: ./target/release/karta install --target all --with-hooks --dry-run
       - name: 架构终检（SARIF）
         # 违规时必须红灯阻断合并;SARIF 已先写到文件,上传步骤用 if: always() 兜住,
         # 所以这里绝不能挂 continue-on-error——那会把架构红线变成假绿灯。
-        run: ./target/release/codegraph arch check --format sarif > codegraph-arch.sarif
+        run: ./target/release/karta arch check --format sarif > karta-arch.sarif
       - name: 上传 Code Scanning 结果
         if: always()
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@v3
         with:
-          sarif_file: codegraph-arch.sarif
+          sarif_file: karta-arch.sarif

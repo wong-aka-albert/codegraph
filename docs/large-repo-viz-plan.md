@@ -1,4 +1,4 @@
-# CodeGraph 大仓库可视化升级：架构图逐级钻取、柔性护栏与 DSM 全量矩阵实施方案（详细执行蓝图）
+# Karta 大仓库可视化升级：架构图逐级钻取、柔性护栏与 DSM 全量矩阵实施方案（详细执行蓝图）
 
 > **状态**：已实施并验收（Step 1 → Step 6 全部完成；单根大目录口径见 §2「孤立节点口径」：只与自己内部有依赖的分组仍留在主图）  
 > **适用对象**：本方案面向所有实现者（包括较轻量级的编码模型）。所有文件目录、Rust / TypeScript 类型与函数签名、算法步进、边界防呆规则、必写单测与验收命令已全部写定。  
@@ -10,8 +10,8 @@
 
 1. **零新增第三方依赖（见 [AGENTS.md](../AGENTS.md) §3 & §8）**：
    - 本批次 **不新增** 任何 Rust crate 或 npm 包依赖；
-   - `codegraph-core` 与 `codegraph-viz-web` 依赖树必须继续保持零 `fs` / `toml` / `sqlparser` / `ignore` / `notify` / `codegraph-artifacts`；
-   - `codegraph-viz-server` 保持只读、仅监听回环地址 `127.0.0.1`、不含图算法（图算法全留在 `codegraph-core`）。
+   - `karta-core` 与 `karta-viz-web` 依赖树必须继续保持零 `fs` / `toml` / `sqlparser` / `ignore` / `notify` / `karta-artifacts`；
+   - `karta-viz-server` 保持只读、仅监听回环地址 `127.0.0.1`、不含图算法（图算法全留在 `karta-core`）。
 2. **单一口径、不留历史包袱**：
    - **不引入 `ArchExpandMode` 双模式**：`architecture_view` 统一只做逐级一层展开；直接删除旧 `append_expanded_nodes` 与旧 `display_pair`；不加 `expand_mode` HTTP / WASM / URL 参数，前端工具栏不留「逐级 / 全展」切换按钮；
    - **`ArchNode.direct_child_count` 为必填字段**：Rust 定义 `pub direct_child_count: usize`，TypeScript 定义 `direct_child_count: number`（非可选）；`expansion.ts` 与 `archAutoExpand.ts` 直接读取 `node.direct_child_count`，不做 `typeof ... === "number"` 兜底；
@@ -19,9 +19,9 @@
    - **直接删除旧前端护栏 API**：彻底删除 [web/src/views/expansion.ts](../web/src/views/expansion.ts) 的 `ExpansionDecision` 与 `expansionDecision`，重写为 `assessExpansion` + `collapseWithDescendants` 并同步重写 [web/src/views/expansion.test.ts](../web/src/views/expansion.test.ts)；
    - **既有结构体字面量与测试夹具同步清单（改完结构体/类型必须同步更新，保证 `--workspace` 与 `npm test` 通过）**：
      - **Rust**：
-       - [crates/codegraph-mcp/src/tools/views.rs](../crates/codegraph-mcp/src/tools/views.rs) 第 100 行附近（Step 1 给 `ArchOptions { ... }` 补 `scope: None`）；
-       - [crates/codegraph-viz-server/src/api.rs](../crates/codegraph-viz-server/src/api.rs) 第 223 行（Step 1 先补 `scope: None`）与第 414 行（Step 2 先补 `scope: None`，Step 3 接入真实查询参数）；
-       - [crates/codegraph-core/src/export/mod.rs](../crates/codegraph-core/src/export/mod.rs)、[crates/codegraph-core/src/export/tests.rs](../crates/codegraph-core/src/export/tests.rs)、[crates/codegraph-core/src/view/tests.rs](../crates/codegraph-core/src/view/tests.rs) 均已使用 `..Default::default()`，仅需核验测试断言是否匹配逐级一层展开与 `limit = 0` 新口径。
+       - [crates/karta-mcp/src/tools/views.rs](../crates/karta-mcp/src/tools/views.rs) 第 100 行附近（Step 1 给 `ArchOptions { ... }` 补 `scope: None`）；
+       - [crates/karta-viz-server/src/api.rs](../crates/karta-viz-server/src/api.rs) 第 223 行（Step 1 先补 `scope: None`）与第 414 行（Step 2 先补 `scope: None`，Step 3 接入真实查询参数）；
+       - [crates/karta-core/src/export/mod.rs](../crates/karta-core/src/export/mod.rs)、[crates/karta-core/src/export/tests.rs](../crates/karta-core/src/export/tests.rs)、[crates/karta-core/src/view/tests.rs](../crates/karta-core/src/view/tests.rs) 均已使用 `..Default::default()`，仅需核验测试断言是否匹配逐级一层展开与 `limit = 0` 新口径。
      - **TypeScript `ArchNode` 夹具（Step 3/4 补必填 `direct_child_count`）**：
        - [web/src/layout/archGraph.test.ts](../web/src/layout/archGraph.test.ts)
        - [web/src/views/archAutoExpand.test.ts](../web/src/views/archAutoExpand.test.ts)
@@ -52,7 +52,7 @@
 
 ---
 
-## 2. Step 1 — 核心引擎 [arch.rs](../crates/codegraph-core/src/view/arch.rs)：逐级目录展开、作用域下钻与 `dir:` 边证据
+## 2. Step 1 — 核心引擎 [arch.rs](../crates/karta-core/src/view/arch.rs)：逐级目录展开、作用域下钻与 `dir:` 边证据
 
 ### 目标
 - 让大目录（例如包含 400+ 文件的 `src/`）在架构图中统一采用逐级一层展开，彻底取代一次吐出全部分级后代的旧算法（不保留全量展开分支）；
@@ -61,7 +61,7 @@
 
 ### 精确修改清单
 
-1. **[crates/codegraph-core/src/view/arch.rs](../crates/codegraph-core/src/view/arch.rs)**：
+1. **[crates/karta-core/src/view/arch.rs](../crates/karta-core/src/view/arch.rs)**：
    - **不新增 `ArchExpandMode` 枚举**；
    - `ArchNode` 新增必填字段（不标 `#[serde(default)]`）：
      ```rust
@@ -165,11 +165,11 @@
      - `File(f)`：`file_path == f`。
 
 2. **同步调用点与既有测试**：
-   - [crates/codegraph-mcp/src/tools/views.rs](../crates/codegraph-mcp/src/tools/views.rs)（第 100 行附近）：`ArchOptions { ... }` 补 `scope: None`；
-   - [crates/codegraph-viz-server/src/api.rs](../crates/codegraph-viz-server/src/api.rs)（第 223 行附近）：`ArchOptions { ... }` 先补 `scope: None`（Step 3 再接 URL `scope`），确保 Step 1 的全仓 `clippy` 一次通过；
-   - [crates/codegraph-core/src/view/tests.rs](../crates/codegraph-core/src/view/tests.rs) & [crates/codegraph-core/src/export/tests.rs](../crates/codegraph-core/src/export/tests.rs)：核验已有展开容器测试；其中 `crates/dag_a` 展开后，`crates/dag_a/src/lib.rs` 因跳过 `src/` 段仍是直属 `File`，而 `crates/dag_a/tests/a_test.rs` 在未额外展开 `"crates/dag_a/tests"` 时会折叠为 `dir:crates/dag_a/tests`。如有断言假定未指定嵌套目录就自动放出深层子文件，直接同步成逐级展开新口径。
+   - [crates/karta-mcp/src/tools/views.rs](../crates/karta-mcp/src/tools/views.rs)（第 100 行附近）：`ArchOptions { ... }` 补 `scope: None`；
+   - [crates/karta-viz-server/src/api.rs](../crates/karta-viz-server/src/api.rs)（第 223 行附近）：`ArchOptions { ... }` 先补 `scope: None`（Step 3 再接 URL `scope`），确保 Step 1 的全仓 `clippy` 一次通过；
+   - [crates/karta-core/src/view/tests.rs](../crates/karta-core/src/view/tests.rs) & [crates/karta-core/src/export/tests.rs](../crates/karta-core/src/export/tests.rs)：核验已有展开容器测试；其中 `crates/dag_a` 展开后，`crates/dag_a/src/lib.rs` 因跳过 `src/` 段仍是直属 `File`，而 `crates/dag_a/tests/a_test.rs` 在未额外展开 `"crates/dag_a/tests"` 时会折叠为 `dir:crates/dag_a/tests`。如有断言假定未指定嵌套目录就自动放出深层子文件，直接同步成逐级展开新口径。
 
-### 必须新增的单测（[crates/codegraph-core/src/view/tests.rs](../crates/codegraph-core/src/view/tests.rs)）
+### 必须新增的单测（[crates/karta-core/src/view/tests.rs](../crates/karta-core/src/view/tests.rs)）
 - `arch_expands_one_level_and_drills_progressively`：
   - 构造 `src/` 下 3 个子目录（`src/a/..`, `src/b/..`, `src/c/..`），每个子目录 2 个多层嵌套文件，再加 1 个直属文件 `src/root_entry.rs`（以及另一个分组 `deploy/run.sh` 让 `src` 成为联网分组）；
   - 验证 `expanded_containers: vec![]` 时，`group:src` 的 `direct_child_count == 4`（3 个直接子目录 + 1 个直属文件），而 `file_count == 7`；
@@ -181,13 +181,13 @@
 
 ### Step 1 验收命令（PowerShell 5.1）
 ```powershell
-cargo test -p codegraph-core -p codegraph-mcp; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo test -p karta-core -p karta-mcp; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ```
 
 ---
 
-## 3. Step 2 — 核心引擎 [dsm.rs](../crates/codegraph-core/src/view/dsm.rs) 与 [view/mod.rs](../crates/codegraph-core/src/view/mod.rs)：默认全量矩阵、`Directory` 粒度与 `scope` 下钻
+## 3. Step 2 — 核心引擎 [dsm.rs](../crates/karta-core/src/view/dsm.rs) 与 [view/mod.rs](../crates/karta-core/src/view/mod.rs)：默认全量矩阵、`Directory` 粒度与 `scope` 下钻
 
 ### 目标
 - 取消 2,000 硬限，并将全栈默认 `limit` 统一改为 `0`（「全部 / 不截断」，内部封顶 `DSM_MAX_LIMIT = 20_000` 防极端内存爆表）；
@@ -196,7 +196,7 @@ cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) 
 
 ### 精确修改清单
 
-1. **[crates/codegraph-core/src/view/dsm.rs](../crates/codegraph-core/src/view/dsm.rs)**：
+1. **[crates/karta-core/src/view/dsm.rs](../crates/karta-core/src/view/dsm.rs)**：
    - 只定义并导出一个上限常量（**不定义 `DSM_DEFAULT_LIMIT`**）：
      ```rust
      /// DSM 矩阵安全上限（稀疏单元格 + Canvas 2D 虚拟视口可流畅支撑 20,000 行/列）。
@@ -269,7 +269,7 @@ cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) 
      6. **大矩阵稀疏样本保护**：
         - 生成 `DsmCell` 时，当 `items.len() > 1_000`，每个单元格保留 `accumulator.samples.truncate(3)`；否则保留 `truncate(10)`（`count` 计数与 `is_cycle`/`in_upper_triangle` 精确度完全不变）。
 
-2. **[crates/codegraph-core/src/view/mod.rs](../crates/codegraph-core/src/view/mod.rs) & [crates/codegraph-core/src/lib.rs](../crates/codegraph-core/src/lib.rs)**：
+2. **[crates/karta-core/src/view/mod.rs](../crates/karta-core/src/view/mod.rs) & [crates/karta-core/src/lib.rs](../crates/karta-core/src/lib.rs)**：
    - 重导出 `DSM_MAX_LIMIT`（不重导出 `DSM_DEFAULT_LIMIT`）；
    - `ViewRecipe` 新增字段（默认与归一化同步）：
      ```rust
@@ -286,9 +286,9 @@ cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) 
      `ViewRecipe::normalize()` 中对 `arch_scope` 与 `dsm_scope` 调用 `arch::normalize_scope`，并将非零 `dsm_limit` 钳制为 `.clamp(1, DSM_MAX_LIMIT)`（`0` 保持 `0`）。
 
 3. **同步调用点**：
-   - [crates/codegraph-viz-server/src/api.rs](../crates/codegraph-viz-server/src/api.rs)（第 414 行附近）：`DsmOptions { ... }` 先补 `scope: None`（Step 3 再接查询参数与默认值 `0`）。
+   - [crates/karta-viz-server/src/api.rs](../crates/karta-viz-server/src/api.rs)（第 414 行附近）：`DsmOptions { ... }` 先补 `scope: None`（Step 3 再接查询参数与默认值 `0`）。
 
-### 必须新增的单测（[crates/codegraph-core/src/view/tests.rs](../crates/codegraph-core/src/view/tests.rs)）
+### 必须新增的单测（[crates/karta-core/src/view/tests.rs](../crates/karta-core/src/view/tests.rs)）
 - `dsm_limit_zero_returns_all_items_beyond_2000`：
   - 构造 2,100 个文件节点及若干跨文件边；
   - 验证 `DsmOptions { granularity: DsmGranularity::File, ..DsmOptions::default() }`（即默认 `limit == 0`）返回 `items.len() == 2100` 且 `truncated == false`、`total_items == 2100`；
@@ -301,9 +301,9 @@ cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) 
 
 ### Step 2 验收命令（PowerShell 5.1）
 ```powershell
-cargo test -p codegraph-core; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo test -p karta-core; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-cargo check -p codegraph-viz-web --target wasm32-unknown-unknown; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo check -p karta-viz-web --target wasm32-unknown-unknown; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ```
 
 ---
@@ -315,7 +315,7 @@ cargo check -p codegraph-viz-web --target wasm32-unknown-unknown; if ($LASTEXITC
 
 ### 精确修改清单
 
-1. **[crates/codegraph-viz-server/src/api.rs](../crates/codegraph-viz-server/src/api.rs)**：
+1. **[crates/karta-viz-server/src/api.rs](../crates/karta-viz-server/src/api.rs)**：
    - `GET /api/view/arch`（第 212 行附近）：
      - 解析 `scope`（**不加 `expand_mode`**）：
        ```rust
@@ -331,7 +331,7 @@ cargo check -p codegraph-viz-web --target wasm32-unknown-unknown; if ($LASTEXITC
      - `limit` 改为 `query.usize("limit", 0)?`（**删掉原先的 `.clamp(1, 2_000)`**，默认全量不截断，上限由核心 `DSM_MAX_LIMIT` 统一把控）；
      - 解析 `scope` 并填入 `DsmOptions`。
 
-2. **[crates/codegraph-viz-web/src/lib.rs](../crates/codegraph-viz-web/src/lib.rs)**：
+2. **[crates/karta-viz-web/src/lib.rs](../crates/karta-viz-web/src/lib.rs)**：
    - 确认 `VizEngine::arch` 和 `VizEngine::dsm` 通过 `parse_or_default` 反序列化 `ArchOptions` / `DsmOptions`；
    - 新增单测 `arch_and_dsm_support_scope_and_unlimited_matrix`，验证通过 JSON 传 `{ "scope": "src" }` 与 `{ "granularity": "directory", "scope": "src", "limit": 0 }` 能够正确序列化返回结果。
 
@@ -420,7 +420,7 @@ cargo check -p codegraph-viz-web --target wasm32-unknown-unknown; if ($LASTEXITC
    - `WasmClient.dsm` JSON 传 `{ filters, granularity: params.granularity, scope: params.scope, limit: params.limit }`。
 
 ### 必须新增/更新的测试
-- [crates/codegraph-viz-server/src/api.rs](../crates/codegraph-viz-server/src/api.rs)：验证 `/api/view/arch?scope=src` 与 `/api/view/dsm?granularity=directory&scope=src&limit=0` 返回 200 且遵循参数；非法 `granularity` 返回 400；
+- [crates/karta-viz-server/src/api.rs](../crates/karta-viz-server/src/api.rs)：验证 `/api/view/arch?scope=src` 与 `/api/view/dsm?granularity=directory&scope=src&limit=0` 返回 200 且遵循参数；非法 `granularity` 返回 400；
 - [web/src/api/params.test.ts](../web/src/api/params.test.ts)：更新 `archParams` 预期并补充 `dsmParams` 测试；
 - [web/src/api/client.test.ts](../web/src/api/client.test.ts)：验证 `HttpBridgeClient.arch` / `.dsm` 与 `WasmClient.arch` / `.dsm` 透传新字段，尤其是 `limit: 0` 生成 `limit=0` 而不被丢弃；
 - [web/src/state/recipeUrl.test.ts](../web/src/state/recipeUrl.test.ts)：验证 `archScope` / `dsmScope` / `dsmGranularity` / `dsmLimit = 0` 的 URL 往返；
@@ -428,7 +428,7 @@ cargo check -p codegraph-viz-web --target wasm32-unknown-unknown; if ($LASTEXITC
 
 ### Step 3 验收命令（PowerShell 5.1）
 ```powershell
-cargo test -p codegraph-viz-server -p codegraph-viz-web; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo test -p karta-viz-server -p karta-viz-web; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Push-Location web
 npm test; $t = $LASTEXITCODE
 Pop-Location
@@ -696,17 +696,17 @@ if ($w2 -ne 0) { exit $w2 }
 cargo fmt --all -- --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 cargo test --workspace; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-cargo check -p codegraph-viz-web --target wasm32-unknown-unknown; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-cargo check -p codegraph-core --no-default-features; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo check -p karta-viz-web --target wasm32-unknown-unknown; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo check -p karta-core --no-default-features; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$wasmTree = cargo tree -p codegraph-viz-web
+$wasmTree = cargo tree -p karta-viz-web
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$wasmLeaks = $wasmTree | Select-String 'notify|toml|sqlparser|ignore|codegraph-artifacts'
+$wasmLeaks = $wasmTree | Select-String 'notify|toml|sqlparser|ignore|karta-artifacts'
 if (@($wasmLeaks).Count -gt 0) { Write-Error "WASM 依赖边界越界"; exit 1 }
 
-$coreTree = cargo tree -p codegraph-core --no-default-features
+$coreTree = cargo tree -p karta-core --no-default-features
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$coreLeaks = $coreTree | Select-String 'notify|toml|sqlparser|ignore|codegraph-artifacts'
+$coreLeaks = $coreTree | Select-String 'notify|toml|sqlparser|ignore|karta-artifacts'
 if (@($coreLeaks).Count -gt 0) { Write-Error "Core 依赖边界越界"; exit 1 }
 
 Push-Location web

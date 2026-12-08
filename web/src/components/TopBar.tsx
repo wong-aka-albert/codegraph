@@ -207,7 +207,7 @@ export function TopBar(props: Props) {
   }, [staleAnchor]);
 
   const copyIndexCommand = () => {
-    const command = "codegraph index .";
+    const command = "karta index .";
     const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
     if (!clipboard) {
       setStaleCopyError(true);
@@ -257,7 +257,7 @@ export function TopBar(props: Props) {
               <circle cx="16.5" cy="17" r="2.15" fill="#FFFFFF" />
             </svg>
           </span>
-          <strong>CodeGraph</strong>
+          <strong>Karta</strong>
         </div>
         <div className="history-buttons">
           <button title="后退 (Alt+←)" disabled={!props.canBack} onClick={props.onBack}>←</button>
@@ -412,7 +412,7 @@ export function TopBar(props: Props) {
           )}
           <p className="stale-hint">工作台只读，不会自行写盘；在终端重建索引后刷新页面即可。</p>
           <div className="stale-command">
-            <code>codegraph index .</code>
+            <code>karta index .</code>
             <button type="button" onClick={copyIndexCommand}>{staleCopied ? "已复制" : "复制命令"}</button>
           </div>
           {staleCopyError && <p className="stale-hint error">复制失败，请手动在终端执行上面的命令。</p>}

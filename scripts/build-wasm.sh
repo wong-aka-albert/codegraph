@@ -21,7 +21,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-CRATE="$ROOT/crates/codegraph-viz-web"
+CRATE="$ROOT/crates/karta-viz-web"
 PROFILE=wasm-release          # 见根 Cargo.toml:lto=fat / opt-level=z / panic=abort
 OUT="${1:-$CRATE/dist}"
 
@@ -50,11 +50,11 @@ echo "wasm-opt: $("$WASM_OPT" --version)"
 # --no-opt:先让 wasm-pack 跳过它自己那趟(flags 不全),下面自己跑一次。
 wasm-pack build "$CRATE" --target web --out-dir pkg-raw --profile "$PROFILE" --no-opt
 
-RAW="$CRATE/pkg-raw/codegraph_viz_web_bg.wasm"
+RAW="$CRATE/pkg-raw/karta_viz_web_bg.wasm"
 rm -rf "$CRATE/pkg"; mkdir -p "$CRATE/pkg"
 cp "$CRATE"/pkg-raw/*.js "$CRATE"/pkg-raw/*.d.ts "$CRATE"/pkg-raw/package.json "$CRATE/pkg/" 2>/dev/null || true
 
-"$WASM_OPT" "$RAW" -o "$CRATE/pkg/codegraph_viz_web_bg.wasm" -Oz \
+"$WASM_OPT" "$RAW" -o "$CRATE/pkg/karta_viz_web_bg.wasm" -Oz \
   --enable-bulk-memory --enable-bulk-memory-opt \
   --enable-nontrapping-float-to-int --enable-sign-ext \
   --enable-mutable-globals --enable-reference-types --enable-multivalue
@@ -64,8 +64,8 @@ cp "$CRATE/web/index.html" "$OUT/"
 cp -r "$CRATE/pkg" "$OUT/pkg"
 
 raw=$(stat -c%s "$RAW" 2>/dev/null || stat -f%z "$RAW")
-out=$(stat -c%s "$OUT/pkg/codegraph_viz_web_bg.wasm" 2>/dev/null || stat -f%z "$OUT/pkg/codegraph_viz_web_bg.wasm")
-gz=$(gzip -c "$OUT/pkg/codegraph_viz_web_bg.wasm" | wc -c)
+out=$(stat -c%s "$OUT/pkg/karta_viz_web_bg.wasm" 2>/dev/null || stat -f%z "$OUT/pkg/karta_viz_web_bg.wasm")
+gz=$(gzip -c "$OUT/pkg/karta_viz_web_bg.wasm" | wc -c)
 printf 'wasm  %d MB -> %d MB  (gzip %.1f MB)\n' $((raw/1048576)) $((out/1048576)) \
   "$(echo "$gz" | awk '{print $1/1048576}')"
 echo "产物:$OUT  (把 graph.json 放进去即可用任意静态服务器打开)"

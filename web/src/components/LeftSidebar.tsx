@@ -418,7 +418,7 @@ export function LeftSidebar(props: Props) {
                 />只显示违规边
               </label>
               <p className="sidebar-hint">
-                规则来自工作区根的 codegraph.arch.toml；缺失时画布给出 `codegraph arch init` 提示。
+                规则来自工作区根的 karta.arch.toml；缺失时画布给出 `karta arch init` 提示。
               </p>
             </>
           )}

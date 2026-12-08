@@ -27,7 +27,7 @@ const clusterView: ClusterView = {
 
 const offline: ReflexionResponse = {
   configured: false,
-  config_path: "codegraph.arch.toml",
+  config_path: "karta.arch.toml",
   view: null,
   error: null,
   hints: ["离线 WASM 模式不读取工作区文件"],

@@ -3,7 +3,7 @@
  *
  * 本文件包含:
  * - [`ReflexionToolbar`] —「业务域聚类 / 逻辑反射」分段控件、汇总计数、
- *   `codegraph arch init` 草案按钮与布局重置。
+ *   `karta arch init` 草案按钮与布局重置。
  *
  * 职责边界:参数（分辨率/最小域/作用域/只返回违规）全部在 `LeftSidebar`,
  * 这里只保留视图身份与一次性动作，和 `ContractsToolbar` 的分工一致。
@@ -91,7 +91,7 @@ export function ReflexionToolbar({
       <button
         type="button"
         className="summary-pill"
-        title="用 core 的确定性聚类生成一份可提交的 codegraph.arch.toml 草案（只读，不写磁盘）"
+        title="用 core 的确定性聚类生成一份可提交的 karta.arch.toml 草案（只读，不写磁盘）"
         disabled={mode !== "cluster" || draftBusy}
         onClick={onDraft}
       >{draftBusy ? "生成中…" : "生成 arch.toml 草案"}</button>

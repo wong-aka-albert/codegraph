@@ -1,0 +1,16 @@
+[package]
+name = "karta-rust"
+description = "Rust tree-sitter extractor for karta"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+karta-core = { path = "../karta-core" }
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }

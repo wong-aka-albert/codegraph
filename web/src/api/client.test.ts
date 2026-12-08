@@ -44,7 +44,7 @@ function params(overrides: Partial<ContractParams> = {}): ContractParams {
     relations: ["calls_endpoint", "handled_by"],
     protocols: ["http", "mcp"],
     health: ["connected", "dangling_client"],
-    scope: "crates/codegraph-viz-server",
+    scope: "crates/karta-viz-server",
     path_prefix: "/api/",
     limit: 40,
     ...overrides,
@@ -74,7 +74,7 @@ describe("HttpBridgeClient.contracts", () => {
     expect(url.pathname).toBe("/api/view/contracts");
     expect(url.searchParams.get("protocols")).toBe("http,mcp");
     expect(url.searchParams.get("health")).toBe("connected,dangling_client");
-    expect(url.searchParams.get("scope")).toBe("crates/codegraph-viz-server");
+    expect(url.searchParams.get("scope")).toBe("crates/karta-viz-server");
     expect(url.searchParams.get("path_prefix")).toBe("/api/");
     expect(url.searchParams.get("limit")).toBe("40");
     expect(url.searchParams.get("hide_tests")).toBe("false");
@@ -116,7 +116,7 @@ describe("WASM ContractOptions 口径", () => {
       },
       protocols: ["http", "mcp"],
       health: ["connected", "dangling_client"],
-      scope: "crates/codegraph-viz-server",
+      scope: "crates/karta-viz-server",
       path_prefix: "/api/",
       limit: 40,
     });
@@ -408,7 +408,7 @@ describe("导出参数与离线导出", () => {
     const calls: string[] = [];
     const document = {
       content: [
-        "// codegraph export · view=events format=mermaid",
+        "// karta export · view=events format=mermaid",
         "flowchart LR",
         "",
       ].join("\n"),
@@ -434,7 +434,7 @@ describe("导出参数与离线导出", () => {
   it("引擎抛错时原样冒泡（反射缺 TOML 不吞成空文档）", () => {
     const engine = {
       export_diagram() {
-        throw new Error("逻辑反射导出需要 codegraph.arch.toml");
+        throw new Error("逻辑反射导出需要 karta.arch.toml");
       },
     } as unknown as Parameters<typeof exportFromWasm>[0];
     expect(() => exportFromWasm(engine, { view: "reflexion", format: "mermaid" }))

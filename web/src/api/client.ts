@@ -355,7 +355,7 @@ export class HttpBridgeClient implements DataClient {
   }
 
   /**
-   * 四态逻辑反射：配置由 Bridge 在工作区根读取 `codegraph.arch.toml`。
+   * 四态逻辑反射：配置由 Bridge 在工作区根读取 `karta.arch.toml`。
    * 缺配置时返回 `configured: false`（不是 404/500），视图据此给诚实空态。
    */
   reflexion(params: ReflexionParams): Promise<ReflexionResponse> {
@@ -374,7 +374,7 @@ export class HttpBridgeClient implements DataClient {
     return this.request(`/api/export?${queryString(exportQuery(params))}`);
   }
 
-  /** `codegraph.arch.toml` 草案：只读，不写磁盘。 */
+  /** `karta.arch.toml` 草案：只读，不写磁盘。 */
   archDraft(params: ClusterParams): Promise<ArchDraft> {
     return this.request(`/api/arch/draft?${queryString({
       resolution: params.resolution,
@@ -527,8 +527,8 @@ export class WasmClient implements DataClient {
   static async load(options: WasmLoadOptions = {}): Promise<WasmClient> {
     const graphUrl = options.graphUrl ?? "/graph.json";
     const manifestUrl = options.manifestUrl ?? "/manifest.json";
-    const wasmJsUrl = options.wasmJsUrl ?? "/wasm/codegraph_viz_web.js";
-    const wasmUrl = options.wasmUrl ?? "/wasm/codegraph_viz_web_bg.wasm";
+    const wasmJsUrl = options.wasmJsUrl ?? "/wasm/karta_viz_web.js";
+    const wasmUrl = options.wasmUrl ?? "/wasm/karta_viz_web_bg.wasm";
     const [graphResponse, manifestResponse] = await Promise.all([
       fetch(graphUrl),
       fetch(manifestUrl),
@@ -633,18 +633,18 @@ export class WasmClient implements DataClient {
     if (spec === null) {
       return {
         configured: false,
-        config_path: "codegraph.arch.toml",
+        config_path: "karta.arch.toml",
         view: null,
         error: null,
         hints: [
-          "离线模式没有工作区文件：把 ArchSpec 传进来（?archspec=<url> 或在上方粘贴 codegraph.arch.toml）后即可反射。",
+          "离线模式没有工作区文件：把 ArchSpec 传进来（?archspec=<url> 或在上方粘贴 karta.arch.toml）后即可反射。",
         ],
       };
     }
     // 引擎抛错要变成 rejected promise:`useData` 才能落到错误分支,而不是把渲染打崩。
     return {
       configured: true,
-      config_path: specJson === undefined ? "archspec.json" : "粘贴的 codegraph.arch.toml",
+      config_path: specJson === undefined ? "archspec.json" : "粘贴的 karta.arch.toml",
       view: reflexionFromWasm(this.engine, spec, params),
       error: null,
       hints: [],
@@ -657,14 +657,14 @@ export class WasmClient implements DataClient {
 
   /**
    * 离线导出：纯内存算完直接返回 DSL 文本，不需要 Bridge。
-   * 唯一缺口是 `reflexion`——它要宿主解析好的 `codegraph.arch.toml`，WASM 里没有 TOML 解析。
+   * 唯一缺口是 `reflexion`——它要宿主解析好的 `karta.arch.toml`，WASM 里没有 TOML 解析。
    */
   async exportDiagram(params: ExportParams): Promise<ExportDocument> {
     return exportFromWasm(this.engine, params);
   }
 
   archDraft(_params: ClusterParams): Promise<ArchDraft> {
-    return Promise.reject(new Error("离线 WASM 模式不能生成 codegraph.arch.toml 草案：请用 `codegraph arch init` 或 Bridge 模式。"));
+    return Promise.reject(new Error("离线 WASM 模式不能生成 karta.arch.toml 草案：请用 `karta arch init` 或 Bridge 模式。"));
   }
 
   audit(): Promise<AuditOverlay> {
@@ -709,7 +709,7 @@ function filtersOf(params: ViewFilters): ViewFilters {
 export async function clientFromLocation(): Promise<DataClient> {
   const params = new URLSearchParams(window.location.search);
   if (params.get("mode") !== "wasm") return new HttpBridgeClient();
-  // `?archspec=<url>`:宿主用 `codegraph arch spec --out archspec.json` 导出的 ArchSpec JSON。
+  // `?archspec=<url>`:宿主用 `karta arch spec --out archspec.json` 导出的 ArchSpec JSON。
   const archSpecUrl = params.get("archspec");
   let archSpec: string | null = null;
   if (archSpecUrl) {

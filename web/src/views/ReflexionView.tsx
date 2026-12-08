@@ -4,11 +4,11 @@
  * 本文件包含:
  * - [`ReflexionView`] —双模式画布（聚类卡片 / 逻辑模块四态卡片）与草案导出;
  * - [`ClusterCard`]/[`ModuleCard`]/[`UnmappedCard`] —三类节点卡片;
- * - [`DraftDialog`] —`codegraph.arch.toml` 草案预览（复制/下载，不写磁盘）。
+ * - [`DraftDialog`] —`karta.arch.toml` 草案预览（复制/下载，不写磁盘）。
  *
  * 硬约束:
  * - 事实全部来自 core 投影：聚类走 `GET /api/view/cluster`，四态走
- *   `GET /api/view/reflexion`（Bridge 读工作区根的 `codegraph.arch.toml`）；
+ *   `GET /api/view/reflexion`（Bridge 读工作区根的 `karta.arch.toml`）；
  *   前端不补边、不改名、不伪造规则命中;
  * - ELK 只在 Worker 里跑，布局输入由 `layout/reflexionLayout.ts` 纯函数给出;
  * - 零配置仓库直接进聚类模式；`configured: false` 是正常状态，给可操作空态而不是报错;
@@ -235,16 +235,16 @@ function DraftDialog({ draft, onClose }: { draft: ArchDraft; onClose(): void }) 
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = "codegraph.arch.toml";
+    anchor.download = "karta.arch.toml";
     anchor.click();
     URL.revokeObjectURL(url);
   };
   return (
     <>
       <div className="draft-scrim" aria-hidden="true" onClick={onClose} />
-      <div className="draft-dialog" role="dialog" aria-modal="true" aria-label="codegraph.arch.toml 草案">
+      <div className="draft-dialog" role="dialog" aria-modal="true" aria-label="karta.arch.toml 草案">
         <div className="draft-dialog-head">
-          <strong>codegraph.arch.toml 草案</strong>
+          <strong>karta.arch.toml 草案</strong>
           <span className="tabular">{draft.modules} 个模块</span>
           <button type="button" onClick={onClose} aria-label="关闭">×</button>
         </div>
@@ -261,7 +261,7 @@ function DraftDialog({ draft, onClose }: { draft: ArchDraft; onClose(): void }) 
             }}
           >{copied ? "已复制" : "复制"}</button>
           <button type="button" className="summary-pill" onClick={download}>下载</button>
-          <span className="muted">也可以运行 `codegraph arch init` 原子写入工作区根。</span>
+          <span className="muted">也可以运行 `karta arch init` 原子写入工作区根。</span>
         </div>
       </div>
     </>
@@ -512,19 +512,19 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
       stage = flow;
     }
   } else if (!reflexion) {
-    stage = <div className="view-message"><span className="spinner" />正在读取 codegraph.arch.toml…</div>;
+    stage = <div className="view-message"><span className="spinner" />正在读取 karta.arch.toml…</div>;
   } else if (!reflexion.configured) {
     stage = (
       <div className="view-message reflexion-empty">
-        <strong>逻辑反射需要工作区根的 codegraph.arch.toml</strong>
-        <span>{reflexion.hints[0] ?? "先运行 `codegraph arch init` 生成草案。"}</span>
+        <strong>逻辑反射需要工作区根的 karta.arch.toml</strong>
+        <span>{reflexion.hints[0] ?? "先运行 `karta arch init` 生成草案。"}</span>
         {client.mode === "wasm" ? (
           <div className="reflexion-spec-input">
             <textarea
               value={specDraft}
               spellCheck={false}
               placeholder={[
-                "# 粘贴 codegraph.arch.toml",
+                "# 粘贴 karta.arch.toml",
                 "version = 1",
                 "mode = \"allowlist\"",
                 "",
@@ -552,7 +552,7 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
             >用这份规则反射</button>
             {specError && <span className="error">{specError}</span>}
             <span className="muted">
-              也可以让宿主先跑 `codegraph arch spec --out archspec.json`，再用 `?archspec=archspec.json` 打开。
+              也可以让宿主先跑 `karta arch spec --out archspec.json`，再用 `?archspec=archspec.json` 打开。
             </span>
           </div>
         ) : (

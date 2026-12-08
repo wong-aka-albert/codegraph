@@ -1,0 +1,17 @@
+[package]
+name = "karta-mcp"
+description = "MCP stdio server exposing karta queries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+karta-core = { path = "../karta-core" }
+karta-artifacts = { path = "../karta-artifacts" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+karta-rust = { path = "../karta-rust" }
+tempfile = { workspace = true }

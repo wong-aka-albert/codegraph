@@ -1,4 +1,4 @@
-# codegraph MCP 协议
+# karta MCP 协议
 
 > 状态：v0.1（stdio）。本文是工具契约的唯一事实源；实现改动必须同步这里。
 
@@ -16,7 +16,7 @@ client → initialize
 server → {protocolVersion, capabilities:{tools:{},resources:{},extensions:{"io.modelcontextprotocol/ui":{}}}, serverInfo, instructions}
 client → notifications/initialized
 client → resources/list                 # MCP Apps 客户端可选
-server → {resources:[{uri:"ui://codegraph/micro-view",mimeType:"text/html;profile=mcp-app"}]}
+server → {resources:[{uri:"ui://karta/micro-view",mimeType:"text/html;profile=mcp-app"}]}
 client → tools/list
 server → {tools:[...]}
 client → tools/call {name, arguments}
@@ -42,11 +42,11 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 
 ### 3.1 MCP Apps（SEP-1865，加法能力）
 
-- `resources/read {uri:"ui://codegraph/micro-view"}` 返回单个 `contents` 项：
+- `resources/read {uri:"ui://karta/micro-view"}` 返回单个 `contents` 项：
   `{uri,mimeType:"text/html;profile=mcp-app",text:"<!doctype html>..."}`。未知 URI 返回
   JSON-RPC `-32602`；资源完全内嵌，不读取磁盘；
 - `code_map`、`callers`、`callees`、`impact`、`trace_path` 的 `tools/list` 定义增加
-  `_meta:{"ui":{"resourceUri":"ui://codegraph/micro-view"}}`，其它工具没有此字段；
+  `_meta:{"ui":{"resourceUri":"ui://karta/micro-view"}}`，其它工具没有此字段；
 - 这五个工具的成功结果增加 `structuredContent`：
   `{version:1,kind,title,budget:{maxNodes:20,maxEdges:40},truncated,nodes,edges,recipe}`。
   节点只含 `id/label/kind/file/line/depth/side`，边保留关系、置信度与 `file:line`；
@@ -83,7 +83,7 @@ server → {content:[{type:"text",text:"..."}], isError:false}
 `import_cycles`、`status`、`refresh`。
 除 `code_map` 返回文本外，其余都是 `content[0].text` 里的 JSON。
 
-`tools/list` 分档（`codegraph mcp --toolset core|full`，CLI 默认 `core`）：
+`tools/list` 分档（`karta mcp --toolset core|full`，CLI 默认 `core`）：
 
 - `core`（9 个高正交工具）：`find_symbol`、`symbol_context`、`impact`、`trace_path`、
   `code_map`、`query_contracts`、`query_tables`、`query_architecture_check`、`status`；
@@ -389,7 +389,7 @@ src — 5 files, 30 symbols
   "extractor": "rust",
   "link": {"resolved": 296, "ambiguous": 72, "missing": 307, "pruned_edges": 230},
   "stats": {"files": 19, "parsed": 2, "reused": 17, "removed": 0, "failed": 0},
-  "graph_path": ".codegraph/graph.json",
+  "graph_path": ".karta/graph.json",
   "warnings": []
 }
 ```
@@ -407,10 +407,10 @@ src — 5 files, 30 symbols
 - `pruned_dirs` / `kept_dirs` / `excluded_files`：文件发现的排除痕迹。`pruned_dirs` 是
   按规则整目录剪掉的目录（`build`/`dist`/`vendor` 三个名字会先看产物标记与 git
   跟踪状态再决定），`kept_dirs` 是按证据保留下来的目录，`excluded_files` 是被
-  `--exclude`/`.codegraphignore` 模式忽略的单个文件数。查询结果偏少时先看这三项：
+  `--exclude`/`.kartaignore` 模式忽略的单个文件数。查询结果偏少时先看这三项：
   它区分"代码里没有"和"根本没扫"；
 - `stale`：`{ "changed": N, "removed": M, "sample": [...] }`——索引之后源码变了多少
-  （只比 size+mtime）。`changed > 0` 时应重跑 `codegraph index`，或在启动时加
+  （只比 size+mtime）。`changed > 0` 时应重跑 `karta index`，或在启动时加
   `--auto-index` / `--watch <秒>`；
 - 图文件缺失时 server 仍可启动，`state=missing`，查询返回 `NOT_FOUND`；
 - 图文件损坏（JSON 坏、悬空边、schema 不兼容）同样启动：`state=failed`，原因在
@@ -421,7 +421,7 @@ src — 5 files, 30 symbols
 `find_symbol` / `callers` / `callees` / `impact` 结果为空时，可能附带：
 
 ```json
-{ "hits": [], "note": "索引已过期:3 个文件在索引后被修改/新增、0 个已删除;请重跑 `codegraph index`" }
+{ "hits": [], "note": "索引已过期:3 个文件在索引后被修改/新增、0 个已删除;请重跑 `karta index`" }
 ```
 
 多条时用 `notes` 数组。内容只有两种：索引过期、有语言未接解析器。目的是不把
@@ -450,13 +450,13 @@ src — 5 files, 30 symbols
 - `link`：链接阶段计数。`resolved` = 落成 `INFERRED` 的引用数；`ambiguous` = 多义被
   丢弃的引用数（想减少就写完整路径或缩小 root）；`missing` = 目标不在图里的引用数
   （标准库/第三方调用居多，正常）；`pruned_edges` = 候选文件不存在而丢弃的边。
-- `stats`：上次 `codegraph index` 的增量统计。`parsed` 高说明改得多，`reused` 高
+- `stats`：上次 `karta index` 的增量统计。`parsed` 高说明改得多，`reused` 高
   说明增量生效；`failed` > 0 表示有文件读取/解析失败（见 `warnings`），这些文件
   保留了旧分片且没有写入新戳，下次 index 会重试。
 
 ### 4.10 `refresh`
 
-从磁盘重新加载图文件（重新 `codegraph index` 后调用）。
+从磁盘重新加载图文件（重新 `karta index` 后调用）。
 
 请求：`{ "name": "refresh", "arguments": {} }`
 
@@ -472,7 +472,7 @@ src — 5 files, 30 symbols
 {
   "name": "symbol_context",
   "arguments": {
-    "symbol": "crates/codegraph-mcp/src/tools.rs::call",
+    "symbol": "crates/karta-mcp/src/tools.rs::call",
     "hops_in": 1,
     "hops_out": 1,
     "relations": ["calls", "references", "implements", "inherits"],
@@ -487,10 +487,10 @@ src — 5 files, 30 symbols
 ```json
 {
   "target": {
-    "id": "crates/codegraph-mcp/src/tools.rs::call",
+    "id": "crates/karta-mcp/src/tools.rs::call",
     "label": "call",
     "kind": "function",
-    "file": "crates/codegraph-mcp/src/tools.rs",
+    "file": "crates/karta-mcp/src/tools.rs",
     "line": 201,
     "end_line": 217,
     "signature": "pub fn call(service: &GraphService, name: &str, args: &Value) -> Result<Value, ToolError>",
@@ -499,15 +499,15 @@ src — 5 files, 30 symbols
   },
   "inbound": [
     {
-      "id": "crates/codegraph-mcp/src/server.rs::handle",
+      "id": "crates/karta-mcp/src/server.rs::handle",
       "label": "handle",
       "kind": "function",
-      "file": "crates/codegraph-mcp/src/server.rs",
+      "file": "crates/karta-mcp/src/server.rs",
       "line": 80,
       "depth": 1,
       "relation": "calls",
       "confidence": "EXTRACTED",
-      "call_file": "crates/codegraph-mcp/src/server.rs",
+      "call_file": "crates/karta-mcp/src/server.rs",
       "call_line": 92
     }
   ],
@@ -549,8 +549,8 @@ src — 5 files, 30 symbols
 {
   "name": "architecture",
   "arguments": {
-    "src": "crates/codegraph-mcp",
-    "dst": "crates/codegraph-core",
+    "src": "crates/karta-mcp",
+    "dst": "crates/karta-core",
     "limit": 50
   }
 }
@@ -669,7 +669,7 @@ src — 5 files, 30 symbols
       "protocol": "http",
       "label": "GET /api/view/arch",
       "health": "connected",
-      "file": "crates/codegraph-viz-server/src/api.rs",
+      "file": "crates/karta-viz-server/src/api.rs",
       "line": 10,
       "caller_count": 1,
       "handler_count": 1,
@@ -684,10 +684,10 @@ src — 5 files, 30 symbols
       ],
       "handlers": [
         {
-          "id": "crates/codegraph-viz-server/src/api.rs::Bridge::api",
+          "id": "crates/karta-viz-server/src/api.rs::Bridge::api",
           "label": "api",
           "kind": "method",
-          "file": "crates/codegraph-viz-server/src/api.rs",
+          "file": "crates/karta-viz-server/src/api.rs",
           "line": 12
         }
       ]
@@ -705,7 +705,7 @@ src — 5 files, 30 symbols
 | `protocol` | 全部 | `http`/`rpc`/`mcp`；字符串或字符串数组（也接受 `"http,mcp"` 这种逗号串）；其它值 → `INVALID_ARGUMENT` |
 | `health` | 全部 | `connected`/`dangling_client`/`orphan_server`；同样支持单值或数组 |
 | `path_prefix` | — | 端点路径或展示名前缀（如 `/api/`） |
-| `scope` | — | 调用方/处理方**或端点定义**所在文件与顶层分组前缀（如 `web`、`crates/codegraph-mcp`） |
+| `scope` | — | 调用方/处理方**或端点定义**所在文件与顶层分组前缀（如 `web`、`crates/karta-mcp`） |
 | `limit` | 40 | 端点数；收紧到 10–200 |
 | `hide_tests` | `true` | 过滤测试代码 |
 
@@ -861,14 +861,14 @@ src — 5 files, 30 symbols
 
 - `mode: "cluster"`（默认）——确定性加权 Leiden 业务域聚类：每个域给出内聚度、跨域耦合边、
   占优物理分组、**物理目录错位候选**（附真实 `file:line` 调用证据）与孤立文件；
-- `mode: "reflexion"` ——读取工作区根的 `codegraph.arch.toml`，把跨逻辑模块依赖归入四态：
+- `mode: "reflexion"` ——读取工作区根的 `karta.arch.toml`，把跨逻辑模块依赖归入四态：
   `convergent`（一致）/ `divergent`（违规越界，带 `reason` 与调用处）/ `absent`（规则允许但
   代码里没有）/ `unmapped`（未归档文件）；
 - `mode: "proposed"` ——**动笔前**的拟议依赖预检：`from`/`to` 传模块 ID 或工作区相对路径
   （可选 `relation`），返回 `verdict`（`allowed` / `denied_by_forbid` / `denied_by_allowlist` /
   `same_module` / `unmapped_endpoint`）、`reason`、`creates_module_cycle`、
   `allowed_targets`（起点当前可依赖的模块）与 `suggested_bridges`（最多 3 个合法中转模块）。
-  未配置规则文件时返回 `configured:false` 且 `isError:false`，提示先跑 `codegraph arch init`。
+  未配置规则文件时返回 `configured:false` 且 `isError:false`，提示先跑 `karta arch init`。
 
 `mode: "proposed"` 请求：
 
@@ -885,7 +885,7 @@ src — 5 files, 30 symbols
 {
   "mode": "proposed",
   "configured": true,
-  "config_path": "codegraph.arch.toml",
+  "config_path": "karta.arch.toml",
   "verdict": "denied_by_forbid",
   "from_module": "web",
   "to_module": "core",
@@ -948,7 +948,7 @@ src — 5 files, 30 symbols
 {
   "mode": "reflexion",
   "configured": true,
-  "config_path": "codegraph.arch.toml",
+  "config_path": "karta.arch.toml",
   "summary": {
     "module_count": 10, "file_count": 124, "mapped_files": 124, "unmapped_files": 0,
     "convergent_count": 12, "divergent_count": 0, "forbidden_count": 0, "absent_count": 2,
@@ -958,7 +958,7 @@ src — 5 files, 30 symbols
     {
       "from": "core", "to": "web", "reason": "core 不得依赖宿主", "ref_count": 3,
       "relations": { "calls": 3 },
-      "evidence": [{ "file": "crates/codegraph-core/src/lib.rs", "line": 42, "relation": "calls" }]
+      "evidence": [{ "file": "crates/karta-core/src/lib.rs", "line": 42, "relation": "calls" }]
     }
   ],
   "absent": [{ "from": "cli", "to": "artifacts", "relations": [] }],
@@ -983,8 +983,8 @@ src — 5 files, 30 symbols
 
 字段与口径：
 
-- 缺少 `codegraph.arch.toml` 时 `mode=reflexion` 返回 `configured:false` + 可操作 `hints`
-  （先跑 `codegraph arch init`），不是错误；坏 TOML 返回 `INVALID_ARGUMENT` 并带解析问题；
+- 缺少 `karta.arch.toml` 时 `mode=reflexion` 返回 `configured:false` + 可操作 `hints`
+  （先跑 `karta arch init`），不是错误；坏 TOML 返回 `INVALID_ARGUMENT` 并带解析问题；
 - `summary` 是「过滤后、限量前」口径；`divergences` 每条形如 `src → dst` 的聚合边，证据最多
   10 条 `file:line`；
 - 聚类标签由**路径频次 + 度中心性**派生，不做语义猜测；`heterogeneous=true` 表示占优物理分组
@@ -1072,7 +1072,7 @@ src — 5 files, 30 symbols
 {
   "format": "mermaid",
   "view": "events",
-  "dsl": "%% codegraph export · view=events format=mermaid title=异步事件流
+  "dsl": "%% karta export · view=events format=mermaid title=异步事件流
 flowchart LR
   subgraph g0[\"发布方模块\"]
  ...",
@@ -1112,8 +1112,8 @@ flowchart LR
 - 模式与视图对应：`architecture`/`reflexion`/`contracts`/`events`/`dsm`/`treemap`/`butterfly`/
   `path` → `flowchart`，`flow` → `sequenceDiagram`，`domain` → `classDiagram`，
   `data_model` → `erDiagram`（D2 / LikeC4 各自映射形状与 `specification/model/views` 结构）；
-- `reflexion` 需要工作区有 `codegraph.arch.toml`，否则返回 `INVALID_ARGUMENT` 并提示
-  `codegraph arch init`——不返回空图；本工具同样不返回 `structuredContent`。
+- `reflexion` 需要工作区有 `karta.arch.toml`，否则返回 `INVALID_ARGUMENT` 并提示
+  `karta arch init`——不返回空图；本工具同样不返回 `structuredContent`。
 
 ## 5. 错误示例
 
@@ -1149,7 +1149,7 @@ flowchart LR
 - 图文件 `schema` 与协议版本独立；图不兼容时 `status` 报 `failed`/加载错误，
   不返回半份结果。
 - 本批次（工具面人体工学）的迁移点：
-  - `codegraph mcp` 的 `--toolset` 默认是 `core`（9 个工具）。想让模型看到全量 19 个，
+  - `karta mcp` 的 `--toolset` 默认是 `core`（9 个工具）。想让模型看到全量 19 个，
     显式传 `--toolset full`；`tools/call` 不受档位限制，旧调用不会失效。
   - 成功结果新增 `freshness` / `blindspot_warning` / `unresolved_in_file` 字段，
     `NOT_FOUND` / `AMBIGUOUS` / `GRAPH_MISSING` 从 `isError:true` 改为 `isError:false`

@@ -4,7 +4,7 @@
  * 本文件包含:
  * - [`EXPORT_FORMATS`]/[`EXPORT_FORMAT_LABELS`] —菜单顺序与文案;
  * - [`exportParams`] —只带上当前视图真正会用到的参数(避免把无关筛选喂给导出器);
- * - [`markdownFence`] —生成可直接粘进设计文档的 `codegraph:start … end` 围栏。
+ * - [`markdownFence`] —生成可直接粘进设计文档的 `karta:start … end` 围栏。
  *
  * 约束:视图名与 core `ExportView::as_str` 完全一致(11 个),不另造别名;
  * 前端不参与布局/排序,导出内容全部来自 Bridge 返回的 DSL 文本。
@@ -62,7 +62,7 @@ export function exportParams(recipe: ViewRecipe, format: ExportFormat): ExportPa
   }
 }
 
-/** 生成 Markdown 同步围栏(与 `codegraph export --sync` 解析同一套属性)。 */
+/** 生成 Markdown 同步围栏(与 `karta export --sync` 解析同一套属性)。 */
 export function markdownFence(
   recipe: ViewRecipe,
   format: ExportFormat,
@@ -84,10 +84,10 @@ export function markdownFence(
     .join("\n")
     .replace(/\s+$/, "");
   return [
-    `<!-- codegraph:start ${attrs.join(" ")} -->`,
+    `<!-- karta:start ${attrs.join(" ")} -->`,
     `\`\`\`${fence}`,
     body,
     "```",
-    "<!-- codegraph:end -->",
+    "<!-- karta:end -->",
   ].join("\n");
 }

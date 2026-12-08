@@ -1,13 +1,13 @@
-# codegraph 设计文档
+# karta 设计文档
 
 > 状态：P0/P1 已完成,P2 的**多语言**部分与**跨边界业务视图**已完成
 > (JavaScript / TypeScript / Python / C++ / Java / Go),
 > 新鲜度闭环已闭合(过期检测、启动时增量索引、后台看守)。图模型/查询/MCP/CLI/外部图导入、
 > Rust tree-sitter 解析器、跨文件链接、增量索引、并发解析与取消、精度审计与差分测试均已落地。
 > 业务视图 Phase 2A/2B 也已完成:接口契约图(`Contracts`)、数据模型与表读写所有权图(`DataModel`)、
-> 非 AST 制品提取 crate `codegraph-artifacts`(HTTP/MCP 契约、`.proto`、白名单 OpenAPI、SQL DDL/ORM)。
+> 非 AST 制品提取 crate `karta-artifacts`(HTTP/MCP 契约、`.proto`、白名单 OpenAPI、SQL DDL/ORM)。
 > 剩余 P2:多 root 路由、Streamable HTTP、配置分层。
-> 读者：本仓开发者、集成 codegraph 的宿主开发者、代码评审者。
+> 读者：本仓开发者、集成 karta 的宿主开发者、代码评审者。
 
 ## 1. 问题与定位
 
@@ -18,13 +18,13 @@ AI coding agent 每天都在做三类定位：
 3. **仓库长什么样**：这个 crate/模块的入口和热点在哪。
 
 `grep` + `read` 能回答第 1 类的文本匹配，但回答不了调用关系、影响面和仓库结构；
-全量读文件则代价太高。codegraph 用一个**确定性、可解释、预算化**的图来回答这三类问题，
+全量读文件则代价太高。karta 用一个**确定性、可解释、预算化**的图来回答这三类问题，
 并且每个答案都带 `file:line`，让 agent 回到源码核实。
 
 交付形态：
 
 - **MCP server（默认）**：进程隔离，任何支持 MCP 的 agent 都能用；
-- **Rust 引擎（`codegraph-core`）**：宿主无关，可被 CLI、服务、其他语言嵌入。
+- **Rust 引擎（`karta-core`）**：宿主无关，可被 CLI、服务、其他语言嵌入。
 
 ## 2. 目标与非目标
 
@@ -63,21 +63,21 @@ AI coding agent 每天都在做三类定位：
 └──────────────┬───────────────────┘
                │ stdio JSON-RPC (NDJSON)
 ┌──────────────▼───────────────────┐
-│ codegraph-mcp                    │
+│ karta-mcp                    │
 │  protocol / tools / service      │
 └──────────────┬───────────────────┘
                │
 ┌──────────────▼───────────────────┐
-│ codegraph-core                   │
+│ karta-core                   │
 │  model / extract / index         │
 │  query / store / view            │
 └──────────────┬───────────────────┘
                │ Extractor / ArtifactExtractor
 ┌──────────────▼───────────────────┐
 │ providers                        │
-│  codegraph-rust      (Rust)      │
-│  codegraph-langs     (JS/TS/Py/…)│
-│  codegraph-artifacts             │
+│  karta-rust      (Rust)      │
+│  karta-langs     (JS/TS/Py/…)│
+│  karta-artifacts             │
 │   契约与 SQL/ORM 制品(非 AST)     │
 └──────────────────────────────────┘
 ```
@@ -86,38 +86,38 @@ AI coding agent 每天都在做三类定位：
 
 | crate | 职责 | 不允许 |
 |---|---|---|
-| `codegraph-cli` | 参数、终端格式化、进程入口 | 分析逻辑、直接读源码 |
-| `codegraph-viz-server` | 本地只读 HTTP Bridge、静态资源与安全源码读取 | 写操作、非回环监听、图算法 |
-| `codegraph-viz-web` | 纯内存图查询/视图的 WASM 绑定 | 磁盘 I/O、文件遍历、系统时钟、`codegraph-artifacts`/`sqlparser` |
-| `codegraph-mcp` | JSON-RPC/MCP、工具调度、图服务 | 图算法、源码解析 |
-| `codegraph-core` | 图模型、索引、查询、存储、抽取接口、跨文件链接、视图投影 | MCP/CLI/异步运行时/宿主类型、任何语法或 SQL 解析库 |
-| `codegraph-rust` | Rust 解析器（parser provider） | 图算法、落盘、查询、打印 |
-| `codegraph-langs` | JS/TS/Python/C++/Java/Go 解析器（通用 tree-sitter 引擎 + 语言 spec） | 图算法、落盘、查询、打印 |
-| `codegraph-artifacts` | 非 AST 制品提取器（HTTP/MCP 契约、`.proto`、白名单 OpenAPI、SQL DDL/ORM/嵌入式 SQL） | 图算法、落盘、查询、打印、文件发现 |
+| `karta-cli` | 参数、终端格式化、进程入口 | 分析逻辑、直接读源码 |
+| `karta-viz-server` | 本地只读 HTTP Bridge、静态资源与安全源码读取 | 写操作、非回环监听、图算法 |
+| `karta-viz-web` | 纯内存图查询/视图的 WASM 绑定 | 磁盘 I/O、文件遍历、系统时钟、`karta-artifacts`/`sqlparser` |
+| `karta-mcp` | JSON-RPC/MCP、工具调度、图服务 | 图算法、源码解析 |
+| `karta-core` | 图模型、索引、查询、存储、抽取接口、跨文件链接、视图投影 | MCP/CLI/异步运行时/宿主类型、任何语法或 SQL 解析库 |
+| `karta-rust` | Rust 解析器（parser provider） | 图算法、落盘、查询、打印 |
+| `karta-langs` | JS/TS/Python/C++/Java/Go 解析器（通用 tree-sitter 引擎 + 语言 spec） | 图算法、落盘、查询、打印 |
+| `karta-artifacts` | 非 AST 制品提取器（HTTP/MCP 契约、`.proto`、白名单 OpenAPI、SQL DDL/ORM/嵌入式 SQL） | 图算法、落盘、查询、打印、文件发现 |
 
-`codegraph-artifacts` 是**唯一**允许依赖 `sqlparser` 的 crate；`codegraph-core` 保持零语法解析
-库依赖，`codegraph-viz-web` 以 `default-features = false` 编译，依赖树里不出现
-`codegraph-artifacts` 或 `sqlparser`。宿主（`codegraph-cli`、`codegraph-mcp`）只通过
-`codegraph_artifacts::registry()` 拿到同一份 `contracts` + `data` 注册表，不各自注册。
+`karta-artifacts` 是**唯一**允许依赖 `sqlparser` 的 crate；`karta-core` 保持零语法解析
+库依赖，`karta-viz-web` 以 `default-features = false` 编译，依赖树里不出现
+`karta-artifacts` 或 `sqlparser`。宿主（`karta-cli`、`karta-mcp`）只通过
+`karta_artifacts::registry()` 拿到同一份 `contracts` + `data` 注册表，不各自注册。
 
 可视化只保留 Web/WASM/HTTP 路径，没有原生 GUI 渲染依赖。workspace 最低 Rust 为 1.88，
 日常构建使用 stable；仅 WASM 的 `build-std` 尺寸优化使用 nightly `rust-src`。
 本仓库的模块依赖由下面的自举图守护——它就是
-`codegraph export --sync docs/design.md` 生成的，`codegraph export --sync docs/design.md --check`
+`karta export --sync docs/design.md` 生成的，`karta export --sync docs/design.md --check`
 在 CI 里比对（代码改了没同步就非 0 退出）：
 
-<!-- codegraph:start view=architecture format=mermaid reduce=1 max_nodes=60 max_edges=120 -->
+<!-- karta:start view=architecture format=mermaid reduce=1 max_nodes=60 max_edges=120 -->
 ```mermaid
 flowchart TB
-  n0["codegraph-cli"]
-  n1["codegraph-langs"]
-  n2["codegraph-viz-web"]
+  n0["karta-cli"]
+  n1["karta-langs"]
+  n2["karta-viz-web"]
   n3["web"]
-  n4["codegraph-mcp"]
-  n5["codegraph-rust"]
-  n6["codegraph-viz-server"]
-  n7["codegraph-artifacts"]
-  n8["codegraph-core"]
+  n4["karta-mcp"]
+  n5["karta-rust"]
+  n6["karta-viz-server"]
+  n7["karta-artifacts"]
+  n8["karta-core"]
   n9["scripts · 孤立"]
   n7 -->|×19| n8
   n0 -->|×2| n4
@@ -130,7 +130,7 @@ flowchart TB
   n2 -->|×1| n8
   n3 -->|×21| n6
 ```
-<!-- codegraph:end -->
+<!-- karta:end -->
 
 ## 5. 数据模型
 
@@ -277,7 +277,7 @@ pub struct UnresolvedRef {
 - 非 AST 制品（路由/MCP 注册/.proto/OpenAPI/SQL/ORM）走并列的 `ArtifactExtractor` 通道，
   产出同样形状的 `FileFragment`，见 §6.6。
 
-### 6.2 Rust v1 范围（已实现，见 `codegraph-rust`）
+### 6.2 Rust v1 范围（已实现，见 `karta-rust`）
 
 节点：
 
@@ -304,8 +304,8 @@ pub struct UnresolvedRef {
   映射成候选文件（`a/b.rs`、`a/b/mod.rs`），候选不存在由索引丢弃；
 - 跨 crate 的 `use`（`use bevy_ecs::system::Query;`）：首段当 crate 名，按常见
   workspace 布局（`crates/<name>/src`、`<name>/src`、`src/<name>`…）给出该 crate 的
-  根文件与模块候选。**目录名与 `use` 里的写法可能只差连字符**（包名 `codegraph-core`
-  在 `use` 里写作 `codegraph_core`），所以 `-`/`_` 两种拼法都给。解析器拿不到仓库布局，
+  根文件与模块候选。**目录名与 `use` 里的写法可能只差连字符**（包名 `karta-core`
+  在 `use` 里写作 `karta_core`），所以 `-`/`_` 两种拼法都给。解析器拿不到仓库布局，
   多给的候选由索引按“文件是否存在”丢弃，所以外部库（`use serde::…`）不会落边，
   同 workspace 的 crate 之间才有；
 - 限定名解析纪律(全语言共用):`Type::method()` 的限定段**至少保留一段**,不能退化成
@@ -324,7 +324,7 @@ pub struct UnresolvedRef {
 不做（v1）：trait 动态派发、泛型实例化、宏展开、glob import 多义消解、
 条件编译分支求值。这些都要求“宁可漏，不可错”。
 
-### 6.2.1 其它语言（已实现，见 `codegraph-langs`）
+### 6.2.1 其它语言（已实现，见 `karta-langs`）
 
 一份遍历引擎 + 每语言一份**声明式 spec**,语言差异只落在数据上:
 
@@ -390,7 +390,7 @@ O(导入数 × 包内文件) 降到 O(导入数),同一个仓库降到 130k 边 
 - 非 UTF-8/超大文件：跳过并记警告；
 - 解析器 panic：索引器用 `catch_unwind` 隔离（已实现），单文件失败不影响整图。
 
-### 6.6 非 AST 制品抽取（`codegraph-artifacts`，已实现）
+### 6.6 非 AST 制品抽取（`karta-artifacts`，已实现）
 
 跨端契约与数据模型的事实大多不在 AST 里（路由字符串、注册表、SQL、ORM 宏），因此
 在 `Extractor` 之外并列一条**制品抽取**通道。它复用同一套 `FileFragment`，所以链接、
@@ -416,7 +416,7 @@ pub trait ArtifactExtractor: Send + Sync {
    「节点同 ID 保留既有者、边与未解析引用追加去重」合并（`merge_fragment`），
    所以增量复用逻辑不需要为新边写特例。
 
-本仓注册两个提取器（`codegraph_artifacts::registry()`，CLI 与 MCP 共用）：
+本仓注册两个提取器（`karta_artifacts::registry()`，CLI 与 MCP 共用）：
 
 | 提取器 | 认领的独立制品 | 源码补充扫描 |
 |---|---|---|
@@ -525,7 +525,7 @@ SQL 解析深度由 `sqlparser` 自带的 recursion limit 兜底（默认 50）�
 ### 8.1 文件发现
 
 - 使用 `ignore` 的 `WalkBuilder`：遵守 `.gitignore`/`.git/info/exclude`；
-- 跳过隐藏文件、符号链接、`.git`/`.codegraph`/`target`/`node_modules`/`dist`/`build`/`vendor`；
+- 跳过隐藏文件、符号链接、`.git`/`.karta`/`target`/`node_modules`/`dist`/`build`/`vendor`；
 - 只保留可识别语言且在 `languages` 配置里的文件；另有一类**制品白名单**不受 `languages`
   约束：扩展名 `.sql`/`.proto`/`.prisma`，以及文件名命中 OpenAPI 白名单（见 §6.6）的 `.json`；
 - 单文件大小上限（默认 1 MiB）、文件数上限（默认 20,000）；
@@ -593,7 +593,7 @@ SQL 解析深度由 `sqlparser` 自带的 recursion limit 兜底（默认 50）�
   逐边断言）；
 - 单文件 panic 在线程内被 `catch_unwind` 隔离，线程本身崩溃只记一条警告；
 - 取消：`IndexOptions::cancel` 传 `CancelToken`，在每个文件解析前检查一次；
-  一旦置位，构建返回 `CodeGraphError::Cancelled`，**不写任何文件**，调用方保留旧图。
+  一旦置位，构建返回 `KartaError::Cancelled`，**不写任何文件**，调用方保留旧图。
   取消不打断正在跑的解析，代价最多是"当前文件白解析一次"；
 - 查询读旧图，重建写新图后原子换指针；重建期间不长时间持写锁。
 
@@ -606,7 +606,7 @@ SQL 解析深度由 `sqlparser` 自带的 recursion limit 兜底（默认 50）�
    (`changed`/`removed`/`sample`);
 2. **空结果时明说**:`find_symbol`/`callers`/`callees`/`impact` 命不中时,如果索引过期
    或有语言没接解析器,结果里带 `note`/`notes`——让 agent 知道"没找到"不等于"没有";
-3. **自动更新**:`codegraph mcp --auto-index` 启动时先跑一次增量索引;
+3. **自动更新**:`karta mcp --auto-index` 启动时先跑一次增量索引;
    `--watch <秒>` 起后台线程,发现源码变了就增量重建并热换图(失败保留旧图,
    只写 stderr)。本仓 21 文件重建 0.04 s,602 文件 0.5 s,看守开销可以忽略。
 
@@ -660,9 +660,9 @@ SQL 解析深度由 `sqlparser` 自带的 recursion limit 兜底（默认 50）�
 | 层 | 规则 | 能否关 |
 | --- | --- | --- |
 | 隐藏项 | `.` 开头的文件/目录(被 git 跟踪的会救回来) | 否 |
-| 目录名 | `.git` `.codegraph` `.venv` `target` `node_modules` `dist` `build` `vendor`(任意层级) | 否(但可 `--include` 覆盖) |
+| 目录名 | `.git` `.karta` `.venv` `target` `node_modules` `dist` `build` `vendor`(任意层级) | 否(但可 `--include` 覆盖) |
 | 忽略文件 | `.gitignore`(仅在 git 仓库内生效) | `--no-gitignore` |
-| 排除模式 | `--exclude <PATTERN>` 与 `<root>/.codegraphignore`(gitignore 语法) | 清空即可 |
+| 排除模式 | `--exclude <PATTERN>` 与 `<root>/.kartaignore`(gitignore 语法) | 清空即可 |
 | 证据门控 | `build`/`dist`/`vendor` 三个名字先看证据再决定 | 否 |
 
 **证据门控**解决的问题:源码目录恰好叫 `build` 会被整棵剪掉,而 `status` 上看不出
@@ -676,7 +676,7 @@ SQL 解析深度由 `sqlparser` 自带的 recursion limit 兜底（默认 50）�
 `target`/`node_modules` 不参与门控:它们几乎不可能是源码。git 不可用时门控退回
 "按名字剪",探不到证据不改变语义。
 
-优先级从高到低:**`--include` > 用户排除(`--exclude`/`.codegraphignore`)> 证据门控
+优先级从高到低:**`--include` > 用户排除(`--exclude`/`.kartaignore`)> 证据门控
 > 目录名默认表**。用户显式排除的目录不再走门控——否则 `--exclude dist/` 会被
 "dist 里有 git 跟踪的文件"救回来,这是意图被启发式覆盖。
 
@@ -697,7 +697,7 @@ SQL 解析深度由 `sqlparser` 自带的 recursion limit 兜底（默认 50）�
 | `status.kept_dirs` | 按证据保留下来的目录 |
 | `status.excluded_files` | 被排除模式忽略的单个文件数 |
 
-`codegraph index` 也会打印"跳过目录: …"和一条 `warning`。这样"索引是全的"这个
+`karta index` 也会打印"跳过目录: …"和一条 `warning`。这样"索引是全的"这个
 假设可以被核对,而不是靠相信。
 
 **配置一致性**:`mcp --auto-index` 与 `--watch` 在 MCP 进程里自己跑索引,必须与
@@ -792,7 +792,7 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
 - 所有输出排序稳定；
 - 不返回整张图；不做无界字符串拼接。
 
-### 9.8 视图投影（`codegraph-core::view`）
+### 9.8 视图投影（`karta-core::view`）
 
 - 视图层是同步纯数据投影，不依赖 HTTP、MCP、异步运行时或图形库；十个视图分别是
   `architecture_view`、`entry_flow_view`、`domain_model_view`、`butterfly_view`、`trace_paths`、
@@ -819,7 +819,7 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
 - 跨容器边默认收敛到折叠分组边界，只有同组内部、两组均展开或显式设置
   `expand_cross_edges` 时才落到文件端点，避免展开核心分组后外部边炸成蛛网；
 - **跨边界关系默认参与架构投影**（`calls_endpoint`/`handled_by`/`reads_table`/`writes_table`/
-  `foreign_key`）：`web → codegraph-viz-server` 的 16 条 HTTP 调用、业务目录经共享表产生的
+  `foreign_key`）：`web → karta-viz-server` 的 16 条 HTTP 调用、业务目录经共享表产生的
   耦合都是真实架构依赖，默认关掉会让「分层架构」与「接口契约/数据模型」对同一仓库给出
   互相矛盾的结论（`web` 无跨组连边 vs 16 条已联通 HTTP 边）。这类边统一画成虚线，
   标签带 `HTTP ×N` / `表 ×N` 前缀，语义色来自契约/数据色板；顶层 `isolated_groups` 的提示
@@ -883,12 +883,12 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
     字典序更小）+ 度中心性最高文件短名，例如 `web · types.ts`；不调用任何模型编名字；
   - 本仓实测：171 文件 / 507 文件级边 → 7 个域、模块度 0.608、6 个孤立文件（γ=1.0）；
 - **逻辑反射**（视图 10 的 `reflexion_view`）：
-  - `ArchSpec` 是纯结构体，`codegraph.arch.toml` 的 TOML 解析只在 `fs` 特性/宿主 crate
+  - `ArchSpec` 是纯结构体，`karta.arch.toml` 的 TOML 解析只在 `fs` 特性/宿主 crate
     （`toml` 0.9，MIT/Apache-2.0）；WASM 依赖树里没有 TOML；
   - WASM 侧因此用 `VizEngine::reflexion(spec_json, options_json)`：`ArchSpec` 由宿主给。
-    离线工作台两条入口都实到这一层——`codegraph arch spec --out archspec.json` 后用
+    离线工作台两条入口都实到这一层——`karta arch spec --out archspec.json` 后用
     `?mode=wasm&archspec=archspec.json` 打开，或在反射视图的离线空态里**粘贴
-    `codegraph.arch.toml` 原文**（`web/src/state/archSpec.ts` 里一份只认
+    `karta.arch.toml` 原文**（`web/src/state/archSpec.ts` 里一份只认
     `version`/`mode`/`[[modules]]`/`[[allow]]`/`[[forbid]]` 的 TOML 子集解析，带行号报错；
     它属于 TypeScript 层，`toml` crate 依旧不进 `viz-web`）；
   - 无依赖段级 glob：`**` 跨零或多级目录、`*` 段内任意串、`?` 单字符；
@@ -898,9 +898,9 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
     每条 `Divergent` 带原因与最多 10 条真实调用处；
   - `arch_init_draft` 由同一份聚类结果生成可提交的 TOML 草案：模块 include 用最具体公共目录
     的 glob（过宽前缀退化为显式文件列表），`[[allow]]` 来自真实跨域边，同一张图两次生成逐字节一致；
-  - 本仓自举 `codegraph.arch.toml` 守护 `AGENTS.md` §3 的 crate 依赖方向：
-    `codegraph arch check` 当前 0 违规、0 未归档；加一条 `[[forbid]] cli → core` 立即返回
-    非 0 并给出 `crates/codegraph-cli/src/main.rs:24` 的导入证据；
+  - 本仓自举 `karta.arch.toml` 守护 `AGENTS.md` §3 的 crate 依赖方向：
+    `karta arch check` 当前 0 违规、0 未归档；加一条 `[[forbid]] cli → core` 立即返回
+    非 0 并给出 `crates/karta-cli/src/main.rs:24` 的导入证据；
   - 写入期三件护栏原语（全部纯计算、零新依赖，`wasm32` 同样可用）：
     `check_proposed_dependency` 给**动笔前**的拟议依赖判决（`[[forbid]]` 优先、allowlist 判定、
     模块级成环 BFS、最多 3 个合法中转模块）；`ArchBaseline` 提供 `shrink-only` 棘轮
@@ -924,10 +924,10 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   - `publishes_event`/`subscribes_event` 同时在 `FilterOptions::default()` 与
     `DEFAULT_IMPACT_RELATIONS` 里，所以 `impact` 从消费者能反向穿透到发布方、`trace_paths`
     能从发布方正向走到跨语言消费者（本仓夹具：`send_order → event:kafka:order.created → wire`）；
-  - 位置审计按 topic 或"同文件等值常量名"核对，`codegraph verify` 在事件夹具上位置精度与
+  - 位置审计按 topic 或"同文件等值常量名"核对，`karta verify` 在事件夹具上位置精度与
     身份可解释率都是 100.0%（含 `publishes_event 1/1`、`subscribes_event 2/2`）；
 - 所有视图使用显式稳定排序；综合夹具断言乱序输入的 JSON 逐字节一致，真实本仓
-  `.codegraph` 的 release 集成测试对每次投影执行 100ms 预算；
+  `.karta` 的 release 集成测试对每次投影执行 100ms 预算；
 - 视图内部的聚合容器用 `crate::ordered::{OrderedMap, OrderedSet}`（有序 `Vec` + 二分查找），
   不是 `BTreeMap`/`BTreeSet`：语义、迭代顺序、覆盖与相等性完全等价（`ordered.rs` 里逐条对比
   标准库实现），但 `BTreeMap<K, V>` 的节点搜索/分裂/合并在每个 `(K, V)` 上都会复制一份，
@@ -940,7 +940,7 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   协议/健康态/scope/路径前缀/端点预算、DataModel 的模式/焦点表/scope/仅共写/外键跳数/表预算；
   不保存坐标，旧 JSON 缺字段取默认值。Web 默认开启传递约简；
 
-### 9.9 工程图导出（`codegraph-core::export`）
+### 9.9 工程图导出（`karta-core::export`）
 
 - 导出器只消费**已算好的视图投影**（[`ViewSnapshot`] 11 个变体），把它归一化成一份中间图
   `Diagram`（节点/分组/边/时序消息 + 形状 + 告警标记），再由 `mermaid`/`d2`/`likec4`
@@ -958,14 +958,14 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
   进 `description`），任何视图都能进 C4 文档站点；
 - **出口预算**：默认 ≤300 节点 / ≤800 边（硬上限同值），超限截断并丢掉两端不在输出里的边，
   文件首行注释写 `TRUNCATED: showing N / M`；空视图照常渲染，但带一句诚实 `note:`；
-- **注释符按格式走**：注释头是 `codegraph export · view=… format=… title=…`，前缀分别是
+- **注释符按格式走**：注释头是 `karta export · view=… format=… title=…`，前缀分别是
   Mermaid `%%`、D2 `#`、LikeC4 `//`（`ExportFormat::comment_prefix()`），CLI/Web/MCP 产出的
   文本可以直接喂给外部渲染器；
 - `export_view` 是三种宿主（CLI / Bridge / MCP）共用的适配入口：视图参数用
   `ExportViewOptions`（focus/to/scope/mode/reduce/expand/topic_prefix/depth/hops），
   `reflexion` 的 `ArchSpec` 由宿主解析后传入——TOML 依旧不进 `viz-web`；
-- **文档同步闭环**：`codegraph export --sync doc.md` 扫描
-  `<!-- codegraph:start view=… format=… -->` 围栏，重新生成同一个视图并原子替换围栏内的代码块
+- **文档同步闭环**：`karta export --sync doc.md` 扫描
+  `<!-- karta:start view=… format=… -->` 围栏，重新生成同一个视图并原子替换围栏内的代码块
   （保留手工正文，本格式的注释头在 Markdown 里剥掉）；`--check` 只比对不写盘，任何过期围栏都以
   非 0 退出。围栏属性未知、重复、`..` 逃逸、`spec` 绝对路径、嵌套/未闭合一律报错并给行号，
   绝不静默改坏文档；
@@ -1019,13 +1019,13 @@ client → tools/call {name, arguments}
 | `status` | — | JSON |
 | `refresh` | — | JSON |
 
-`tools/list` 按档位暴露（`codegraph mcp --toolset core|full`，CLI 默认 `core`）：
+`tools/list` 按档位暴露（`karta mcp --toolset core|full`，CLI 默认 `core`）：
 `core` 是上表里的 9 个高正交工具（`find_symbol`、`symbol_context`、`impact`、`trace_path`、
 `code_map`、`query_contracts`、`query_tables`、`query_architecture_check`、`status`），`full` 是
 进 `tools/call` 的全量 19 个。档位只压缩首轮 Schema 上下文，不限制调度，旧 Prompt 与内嵌
 微视图的内部调用照常工作；每个工具都带只读 `annotations`。
 
-`codegraph verify`（边精度审计）与夹具差分测试属于**维护手段**，不进 agent 工具面：
+`karta verify`（边精度审计）与夹具差分测试属于**维护手段**，不进 agent 工具面：
 模型需要的是"回答问题"，不是"检查索引自己"。
 
 成功结果统一带诚实度信封（`freshness` / `blindspot_warning` / `unresolved_in_file`），
@@ -1046,22 +1046,22 @@ client → tools/call {name, arguments}
 
 ### 10.6 本地只读 Bridge 与纯 WASM
 
-- `codegraph viz` 默认通过 `codegraph-viz-server` 启动同步只读服务，仅绑定
+- `karta viz` 默认通过 `karta-viz-server` 启动同步只读服务，仅绑定
   `127.0.0.1`；`--port 0` 自动选端口，`--no-open` 禁止打开浏览器，`--dev-ui <dir>`
   指定只读静态资源目录；没有原生窗口或遗留渲染分支；
 - HTTP API 为 `/api/status`、`/api/search`、`/api/view/{arch,flow,domain,contracts,data,contributing,butterfly,path,dsm,treemap,cluster,reflexion,events}`、
   `/api/arch/draft`、`/api/export`、`/api/overlay/audit`、`POST /api/overlay/impact`、`/api/git-diff`、
-  `/api/source`——共 21 个路由（`codegraph-artifacts` 自举测试逐条断言「服务端路由 ↔ 前端调用」）；
+  `/api/source`——共 21 个路由（`karta-artifacts` 自举测试逐条断言「服务端路由 ↔ 前端调用」）；
   `/api/export` 只读返回 `{content, format, view, truncated, node_count, edge_count, hints}`，
   非法 `view`/`format` 或 `path` 视图缺 `focus`/`to` 一律 400；
-  参数、过滤与预算直接适配 `codegraph-core` 查询，不在服务层实现图算法。
+  参数、过滤与预算直接适配 `karta-core` 查询，不在服务层实现图算法。
   `/api/view/contracts` 接受 `protocols`/`health`/`scope`/`path_prefix`/`limit`（默认 100），
   `/api/view/data` 接受 `mode=ownership|erd`/`focus_table`/`scope`/`shared_writes_only`/`erd_hops`/`limit`
   （默认 `ownership`/1/80），非法枚举值返回 400，越界预算由核心确定性收敛；
 - `/api/source` 拒绝绝对路径、任何 `..` 与盘符前缀，并对候选路径执行 `canonicalize`
   和 `starts_with(root)`；符号链接逃逸同样拒绝。每次最多返回 200 行；
 - 非 Git 工作区的 `/api/git-diff` 返回 `{"files":[],"available":false}`，不是 500；
-- `codegraph-core` 默认特性为 `fs`。`viz-web` 使用 `default-features=false`，清单与状态
+- `karta-core` 默认特性为 `fs`。`viz-web` 使用 `default-features=false`，清单与状态
   类型仍可序列化，但索引、磁盘加载和源码精度审计不编译；`ignore` 是 `fs` 可选依赖；
 - `VizEngine` 接收 `graph.json` 与可选清单，输出查询/视图 JSON 字符串，含 `contracts()`、
   `data_model()`、`events()`、`cluster()`、`reflexion(spec_json, options_json)` 与
@@ -1188,12 +1188,12 @@ client → tools/call {name, arguments}
 ### 10.7 MCP Apps 离线微视图
 
 - `initialize` 同时声明 `resources` 与 `extensions["io.modelcontextprotocol/ui"]`；
-  `resources/list` 返回 `ui://codegraph/micro-view`，`resources/read` 返回
+  `resources/list` 返回 `ui://karta/micro-view`，`resources/read` 返回
   `text/html;profile=mcp-app` 的内嵌单文件 HTML，未知 URI 是 `-32602`；
 - `code_map`、`callers`、`callees`、`impact`、`trace_path` 的定义含
   `_meta.ui.resourceUri`。结果新增 `structuredContent`，硬上限 20 节点/40 边，附 ViewRecipe；
   原 `content[0].text` 的纯文本/JSON 序列化路径完全不变；
-- `web/mcp.html` 与 `microView.ts` 独立构建为 `codegraph-mcp/src/micro_view.html`。
+- `web/mcp.html` 与 `microView.ts` 独立构建为 `karta-mcp/src/micro_view.html`。
   HTML 通过 `ui/initialize`、`ui/notifications/tool-result` 和 `ui/open-link` 做 postMessage
   JSON-RPC 交互；CSP 禁止网络连接，不引用 CDN、外部脚本或字体。
 
@@ -1204,12 +1204,12 @@ client → tools/call {name, arguments}
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `index <path>` | `.` | 工作区根 |
-| `--out <file>` | `<path>/.codegraph/graph.json` | 图输出 |
+| `--out <file>` | `<path>/.karta/graph.json` | 图输出 |
 | `--max-files <n>` | 20000 | 文件上限 |
 | `--full` | 关 | 忽略上次的图，强制全量重建 |
 | `--threads <n>` | 0（按 CPU） | 并行解析线程数，1 = 串行 |
-| `--graph <file>` | `.codegraph/graph.json` | 查询/服务用图 |
-| `--root <dir>` | 从图路径推断 | `mcp` 的源码根(`<root>/.codegraph/graph.json`) |
+| `--graph <file>` | `.karta/graph.json` | 查询/服务用图 |
+| `--root <dir>` | 从图路径推断 | `mcp` 的源码根(`<root>/.karta/graph.json`) |
 | `--auto-index` | 关 | `mcp` 启动时先跑一次增量索引 |
 | `--watch [secs]` | 关 | `mcp` 后台看守:原生 OS 文件事件 + 静默防抖(默认 2 秒)增量重建并热换图;监听不可用时退回同间隔轮询 |
 | `--toolset <core\|full>` | `core` | `mcp` 向模型暴露的工具档位(9 / 19);`tools/call` 不受档位限制 |
@@ -1228,9 +1228,9 @@ client → tools/call {name, arguments}
 ### 11.2 配置（P2）
 
 ```toml
-[codegraph]
+[karta]
 root = "."
-index_dir = ".codegraph"
+index_dir = ".karta"
 languages = ["rust", "typescript"]
 max_files = 20000
 max_file_bytes = 1048576
@@ -1272,7 +1272,7 @@ max_file_bytes = 1048576
 测量方法：
 
 - 固定一份仓库快照 + 固定机器；
-- 冷索引：删 `.codegraph/` 后 `codegraph index` 三次取中位数；
+- 冷索引：删 `.karta/` 后 `karta index` 三次取中位数；
 - 增量：touch 一个文件后重索引；
 - 查询：每个查询跑 100 次取 p95；
 - 内存：进程 RSS 峰值。
@@ -1296,23 +1296,23 @@ max_file_bytes = 1048576
 - **单测**：图模型、查询排序、解析歧义、增量、并发、存储往返、审计；EntryFlow 验证顺序、环回、
   复用、工具停展与预算，DomainModel 验证字段、作用域、角色、降噪和旧图降级，Contracts 验证协议/健康态/
   过滤/预算与占位节点语义，DataModel 验证四种所有权状态、双风险共存、ERD 切片与预算，综合夹具比较九视图 JSON；
-- **解析器夹具**：`codegraph-rust/src/tests.rs` 与 `codegraph-langs/src/tests.rs`，
+- **解析器夹具**：`karta-rust/src/tests.rs` 与 `karta-langs/src/tests.rs`，
   逐条断言节点 ID / 边 / 未解析引用；
-- **制品提取夹具（已实现）**：`codegraph-artifacts/src/tests.rs` 覆盖 Axum/Actix/显式 match 分支、
+- **制品提取夹具（已实现）**：`karta-artifacts/src/tests.rs` 覆盖 Axum/Actix/显式 match 分支、
   Express/Fastify、FastAPI/Flask、Gin、Spring、fetch/axios/reqwest、MCP 注册+分发器交集、
   `.proto`、白名单 OpenAPI、SQL DDL/DML、Diesel/Prisma/SQLAlchemy 与嵌入式 SQL 的三段门禁；
   `tests/data_e2e.rs` 用多语言 SQL/ORM 夹具跑「索引 → 表定义/外键/读写边 → verify」，
-  `tests/self_bootstrap.rs` 对**真实** `web/src/api/client.ts` 与 `codegraph-viz-server/src/api.rs`
+  `tests/self_bootstrap.rs` 对**真实** `web/src/api/client.ts` 与 `karta-viz-server/src/api.rs`
   断言 16 个 `/api/...` 端点的 `calls_endpoint`+`handled_by` 全联通，并对真实 `tools.rs`
   断言 16 个 MCP 工具端点；
-- **端到端平台**：`codegraph-rust/tests/cross_file.rs`、`codegraph-langs/tests/cross_file.rs`
+- **端到端平台**：`karta-rust/tests/cross_file.rs`、`karta-langs/tests/cross_file.rs`
   在真实目录树上跑 index + link，含"增量结果 = 全量结果"；
-- **差分（已实现）**：`codegraph-rust/tests/differential.rs`
+- **差分（已实现）**：`karta-rust/tests/differential.rs`
   1. 定义覆盖：语法树里每个条目都必须有节点（名字 + 行号一致）；
   2. 调用完整性：语法树里每个自由函数调用都必须落成 `calls` 边或未解析引用；
   3. 基准图快照：`fixtures/expected_graph.json` 逐行比对，差异按"新增/消失"解释，
-     `CODEGRAPH_RECORD=1` 重录。
-- **精度审计（已实现）**：`codegraph verify` 把边拿回源码核对，输出位置精度与身份
+     `KARTA_RECORD=1` 重录。
+- **精度审计（已实现）**：`karta verify` 把边拿回源码核对，输出位置精度与身份
   可解释率（口径见下）；
 - **端到端**：解析器 + 索引 + 链接在真实目录上跑通，断言"增量结果 == 全量结果"；
 - **性能**：固定快照 + 基线，回归超过 20% 需要说明。
@@ -1363,7 +1363,7 @@ max_file_bytes = 1048576
 
 选 10 个代表性任务（找定义、追调用链、评估改动面、理解模块），对比：
 
-| 指标 | 基线（grep/read） | codegraph | 目标 |
+| 指标 | 基线（grep/read） | karta | 目标 |
 |---|---|---|---|
 | read/grep 次数 |  |  | −30% |
 | 输入 token |  |  | −20% |
@@ -1411,13 +1411,13 @@ max_file_bytes = 1048576
 
 1. **trait 方法解析**：v1 只按名字 + impl 块匹配；是否需要更精确的 receiver 类型推断？
 2. **宏**：`macro_rules!` 生成的项是否展开？v1 不展开，可能漏边。
-3. ~~**内容 hash**：用 `blake3` 还是 `sha2`？~~ 已定：`codegraph-core` 内置 64 位
+3. ~~**内容 hash**：用 `blake3` 还是 `sha2`？~~ 已定：`karta-core` 内置 64 位
    FNV-1a。它只用于"内容变没变"，碰撞概率与文件规模无关，不值得为此引入加密哈希
    依赖；若将来要做跨机器缓存共享，再换 `blake3`。
 4. **存储格式**：JSON 便于调试；10 万节点以上是否换二进制（postcard/bincode）？
 5. **多 root 路由**：一个 server 多 root，还是每 root 一个进程？前者省内存，后者隔离好。
 6. **Windows 长路径**：是否需要 `\\?\` 前缀与 260 字符兼容层？
-7. **权限**：只读工具默认放行；索引写 `.codegraph/` 是否算“写操作”？（当前不算，
+7. **权限**：只读工具默认放行；索引写 `.karta/` 是否算“写操作”？（当前不算，
    它是宿主元数据。）
 
 ## 附录：依赖表
@@ -1427,14 +1427,14 @@ max_file_bytes = 1048576
 | `serde`/`serde_json` | 图/清单/协议序列化 | 核心依赖 |
 | `thiserror` | 错误类型 | 核心依赖 |
 | `ignore` | `.gitignore` 感知的文件遍历 | 仅核心 `fs` 特性；WASM 不编译 |
-| `toml` 0.9 | `codegraph.arch.toml` 解析 | MIT/Apache-2.0；仅核心 `fs` 特性与宿主 crate；**不进** `codegraph-viz-web` 依赖树 |
-| `tiny_http` 0.12 | 同步只读本地 HTTP Bridge | MIT/Apache-2.0；仅 `codegraph-viz-server` |
-| `wasm-bindgen` 0.2.120 | `VizEngine` WASM 绑定 | MIT/Apache-2.0；仅 `codegraph-viz-web` |
-| `tree-sitter` / `tree-sitter-rust` | Rust 语法树 | 仅 `codegraph-rust` |
-| `tree-sitter-javascript` / `-typescript` / `-python` / `-cpp` / `-java` / `-go` | 其它语言语法树 | 仅 `codegraph-langs` |
-| `sqlparser` 0.58.0 | `.sql` DDL/迁移与源码嵌入式 SQL 的 AST 解析 | **Apache-2.0**；`default-features=false` + `features=["std"]`（serde/bigdecimal/visitor/recursive-protection 全关）；**仅** `codegraph-artifacts` 依赖，`codegraph-core` 与 `codegraph-viz-web` 的依赖树里没有它 |
+| `toml` 0.9 | `karta.arch.toml` 解析 | MIT/Apache-2.0；仅核心 `fs` 特性与宿主 crate；**不进** `karta-viz-web` 依赖树 |
+| `tiny_http` 0.12 | 同步只读本地 HTTP Bridge | MIT/Apache-2.0；仅 `karta-viz-server` |
+| `wasm-bindgen` 0.2.120 | `VizEngine` WASM 绑定 | MIT/Apache-2.0；仅 `karta-viz-web` |
+| `tree-sitter` / `tree-sitter-rust` | Rust 语法树 | 仅 `karta-rust` |
+| `tree-sitter-javascript` / `-typescript` / `-python` / `-cpp` / `-java` / `-go` | 其它语言语法树 | 仅 `karta-langs` |
+| `sqlparser` 0.58.0 | `.sql` DDL/迁移与源码嵌入式 SQL 的 AST 解析 | **Apache-2.0**；`default-features=false` + `features=["std"]`（serde/bigdecimal/visitor/recursive-protection 全关）；**仅** `karta-artifacts` 依赖，`karta-core` 与 `karta-viz-web` 的依赖树里没有它 |
 | `clap` | CLI 参数 | 仅 CLI |
-| `notify` 8 | `codegraph mcp --watch` 的原生 OS 文件事件（inotify / ReadDirectoryChangesW / FSEvents） | CC0-1.0 或 Artistic-2.0；**仅** `codegraph-cli` 依赖，`codegraph-core` / `codegraph-mcp` / `codegraph-viz-web` 的依赖树里没有它；不可用时退回轮询，不阻断启动 |
+| `notify` 8 | `karta mcp --watch` 的原生 OS 文件事件（inotify / ReadDirectoryChangesW / FSEvents） | CC0-1.0 或 Artistic-2.0；**仅** `karta-cli` 依赖，`karta-core` / `karta-mcp` / `karta-viz-web` 的依赖树里没有它；不可用时退回轮询，不阻断启动 |
 | `tempfile` | 测试临时目录 | 仅 dev |
 | `react` / `react-dom` | Web 工作台组件 | MIT；仅 `web/` |
 | `@xyflow/react` | 富节点关系图与交互 | MIT；仅 `web/` |
@@ -1443,6 +1443,6 @@ max_file_bytes = 1048576
 | `vitest` | Web 单元测试 | MIT；仅 `web/` dev |
 | `binaryen` 132 | `wasm-opt -Oz` 尺寸优化 | Apache-2.0；仅 `web/` 构建期 dev |
 
-P1 待新增：`blake3`（增量 hash）。`tree-sitter` 已作为 `codegraph-rust` 的依赖接入，
-核心层不依赖任何语法实现；`sqlparser` 只作为 `codegraph-artifacts` 的依赖接入，
+P1 待新增：`blake3`（增量 hash）。`tree-sitter` 已作为 `karta-rust` 的依赖接入，
+核心层不依赖任何语法实现；`sqlparser` 只作为 `karta-artifacts` 的依赖接入，
 核心层与 WASM 侧同样不依赖任何 SQL 解析库。

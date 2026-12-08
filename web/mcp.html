@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; font-src 'none'" />
-  <title>codegraph micro view</title>
+  <title>karta micro view</title>
   <style>
     :root{color-scheme:light;font-family:ui-sans-serif,system-ui,sans-serif;background:#f0f5fa;color:#1b3c60}*{box-sizing:border-box}body{margin:0;padding:12px}.head{display:flex;align-items:center;gap:8px;border-bottom:1px solid #d9e3eb;padding-bottom:9px}.head strong{font-size:13px;flex:1}.head span{font-size:9px;color:#415463}button{border:1px solid #c7d8e4;border-radius:5px;background:#dcebf4;color:#004e7d;padding:6px 8px;font-size:9px;cursor:pointer}#empty{padding:36px 8px;text-align:center;color:#445766;font-size:11px}#graph{display:block;width:100%;min-height:180px}rect{fill:#ffffff;stroke:#94a3b8;rx:7}g.focus rect{fill:#dbeafe;stroke:#2563eb}g.inbound rect{stroke:#7c3aed}g.outbound rect{stroke:#0284c7}text{fill:#1b435f;font-size:11px;pointer-events:none}.sub{fill:#3c5261;font-size:8px}.edge{stroke:#71859a;stroke-width:1.3;fill:none;marker-end:url(#arrow)}g.node{cursor:pointer}g.node:hover rect{stroke:#004b7a;stroke-width:2}#detail{margin-top:8px;padding:8px;border:1px solid #d7e2eb;border-radius:6px;background:#ebf2f8;color:#384e5f;font-size:9px;overflow-wrap:anywhere}.foot{display:flex;justify-content:space-between;margin-top:8px;color:#485b69;font-size:8px}
   </style>
 </head>
 <body>
-  <div class="head"><strong id="title">codegraph 微视图</strong><span id="budget">0 / 20 节点</span><button id="open" type="button">在完整工作台中打开</button></div>
+  <div class="head"><strong id="title">karta 微视图</strong><span id="budget">0 / 20 节点</span><button id="open" type="button">在完整工作台中打开</button></div>
   <div id="empty">等待宿主的工具结果…</div>
   <svg id="graph" role="img" aria-label="预算化代码关系微视图"></svg>
   <div id="detail">点击节点查看定义位置。</div>

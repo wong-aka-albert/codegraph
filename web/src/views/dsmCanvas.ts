@@ -60,7 +60,7 @@ export function dsmLod(cell: number): DsmLod {
  *
  * 文件级矩阵里 `lib.rs` / `tests.rs` 会各出现好几次，只写文件名等于让用户猜「哪个」。
  * 名字唯一时保持原样（`App.tsx` 比 `web/src/App.tsx` 好读），重名时退化成**最短可区分
- * 的路径尾巴**（`codegraph-core/src/lib.rs` vs `codegraph-artifacts/src/lib.rs`）。
+ * 的路径尾巴**（`karta-core/src/lib.rs` vs `karta-artifacts/src/lib.rs`）。
  */
 export function dsmItemLabels(
   items: ReadonlyArray<{ label: string; path: string }>,

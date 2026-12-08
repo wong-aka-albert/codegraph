@@ -1,14 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/codegraph-core",
-    "crates/codegraph-artifacts",
-    "crates/codegraph-mcp",
-    "crates/codegraph-cli",
-    "crates/codegraph-rust",
-    "crates/codegraph-langs",
-    "crates/codegraph-viz-web",
-    "crates/codegraph-viz-server",
+    "crates/karta-core",
+    "crates/karta-artifacts",
+    "crates/karta-mcp",
+    "crates/karta-cli",
+    "crates/karta-rust",
+    "crates/karta-langs",
+    "crates/karta-viz-web",
+    "crates/karta-viz-server",
 ]
 
 [workspace.package]
@@ -25,12 +25,12 @@ thiserror = "2"
 clap = { version = "4.5", features = ["derive"] }
 ignore = "0.4"
 tempfile = "3"
-# `codegraph.arch.toml` 解析（MIT/Apache-2.0）；只允许出现在 core 的 fs 特性与宿主 crate，
-# 严禁进入 codegraph-viz-web 的 WASM 依赖树。
+# `karta.arch.toml` 解析（MIT/Apache-2.0）；只允许出现在 core 的 fs 特性与宿主 crate，
+# 严禁进入 karta-viz-web 的 WASM 依赖树。
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 tiny_http = "0.12"
 # 原生 OS 文件监听（inotify / ReadDirectoryChangesW / FSEvents；CC0-1.0 或 Artistic-2.0）；
-# 只允许出现在 codegraph-cli，严禁进入 codegraph-core / codegraph-mcp / codegraph-viz-web 依赖树。
+# 只允许出现在 karta-cli，严禁进入 karta-core / karta-mcp / karta-viz-web 依赖树。
 notify = "8"
 tree-sitter = "0.27"
 tree-sitter-rust = "0.24"

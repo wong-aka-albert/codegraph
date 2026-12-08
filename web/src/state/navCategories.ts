@@ -103,7 +103,7 @@ export interface StorageLike {
   setItem(key: string, value: string): void;
 }
 
-export const CATEGORY_STORAGE_KEY = "codegraph.view-category.v1";
+export const CATEGORY_STORAGE_KEY = "karta.view-category.v1";
 
 export interface CategoryMemory {
   /** 该大类最近访问的子视图;没有有效记忆时返回 `null`。 */

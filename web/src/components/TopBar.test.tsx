@@ -142,7 +142,7 @@ describe("顶栏：单行 44px + 大类 split 按钮", () => {
   it("索引过期是只读浮层按钮：声明 dialog 语义、默认收起、不提供写盘动作", () => {
     const html = markup({
       view: "contracts",
-      stale: { changed: 2, removed: 1, sample: ["crates/codegraph-core/src/lib.rs"] },
+      stale: { changed: 2, removed: 1, sample: ["crates/karta-core/src/lib.rs"] },
     });
     const button = html.match(/<button[^>]*class="stale-status[^"]*"[^>]*>/)?.[0] ?? "";
     expect(button).toContain('aria-haspopup="dialog"');

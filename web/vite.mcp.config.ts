@@ -18,7 +18,7 @@ export default defineConfig({
     },
   },
   plugins: [{
-    name: "codegraph-single-file-micro-view",
+    name: "karta-single-file-micro-view",
     closeBundle() {
       const htmlPath = resolve(outDir, "mcp.html");
       let html = readFileSync(htmlPath, "utf8");
@@ -27,7 +27,7 @@ export default defineConfig({
         return `<script type="module">${script.replaceAll("</script>", "<\\/script>")}</script>`;
       });
       html = html.replace(/\s*<link rel="modulepreload"[^>]*>/g, "");
-      const destination = resolve(root, "../crates/codegraph-mcp/src/micro_view.html");
+      const destination = resolve(root, "../crates/karta-mcp/src/micro_view.html");
       writeFileSync(destination, html);
       rmSync(outDir, { recursive: true, force: true });
     },

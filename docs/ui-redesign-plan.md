@@ -1,4 +1,4 @@
-# CodeGraph 工作台 UI 去噪与单线排障重构实施方案（详细执行蓝图）
+# Karta 工作台 UI 去噪与单线排障重构实施方案（详细执行蓝图）
 
 > **状态**：已实施并通过审查复验整改（基线 `main` @ `308801e`，实现提交 `b5d58c7`）  
 > **适用对象**：本方案面向所有实现者（包括较轻量级的编码模型）。所有文件路径、类型签名、文案映射表、边界条件、测试同步点与验收命令已全部写定。  
@@ -9,9 +9,9 @@
 ## 0. 硬红线（任何一步都不得违背）
 
 1. **只读与依赖边界**：
-   - **禁止**在 `crates/codegraph-viz-server` 中新增任何写磁盘端点或索引重建 HTTP API（`索引过期` 改为只读浮层 + 复制命令）。
-   - **禁止**新增任何 npm 依赖或 Cargo crate 依赖；`crates/codegraph-viz-web` 必须继续保持 `default-features = false`（零 `fs`/`toml`/`sqlparser`）。
-   - **禁止**修改 `crates/codegraph-mcp`、`crates/codegraph-cli` 或 `crates/codegraph-artifacts`（本文档只做 UI 改造与 `codegraph-core::view::domain` 第三方目录降噪，不越界改 MCP 工具面）。
+   - **禁止**在 `crates/karta-viz-server` 中新增任何写磁盘端点或索引重建 HTTP API（`索引过期` 改为只读浮层 + 复制命令）。
+   - **禁止**新增任何 npm 依赖或 Cargo crate 依赖；`crates/karta-viz-web` 必须继续保持 `default-features = false`（零 `fs`/`toml`/`sqlparser`）。
+   - **禁止**修改 `crates/karta-mcp`、`crates/karta-cli` 或 `crates/karta-artifacts`（本文档只做 UI 改造与 `karta-core::view::domain` 第三方目录降噪，不越界改 MCP 工具面）。
 2. **URL 与契约向后兼容**：
    - [web/src/state/recipeUrl.ts](web/src/state/recipeUrl.ts) 中的 `expanded`、`v=` 全部 11 个视图值及全部查询参数键名保持 **100% 兼容**，旧链接可正常解析。
    - 不改已有 HTTP API 路径，不删除或改名已有 JSON 响应字段。
@@ -223,7 +223,7 @@ Set-Location web; npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm
        - 标题：`索引与当前工作区存在差异（只读）`；
        - 统计：`修改 ${props.stale.changed} 个文件 · 删除 ${props.stale.removed} 个文件`；
        - `sample` 列表：展示 `props.stale.sample.slice(0, 8)`（若有）；
-       - 命令提示：`<code>codegraph index .</code>` + 「复制命令」按钮（用 `navigator.clipboard.writeText("codegraph index .")`，失败时降级提示手动执行）+ 「忽略本次提醒」按钮（调用 `props.onDismissStale(); setStaleAnchor(null);`）。
+       - 命令提示：`<code>karta index .</code>` + 「复制命令」按钮（用 `navigator.clipboard.writeText("karta index .")`，失败时降级提示手动执行）+ 「忽略本次提醒」按钮（调用 `props.onDismissStale(); setStaleAnchor(null);`）。
 
 2. **新建 `web/src/components/CanvasLegend.tsx`**：
    - 纯展示组件，Props 精确定义为：
@@ -319,7 +319,7 @@ Set-Location web; npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm
      ```
 
 4. **Rust 核心与 Bridge 第三方目录降噪**：
-   - **`crates/codegraph-core/src/view/domain.rs`**：
+   - **`crates/karta-core/src/view/domain.rs`**：
      - 新增常量 `const THIRD_PARTY_SEGMENTS: &[&str] = &["vendor", "third_party", "node_modules", "extern", "external"];` 与纯函数 `fn is_third_party_path(path: &str) -> bool`（检查 `path.split('/').any(|seg| THIRD_PARTY_SEGMENTS.contains(&seg))`）；
      - `DomainOptions` 新增字段：
        ```rust
@@ -334,7 +334,7 @@ Set-Location web; npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm
      - 在 `domain_model_view` 第 153 行过滤 `type_nodes` 时增加：
        `&& (!options.hide_third_party || scope.is_some() || !is_third_party_path(&node.file))`
        （当用户显式传入 `scope` 查看特定目录时不隐藏，只在「全仓核心」默认视图降噪）。
-   - **`crates/codegraph-viz-server/src/api.rs`**（约第 279–290 行）：
+   - **`crates/karta-viz-server/src/api.rs`**（约第 279–290 行）：
      - 给 `/api/view/domain` 的 `DomainOptions` 补 `hide_third_party: query.flag_or("hide_third_party", true)`。
    - **单测**：在 `domain.rs` 的 `#[cfg(test)] mod tests` 补充 `full_repo_domain_hides_vendor_by_default_but_keeps_when_scoped` 单测。
 
@@ -346,7 +346,7 @@ Set-Location web; npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm
 
 ### Step 3 验收命令（PowerShell 5.1）
 ```powershell
-cargo test -p codegraph-core -p codegraph-viz-server -p codegraph-viz-web; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Set-Location web; npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm run build
+cargo test -p karta-core -p karta-viz-server -p karta-viz-web; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Set-Location web; npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm run build
 ```
 
 ---
@@ -514,12 +514,12 @@ Set-Location web; npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm
    cargo fmt --all -- --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
    cargo clippy --workspace --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
    cargo test --workspace; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-   cargo check -p codegraph-viz-web --target wasm32-unknown-unknown; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+   cargo check -p karta-viz-web --target wasm32-unknown-unknown; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
    Set-Location web; npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm run build
    ```
 2. **浏览器 5 分钟实测验收（`1440×900` & `1280×800`，亮/暗双主题，0 console errors / 0 HTTP >= 400）**：
    - **零枚举泄漏**：主界面与一级侧栏不再出现 `EXTRACTED`、`INFERRED`、`reads_table`、`writes_table`、`calls_endpoint`、`max_depth`、`http`/`wasm` 调试字样；
-   - **顶栏 44px 与浮层**：顶栏不重复显示激活大类的子视图面包屑；「索引过期」点击弹出只读修复浮层（含 `codegraph index .` 复制）；「导出 ▾」下拉展开不被裁切且可发起 `/api/export` 200；
+   - **顶栏 44px 与浮层**：顶栏不重复显示激活大类的子视图面包屑；「索引过期」点击弹出只读修复浮层（含 `karta index .` 复制）；「导出 ▾」下拉展开不被裁切且可发起 `/api/export` 200；
    - **首屏可读**：打开本仓 `ArchView`（若主导分组占比 ≥80% 且未超 250 护栏）直接看到内部目录结构，卡片无 `name === path` 重复行，展开按钮为 `+`/`−`；打开 `DomainView` 居中完整展示、默认不含 `vendor`/`third_party`，且无与左栏重复的控件；
    - **单线排障闭环**：任意视图点击节点打开右侧检视器 → 顶部可见「入度 / 出度」按钮与「聚焦蝴蝶流 / 查看爆炸半径 / 追踪执行流」跳转按钮 → 切换「引用」标签可点击上下游引用并跳回「源码」高亮对应行 → 开启「折行」长注释可读；
    - **业务视图左栏 & 执行流**：切到业务视图时左栏默认显示「当前筛选」；进入 `FlowTimeline` 时泳道顶部无截断函数胶囊，长函数名调用尾部 `:line` 行号完整保留。
@@ -529,5 +529,5 @@ Set-Location web; npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm
 ## 9. 明确不纳入本文档范围的后续批次（防范围蔓延）
 
 以下内容属于独立规划的 **第二批（MCP 工具面与写入期架构护栏）**，本 UI 改造实施过程中**不要修改**：
-- `codegraph-mcp` 工具数量收敛（`--toolset core|full`）、MCP `annotations`（`readOnlyHint` 等）、非致命 `isError: false` 引导与新鲜度/盲区响应信封；
-- `codegraph-cli` / `codegraph-mcp` 中的 `arch check --changed --format sarif`、基线棘轮（shrink-only）、原生 OS 文件监听、跨宿主 Hook 模板、`codegraph install`、`SKILL.md` 及 `.github/workflows/` CI 流水线。
+- `karta-mcp` 工具数量收敛（`--toolset core|full`）、MCP `annotations`（`readOnlyHint` 等）、非致命 `isError: false` 引导与新鲜度/盲区响应信封；
+- `karta-cli` / `karta-mcp` 中的 `arch check --changed --format sarif`、基线棘轮（shrink-only）、原生 OS 文件监听、跨宿主 Hook 模板、`karta install`、`SKILL.md` 及 `.github/workflows/` CI 流水线。

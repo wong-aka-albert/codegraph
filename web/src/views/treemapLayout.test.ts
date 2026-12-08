@@ -75,11 +75,11 @@ describe("Canvas Treemap squarify", () => {
   });
 
   it("目录祖先链查询支持多层目录与折叠目录", () => {
-    const leaf = file("crates/codegraph-mcp/src/tools.rs", 20);
+    const leaf = file("crates/karta-mcp/src/tools.rs", 20);
     const collapsedSrc: TreemapNode = {
-      id: "dir:crates/codegraph-mcp/src",
-      label: "codegraph-mcp/src",
-      path: "crates/codegraph-mcp/src",
+      id: "dir:crates/karta-mcp/src",
+      label: "karta-mcp/src",
+      path: "crates/karta-mcp/src",
       kind: "directory",
       children: [leaf],
       loc: 20,
@@ -100,9 +100,9 @@ describe("Canvas Treemap squarify", () => {
       unresolved_count: 0,
       isolated_symbol_count: 0,
     };
-    expect(findDirAncestors([cratesDir], "crates/codegraph-mcp/src").map((n) => n.path)).toEqual([
+    expect(findDirAncestors([cratesDir], "crates/karta-mcp/src").map((n) => n.path)).toEqual([
       "crates",
-      "crates/codegraph-mcp/src",
+      "crates/karta-mcp/src",
     ]);
     expect(findDirAncestors([cratesDir], "crates").map((n) => n.path)).toEqual(["crates"]);
     expect(findDirAncestors([cratesDir], "missing/dir")).toEqual([]);

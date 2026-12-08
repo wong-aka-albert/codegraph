@@ -1,5 +1,5 @@
 [toolchain]
-# 锁定 Rust 工具链版本，携带格式/静态检查组件与 WASM 目标（供本地开发、codegraph-viz-web 与 CI 复用）。
+# 锁定 Rust 工具链版本，携带格式/静态检查组件与 WASM 目标（供本地开发、karta-viz-web 与 CI 复用）。
 channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]

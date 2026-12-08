@@ -125,7 +125,7 @@ describe("DataClient 参数投影", () => {
     recipe.contractHideTests = false;
     recipe.contractProtocols = ["mcp", "http"];
     recipe.contractHealth = ["dangling_client", "orphan_server"];
-    recipe.contractScope = "crates/codegraph-viz-server";
+    recipe.contractScope = "crates/karta-viz-server";
     recipe.contractPathPrefix = "/api/";
     recipe.contractLimit = 40;
     expect(contractParams(recipe)).toEqual({
@@ -134,7 +134,7 @@ describe("DataClient 参数投影", () => {
       relations: ["calls_endpoint", "handled_by"],
       protocols: ["mcp", "http"],
       health: ["dangling_client", "orphan_server"],
-      scope: "crates/codegraph-viz-server",
+      scope: "crates/karta-viz-server",
       path_prefix: "/api/",
       limit: 40,
     });

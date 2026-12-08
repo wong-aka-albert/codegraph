@@ -8,13 +8,13 @@ const noop = () => {};
 
 function entry(overrides: Partial<EntryCandidate> = {}): EntryCandidate {
   return {
-    id: "crates/codegraph-cli/src/main.rs::run",
+    id: "crates/karta-cli/src/main.rs::run",
     label: "run",
     kind: "function",
     entry_kind: "binary_main",
-    file: "crates/codegraph-cli/src/main.rs",
+    file: "crates/karta-cli/src/main.rs",
     line: 241,
-    group: "codegraph-cli",
+    group: "karta-cli",
     reachable_groups: 3,
     out_degree: 14,
     ...overrides,
@@ -53,7 +53,7 @@ describe("执行流工具栏（不是全局第二行）", () => {
     expect(html).not.toContain("INFERRED");
     expect(html).toContain('class="view-action"');
     expect(html).toContain("在路径追踪中查下游 →");
-    expect(html).toContain("以 crates/codegraph-cli/src/main.rs::run 为起点追踪下游");
+    expect(html).toContain("以 crates/karta-cli/src/main.rs::run 为起点追踪下游");
   });
 
   it("未选入口（旧默认交互）时工具栏照旧，但没有跨视图动作", () => {
