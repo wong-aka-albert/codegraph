@@ -36,7 +36,9 @@ import type {
   ReflexionModule,
   ReflexionResponse,
 } from "../api/types";
+import { CanvasLegend } from "../components/CanvasLegend";
 import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
+import { CLUSTER_LEGEND_ITEMS, REFLEX_LEGEND_ITEMS } from "../components/legendItems";
 import { shortPath, type InspectorNode } from "../components/ui";
 import { useInteractiveGraph, layoutSignature } from "../hooks/useInteractiveGraph";
 import { useData } from "../hooks/useData";
@@ -475,6 +477,10 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
       }}
     >
       <Background gap={24} size={1} color="var(--grid-dot)" />
+      <CanvasLegend
+        title={mode === "cluster" ? "聚类图例" : "反射图例"}
+        items={mode === "cluster" ? CLUSTER_LEGEND_ITEMS : REFLEX_LEGEND_ITEMS}
+      />
       <LayoutFitController
         identity={fitIdentity}
         nodeCount={baseNodes.length}
@@ -579,23 +585,8 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
           setFitRequest((previous) => previous + 1);
         }}
         canResetLayout={interaction.canReset}
+        active={{ nodes: interaction.nodes.length, edges: links.length }}
       />
-      {mode === "cluster" && cluster && cluster.clusters.length > 0 && (
-        <div className="contracts-legend reflexion-legend">
-          <span>业务域 = 确定性加权 Leiden 聚类 · 节点按文件数降序</span>
-          <span>→ 跨域依赖（粗细随引用数）</span>
-          <span>内聚 = 内部权重占比 · ⚠ = 物理目录错位候选</span>
-          <span className="tabular">活跃 {interaction.nodes.length} 节点 / {links.length} 边</span>
-        </div>
-      )}
-      {mode === "reflect" && projection && (
-        <div className="contracts-legend reflexion-legend">
-          <span className="convergent">— 一致（已声明）</span>
-          <span className="divergent">— 违规越界（带 file:line）</span>
-          <span className="absent">- - 缺失（规则允许但代码里没有）</span>
-          <span className="tabular">活跃 {interaction.nodes.length} 节点 / {links.length} 边</span>
-        </div>
-      )}
       {draftError && <div className="view-message error">草案生成失败：{draftError}</div>}
       <div className="contracts-canvas reflexion-canvas">{stage}</div>
       {projection && (projection.warnings.length > 0 || projection.summary.unmapped_files > 0) && (

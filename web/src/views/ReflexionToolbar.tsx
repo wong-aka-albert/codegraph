@@ -23,6 +23,8 @@ export interface ReflexionToolbarProps {
   onResetFilters(): void;
   onResetLayout(): void;
   canResetLayout: boolean;
+  /** 画布上真实渲染的节点/边数（不是 core 投影总数）。 */
+  active: { nodes: number; edges: number };
 }
 
 export function ReflexionToolbar({
@@ -35,6 +37,7 @@ export function ReflexionToolbar({
   onResetFilters,
   onResetLayout,
   canResetLayout,
+  active,
 }: ReflexionToolbarProps) {
   const mode = recipe.reflexionMode;
   const projection = reflexion?.view ?? null;
@@ -69,6 +72,9 @@ export function ReflexionToolbar({
               未展示 {cluster.summary.omitted_cluster_count} 域
             </span>
           )}
+          <span className="muted tabular" title="画布上真实渲染的节点 / 边">
+            活跃 {active.nodes} 节点 / {active.edges} 边
+          </span>
         </div>
       )}
       {mode === "reflect" && projection && (
@@ -77,6 +83,9 @@ export function ReflexionToolbar({
           <span className={divergentClass(projection.summary.divergent_count)}>⚠ {projection.summary.divergent_count}</span>
           <span className="absent">○ {projection.summary.absent_count}</span>
           <span className="muted">未归档 {projection.summary.unmapped_files}</span>
+          <span className="muted tabular" title="画布上真实渲染的节点 / 边">
+            活跃 {active.nodes} 节点 / {active.edges} 边
+          </span>
         </div>
       )}
       <button
