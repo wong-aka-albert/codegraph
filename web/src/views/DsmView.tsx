@@ -23,6 +23,7 @@ import {
   DSM_CELL,
   DSM_MAX_CELL,
   DSM_MIN_CELL,
+  cycleScrollTarget,
   dsmCellAt,
   dsmExtent,
   dsmGeometry,
@@ -455,9 +456,25 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
     const block = blocks[cycleIndex % Math.max(1, blocks.length)];
     const element = scrollerRef.current;
     if (!block || !element) return;
+    const { cell: size, rowHeader, colHeader } = geometry;
+    // SCC 块不一定只有一格：按整块的大小居中，而不是只把左上角顶到角上。
+    const span = Math.max(block.end - block.start, 1) * size;
+    const start = block.start * size;
     element.scrollTo({
-      top: Math.max(0, geometry.colHeader + block.start * geometry.cell - geometry.cell),
-      left: Math.max(0, geometry.rowHeader + block.start * geometry.cell - geometry.cell),
+      left: cycleScrollTarget(
+        rowHeader + start,
+        span,
+        element.clientWidth,
+        rowHeader,
+        element.scrollWidth - element.clientWidth,
+      ),
+      top: cycleScrollTarget(
+        colHeader + start,
+        span,
+        element.clientHeight,
+        colHeader,
+        element.scrollHeight - element.clientHeight,
+      ),
       behavior: "smooth",
     });
     setCycleIndex((index) => (index + 1) % blocks.length);
@@ -465,10 +482,15 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "F2" && (data?.cycle_blocks.length ?? 0) > 0) {
-        event.preventDefault();
-        jumpNextCycle();
+      if (event.key !== "F2" || (data?.cycle_blocks.length ?? 0) === 0) return;
+      // 在输入框/下拉里按 F2 不该被画布抢走。
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable
+        || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) {
+        return;
       }
+      event.preventDefault();
+      jumpNextCycle();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -509,7 +531,7 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
           <nav className="dsm-scope-bar" aria-label="DSM 作用域">
             {scopeTrail(recipe.dsmScope).map((step) => (
               <button
-                key={step.label}
+                key={step.path ?? "__root__"}
                 type="button"
                 className={step.path === recipe.dsmScope ? "is-current" : ""}
                 aria-current={step.path === recipe.dsmScope ? "page" : undefined}

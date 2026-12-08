@@ -55,6 +55,34 @@ export function dsmLod(cell: number): DsmLod {
   return "detail";
 }
 
+/**
+ * 「下一循环」的滚动目标（单个轴）。
+ *
+ * 两件事必须同时成立：
+ * 1. 整块尽量落在可视区中央——只把左上角顶到边上是「定位不准」的典型症状；
+ * 2. 块首绝不压在粘性表头底下（行列头分别是 220 / 38 px，压在下面等于没跳）。
+ *
+ * @param startContent 块首在画布内容坐标里的起点（已含表头厚度）
+ * @param span 块边长（px）
+ * @param viewport 可视区边长（clientWidth / clientHeight）
+ * @param header 该轴向的粘性表头厚度
+ * @param max 该轴向最大滚动量（scrollWidth - clientWidth）
+ * @param margin 块首与表头之间预留的间隙
+ */
+export function cycleScrollTarget(
+  startContent: number,
+  span: number,
+  viewport: number,
+  header: number,
+  max: number,
+  margin = 12,
+): number {
+  const centered = startContent + span / 2 - viewport / 2;
+  // 比「贴住表头」更靠左/上的滚动量会把块首藏到表头下面，取两者较小值。
+  const upper = Math.max(0, Math.min(max, startContent - header - margin));
+  return Math.max(0, Math.min(Math.min(centered, upper), max));
+}
+
 export function dsmGeometry(cell: number, count: number): DsmGeometry {
   const clamped = Math.max(DSM_MIN_CELL, Math.min(DSM_MAX_CELL, cell));
   return { cell: clamped, rowHeader: DSM_ROW_HEADER, colHeader: DSM_COL_HEADER, count };
@@ -394,7 +422,12 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
     const rect = dsmCellRect(hover.row, hover.col, scroll, geometry);
     ctx.strokeStyle = palette.selection;
     ctx.lineWidth = 1.5;
-    ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, geometry.cell - 1, geometry.cell - 1);
+    ctx.strokeRect(
+      rect.x + 0.5,
+      rect.y + 0.5,
+      Math.max(1, geometry.cell - 1),
+      Math.max(1, geometry.cell - 1),
+    );
   }
 
   if (selected) {

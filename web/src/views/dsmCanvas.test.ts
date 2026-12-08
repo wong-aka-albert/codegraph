@@ -6,6 +6,7 @@ import {
   DSM_ROW_HEADER,
   cellBucket,
   cellFill,
+  cycleScrollTarget,
   dsmCellAt,
   dsmCellRect,
   dsmExtent,
@@ -181,6 +182,36 @@ describe("行头命中与热力档最小格", () => {
   it("滚动后行头命中跟随滚动偏移", () => {
     const scrolled = { top: geometry.cell * 5, left: 0 };
     expect(dsmRowHeaderAt({ x: 10, y: geometry.colHeader + 1 }, scrolled, geometry)).toBe(5);
+  });
+
+  it("「下一循环」把整块居中，且绝不把块首藏进粘性表头", () => {
+    // 实测参数：cell=28、219×219 矩阵、视口 1438×799、表头 220/38。
+    const rowHeader = DSM_ROW_HEADER;
+    const colHeader = DSM_COL_HEADER;
+    const cell = 28;
+    const max = { left: 4_914, top: 5_371 };
+    const viewport = { width: 1_438, height: 799 };
+
+    // 矩阵中段：块中心 ≈ 视口中心
+    const midX = cycleScrollTarget(rowHeader + 70 * cell, 2 * cell, viewport.width, rowHeader, max.left);
+    expect(midX).toBe(1_489);
+    expect(rowHeader + 70 * cell - midX).toBe(691); // 块左缘落在视口 691px 处
+    const midY = cycleScrollTarget(colHeader + 70 * cell, 2 * cell, viewport.height, colHeader, max.top);
+    // 视口高 799 是奇数，竖直方向的居中量带 0.5px，属正常取整范围。
+    expect(midY).toBe(1_626.5);
+    expect(colHeader + 70 * cell - midY).toBe(371.5);
+
+    // 靠开头的块：宁可贴表头，也不能滚进表头底下
+    const nearStart = cycleScrollTarget(rowHeader + cell, 2 * cell, 400, rowHeader, 5_000);
+    expect(rowHeader + cell - nearStart).toBeGreaterThanOrEqual(rowHeader);
+
+    // 块比视口还大：左上角停在表头之后，而不是跑到负偏移
+    const huge = cycleScrollTarget(1_000, 2_000, 800, rowHeader, 5_000);
+    expect(1_000 - huge).toBe(rowHeader + 12);
+
+    // 末尾与无滚动空间都被夹住
+    expect(cycleScrollTarget(6_000, 56, viewport.width, rowHeader, max.left)).toBe(max.left);
+    expect(cycleScrollTarget(0, 56, viewport.width, rowHeader, 0)).toBe(0);
   });
 
   it("1px 最小格下 5,000 行的虚拟窗口仍然有界", () => {
