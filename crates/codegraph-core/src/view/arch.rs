@@ -855,7 +855,11 @@ pub fn contributing_links_for_endpoints(
     links
 }
 
-fn is_pure_module_declaration(link: &DependencyLink) -> bool {
+/// 纯模块声明边：`mod.rs`/`lib.rs`/`main.rs` 声明它的直接子模块或子文件。
+///
+/// 这种边只是把文件「挂进」模块树，不是设计上的依赖方向。它不进拓扑（否则每个目录
+/// 都会因为 `mod x;` + `use crate::x` 连成一个假环），只在画布上按显示边处理。
+pub(crate) fn is_pure_module_declaration(link: &DependencyLink) -> bool {
     if link.evidence.relation != Relation::Imports {
         return false;
     }

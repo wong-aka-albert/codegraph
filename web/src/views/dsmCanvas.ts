@@ -283,6 +283,8 @@ export interface DsmDrawInput {
   items: ReadonlyArray<{ id: string; label: string; path: string; is_cycle: boolean }>;
   rows: ReadonlyArray<DsmCell[]>;
   cycleBlocks: ReadonlyArray<{ scc_id: number; start: number; end: number; items: string[] }>;
+  /** 「下一循环」刚跳到的那个块：加粗高亮，否则 5 个红框长得一模一样，看不出"当前是哪个"。 */
+  focusBlock?: { start: number; end: number } | null;
   palette: DsmPalette;
   hover: { row: number; col: number } | null;
   selected: { row: number; col: number } | null;
@@ -403,6 +405,26 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
     if (row < window.columns.start || row >= window.columns.end) continue;
     const rect = dsmCellRect(row, row, scroll, geometry);
     ctx.fillRect(Math.round(rect.x), Math.round(rect.y), Math.max(1, geometry.cell - 1), Math.max(1, geometry.cell - 1));
+  }
+
+  // 当前聚焦的环：先在块范围铺一层极淡的底色，再画粗一档的强调边框。
+  if (input.focusBlock) {
+    const focus = input.focusBlock;
+    const rect = dsmCellRect(focus.start, focus.start, scroll, geometry);
+    const span = (focus.end - focus.start) * geometry.cell;
+    const previousAlpha = ctx.globalAlpha;
+    ctx.globalAlpha = 0.08;
+    ctx.fillStyle = palette.selection;
+    ctx.fillRect(rect.x, rect.y, span, span);
+    ctx.globalAlpha = previousAlpha;
+    ctx.strokeStyle = palette.selection;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(
+      Math.round(rect.x) + 1,
+      Math.round(rect.y) + 1,
+      Math.max(3, span - 2),
+      Math.max(3, span - 2),
+    );
   }
 
   // SCC 循环块：按块的**真实**起止画框（外层已 clip 到单元格区）。

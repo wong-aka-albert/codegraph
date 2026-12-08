@@ -20,6 +20,18 @@ export function dsmLimitLabel(limit: number): string {
  * 排除 `(root)`（根文件直接成文件项，再钻没有意义）与当前作用域自身
  * （否则双击后矩阵不会变化，看起来像没反应）。
  */
+/**
+ * 「下一循环」按钮上的计数。
+ *
+ * 显示的是**当前正在看的那个环**，不是下一个：按一次就说 2/5、眼睛看到的是第 1 个，
+ * 等于自报错位。还没跳过时只说总数，别假装已经定位到 #1。
+ */
+export function cycleLabel(focus: number | null, total: number): string {
+  if (total <= 0) return "";
+  if (focus === null) return `(共 ${total} 个)`;
+  return `(${focus + 1}/${total})`;
+}
+
 export function canDrillItem(item: DsmItem | undefined, currentScope: string | null): boolean {
   return Boolean(
     item

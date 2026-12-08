@@ -9,6 +9,7 @@ import {
   commonDirectory,
   drillRecipe,
   dsmLimitLabel,
+  cycleLabel,
   scopeTrail,
   withDsmGranularity,
   withDsmLimit,
@@ -122,5 +123,13 @@ describe("DSM → 架构图的定位", () => {
     expect(commonDirectory(["main.rs", "lib.rs"])).toBeNull();
     expect(commonDirectory(["src/a.rs", "web/b.ts"])).toBeNull();
     expect(commonDirectory([])).toBeNull();
+  });
+});
+describe("「下一循环」的计数口径", () => {
+  it("还没跳过时只说总数，跳过之后显示当前是第几个", () => {
+    expect(cycleLabel(null, 3)).toBe("(共 3 个)");
+    expect(cycleLabel(0, 3)).toBe("(1/3)");
+    expect(cycleLabel(2, 3)).toBe("(3/3)");
+    expect(cycleLabel(0, 0)).toBe("");
   });
 });

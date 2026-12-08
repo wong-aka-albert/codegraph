@@ -38,6 +38,7 @@ import { CanvasLegend } from "../components/CanvasLegend";
 import { DSM_LEGEND_ITEMS } from "../components/legendItems";
 import {
   DSM_LIMITS,
+  cycleLabel,
   autoCellForCount,
   canDrillItem,
   drillRecipe,
@@ -113,7 +114,8 @@ function placeTooltip(tooltip: HTMLDivElement, clientX: number, clientY: number)
 export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge, onOpenInArch }: Props) {
   const [cell, setCell] = useState<number>(DSM_CELL);
   const [selected, setSelected] = useState<{ row: number; col: number } | null>(null);
-  const [cycleIndex, setCycleIndex] = useState(0);
+  /** 当前聚焦的环（null = 还没跳过）：计数与画布高亮都以它为准。 */
+  const [focusCycle, setFocusCycle] = useState<number | null>(null);
   /** 单击可下钻行头后，工具栏给出的快捷下钻入口（照顾触屏与不习惯双击的场景）。 */
   const [drillRow, setDrillRow] = useState<number | null>(null);
   const params = useMemo(() => dsmParams(recipe), [recipe]);
@@ -189,6 +191,7 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
       items: matrixItems,
       rows: rowIndex,
       cycleBlocks: data.cycle_blocks,
+      focusBlock: focusCycle === null ? null : (data.cycle_blocks[focusCycle] ?? null),
       palette: paletteRef.current,
       hover: view.hover,
       selected,
@@ -204,7 +207,7 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
     canvas.dataset.drawCells = String(stats.cells);
     canvas.dataset.drawLod = stats.lod;
     canvas.dataset.drawDims = `${stats.visibleRows}x${stats.visibleColumns}`;
-  }, [auditFlags, count, data, extent.height, extent.width, geometry, impactDepths, matrixItems, rowIndex, selected, theme]);
+  }, [auditFlags, count, data, extent.height, extent.width, focusCycle, geometry, impactDepths, matrixItems, rowIndex, selected, theme]);
 
   const schedule = useCallback(() => {
     if (frameRef.current !== 0) return;
@@ -310,6 +313,7 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
     if (tooltipRef.current) tooltipRef.current.style.display = "none";
     setSelected(null);
     setDrillRow(null);
+    setFocusCycle(null);
     scheduleRef.current();
   }, [axisSignature]);
 
@@ -463,7 +467,11 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
 
   const jumpNextCycle = useCallback(() => {
     const blocks = data?.cycle_blocks ?? [];
-    const block = blocks[cycleIndex % Math.max(1, blocks.length)];
+    if (blocks.length === 0) return;
+    // 「下一循环」= 从当前位置往后走一个；计数器显示的是**正在看的那一个**，
+    // 不是下一个（之前按一次就显示 2/5，看到的是第 1 个，等于自报错位）。
+    const next = focusCycle === null ? 0 : (focusCycle + 1) % blocks.length;
+    const block = blocks[next];
     const element = scrollerRef.current;
     if (!block || !element) return;
     const { cell: size, rowHeader, colHeader } = geometry;
@@ -487,8 +495,8 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
       ),
       behavior: "smooth",
     });
-    setCycleIndex((index) => (index + 1) % blocks.length);
-  }, [data?.cycle_blocks, cycleIndex, geometry]);
+    setFocusCycle(next);
+  }, [data?.cycle_blocks, focusCycle, geometry]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -575,7 +583,8 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
           <button type="button" title="缩放到刚好铺满视口" onClick={fit}>适应</button>
         </div>
         <button className="next-cycle" disabled={!data?.cycle_blocks.length} onClick={jumpNextCycle}>
-          下一循环 <kbd>F2</kbd> {data?.cycle_blocks.length ? `(${cycleIndex % data.cycle_blocks.length + 1}/${data.cycle_blocks.length})` : ""}
+          下一循环 <kbd>F2</kbd>{" "}
+          {cycleLabel(focusCycle, data?.cycle_blocks.length ?? 0)}
         </button>
         {selectedRow && selectedCol && (
           <button

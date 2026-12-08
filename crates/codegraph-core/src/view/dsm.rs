@@ -7,8 +7,8 @@ use crate::ordered::{OrderedMap, OrderedSet};
 use serde::{Deserialize, Serialize};
 
 use super::arch::{
-    ArchNodeKind, DependencyLink, dependency_links, file_in_scope, normalize_scope,
-    relative_in_group, symbol_counts,
+    ArchNodeKind, DependencyLink, dependency_links, file_in_scope, is_pure_module_declaration,
+    normalize_scope, relative_in_group, symbol_counts,
 };
 use super::topology::Topology;
 use super::{FilterOptions, group_of, label_of_group};
@@ -207,6 +207,8 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
         })
         .collect();
     let selected_items: OrderedSet<String> = items.iter().map(|item| item.id.clone()).collect();
+    // `adjacency` 只喂拓扑(环判定);矩阵格子另算——纯模块声明边在矩阵里照常显示,
+    // 但不参与 SCC,否则 `mod.rs` 声明一遍就能把整个目录连成一个假环。
     let mut adjacency: OrderedMap<String, OrderedSet<String>> = items
         .iter()
         .map(|item| (item.id.clone(), OrderedSet::new()))
@@ -222,10 +224,12 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
         if src == dst || !selected_items.contains(src) || !selected_items.contains(dst) {
             continue;
         }
-        adjacency
-            .entry(src.clone())
-            .or_default()
-            .insert(dst.clone());
+        if !is_pure_module_declaration(&link) {
+            adjacency
+                .entry(src.clone())
+                .or_default()
+                .insert(dst.clone());
+        }
         let accumulator = cells.entry((src.clone(), dst.clone())).or_default();
         if accumulator.seen.insert(link.evidence.clone()) {
             accumulator.count += 1;
@@ -348,14 +352,24 @@ fn buckets(
 
 /// 单个文件落到哪一行/列。
 ///
-/// - 有作用域时:作用域直接下一级子目录成 `dir:{scope}/{child}`,作用域直属文件成 `file:` 项;
-/// - 无作用域时:`Group` 按 [`group_of`] 分桶,`Directory` 按直接父目录分桶,`File` 每个文件一项。
+/// - `File` 粒度无论是否有作用域均直接展开为文件项;
+/// - `Group`/`Directory` 在有作用域时:作用域直接下一级子目录成 `dir:{scope}/{child}`,
+///   作用域直属文件成 `file:` 项;
+/// - 无作用域时:`Group` 按 [`group_of`] 分桶,`Directory` 按直接父目录分桶。
 fn bucket_of(
     file: &Node,
     granularity: DsmGranularity,
     scope: Option<&str>,
 ) -> (String, ArchNodeKind, String, String) {
     let path = file.file.as_str();
+    if granularity == DsmGranularity::File {
+        return (
+            file.id.clone(),
+            ArchNodeKind::File,
+            path.to_string(),
+            file.label.clone(),
+        );
+    }
     if let Some(scope) = scope {
         let relative = relative_in_group(scope, path);
         return match relative.split_once('/') {
@@ -400,12 +414,7 @@ fn bucket_of(
                 file.label.clone(),
             ),
         },
-        DsmGranularity::File => (
-            file.id.clone(),
-            ArchNodeKind::File,
-            path.to_string(),
-            file.label.clone(),
-        ),
+        DsmGranularity::File => unreachable!(),
     }
 }
 

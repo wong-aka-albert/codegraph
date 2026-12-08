@@ -1572,3 +1572,53 @@ fn arch_dir_nodes_expose_real_scope_path() {
         "逻辑路径不是磁盘目录，必须为空而不是给出错误视图"
     );
 }
+
+/// 纯模块声明边不许造出假环。
+///
+/// `mod.rs` 里一句 `mod child;` + `child.rs` 反过来调用 `mod.rs` 里的函数，
+/// 在拓扑上会连成一个 SCC；但这不是循环依赖，只是 Rust 的模块树。
+/// 矩阵格子照常显示这条边，环判定要把它排除。
+#[test]
+fn dsm_ignores_pure_module_declaration_edges_when_detecting_cycles() {
+    let mut graph = Graph::new();
+    for path in ["src/a/mod.rs", "src/a/child.rs"] {
+        add_file(&mut graph, path, 10);
+    }
+    let run = add_symbol(&mut graph, "src/a/mod.rs", "run", NodeKind::Function, 2);
+    let child = add_symbol(&mut graph, "src/a/child.rs", "child", NodeKind::Function, 2);
+    add_edge(
+        &mut graph,
+        &child,
+        &run,
+        Relation::Calls,
+        "src/a/child.rs",
+        3,
+    );
+    // mod.rs 声明直接子文件：纯模块声明边。
+    add_edge(
+        &mut graph,
+        &run,
+        &child,
+        Relation::Imports,
+        "src/a/mod.rs",
+        1,
+    );
+
+    let view = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::File,
+            ..DsmOptions::default()
+        },
+    );
+    assert_eq!(view.items.len(), 2);
+    assert!(
+        view.cycle_blocks.is_empty(),
+        "纯 mod 声明不该造出环: {:?}",
+        view.cycle_blocks
+    );
+    assert!(!view.items.iter().any(|item| item.is_cycle));
+    // 边本身不能从矩阵里消失，只是不参与环判定。
+    let total: usize = view.cells.iter().map(|cell| cell.count).sum();
+    assert_eq!(total, 2, "两条边都该在矩阵里");
+}
