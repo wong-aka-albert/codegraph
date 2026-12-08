@@ -674,6 +674,8 @@ function Workbench({ client }: { client: DataClient }) {
                 onOpenInArch={(paths) => {
                   // 直接切到两条耦合路径的最深共同目录：逐级展开下，
                   // 「展开若干祖先」既啰嗦又可能被预算拦住，聚焦目录一定找得到节点。
+                  setPendingExpansion(null);
+                  autoExpandedRef.current = false;
                   commit({
                     ...recipe,
                     view: "architecture",
