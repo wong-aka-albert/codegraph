@@ -459,6 +459,71 @@ mod tests {
     }
 
     #[test]
+    fn arch_and_dsm_support_scope_and_unlimited_matrix() {
+        use codegraph_core::{Confidence, Edge, Node};
+
+        let mut graph = Graph::new();
+        for path in ["src/a/one.rs", "src/b/two.rs", "deploy/run.sh"] {
+            graph.add_node(Node::file_with_meta(path, 10, Some("rust")));
+        }
+        for (id, label, file) in [
+            ("src/a/one.rs::one", "one", "src/a/one.rs"),
+            ("src/b/two.rs::two", "two", "src/b/two.rs"),
+        ] {
+            graph.add_node(Node {
+                id: id.into(),
+                label: label.into(),
+                kind: NodeKind::Function,
+                file: file.into(),
+                line: 1,
+                end_line: 2,
+                signature: Some(format!("fn {label}()")),
+                language: Some("rust".into()),
+            });
+        }
+        graph.add_edge(Edge {
+            src: "src/a/one.rs::one".into(),
+            dst: "src/b/two.rs::two".into(),
+            relation: Relation::Calls,
+            confidence: Confidence::Extracted,
+            file: Some("src/a/one.rs".into()),
+            line: 3,
+        });
+
+        let file = GraphFile::from_graph(&graph, "");
+        let engine = VizEngine::new(&serde_json::to_string(&file).unwrap(), None).unwrap();
+        let arch: serde_json::Value =
+            serde_json::from_str(&engine.arch("{\"scope\":\"src\"}").unwrap()).unwrap();
+        assert_eq!(arch["scope"], "src");
+        let ids: Vec<&str> = arch["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"group:src/a") && ids.contains(&"group:src/b"));
+        assert!(!ids.iter().any(|id| id.contains("deploy")));
+        assert!(arch["nodes"][0]["direct_child_count"].is_number());
+
+        let dsm: serde_json::Value = serde_json::from_str(
+            &engine
+                .dsm("{\"granularity\":\"directory\",\"scope\":\"src\",\"limit\":0}")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dsm["scope"], "src");
+        let mut item_ids: Vec<&str> = dsm["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        item_ids.sort_unstable();
+        assert_eq!(item_ids, vec!["dir:src/a", "dir:src/b"]);
+        assert_eq!(dsm["truncated"], false);
+    }
+
+    #[test]
     fn engine_projects_contracts_purely_in_memory() {
         use codegraph_core::{
             Confidence, ContractHealth, ContractProtocol, Edge, Node, Relation,

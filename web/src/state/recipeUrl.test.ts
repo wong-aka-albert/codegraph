@@ -33,6 +33,10 @@ describe("View Recipe URL 持久化", () => {
     recipe.hideIsolated = false;
     recipe.hideScaffolding = false;
     recipe.includeSignatureRefs = true;
+    recipe.archScope = "crates/codegraph-core";
+    recipe.dsmScope = "crates/codegraph-viz-server";
+    recipe.dsmGranularity = "directory";
+    recipe.dsmLimit = 500;
     const encoded = serializeRecipe(recipe);
     const decoded = parseRecipe(`#${encoded}`);
     expect(decoded).toEqual({
@@ -190,5 +194,42 @@ describe("View Recipe URL 持久化", () => {
     expect(parseRecipe("v=data_model&data_scope=%20%20").dataFocusTable).toBeNull();
     // 其他视图不受新字段影响。
     expect(parseRecipe("v=contracts").dataMode).toBe("ownership");
+  });
+});
+
+describe("架构/DSM 作用域与矩阵上限的 URL 往返", () => {
+  it("arch_scope / dsm_scope / dsm_granularity / dsm_limit 完整往返（含 0）", () => {
+    const recipe = defaultRecipe();
+    recipe.view = "dsm";
+    recipe.archScope = "src/api";
+    recipe.dsmScope = "/src/db/";
+    recipe.dsmGranularity = "directory";
+    recipe.dsmLimit = 0;
+    const encoded = serializeRecipe(recipe);
+    const params = new URLSearchParams(encoded);
+    expect(params.get("arch_scope")).toBe("src/api");
+    expect(params.get("dsm_scope")).toBe("src/db");
+    expect(params.get("dsm_granularity")).toBe("directory");
+    expect(params.get("dsm_limit")).toBe("0");
+
+    const decoded = parseRecipe(`#${encoded}`);
+    expect(decoded.archScope).toBe("src/api");
+    expect(decoded.dsmScope).toBe("src/db");
+    expect(decoded.dsmGranularity).toBe("directory");
+    expect(decoded.dsmLimit).toBe(0);
+    expect(serializeRecipe(decoded)).toBe(encoded);
+  });
+
+  it("旧 URL 缺省回默认值，非法粒度与超限数字安全收敛", () => {
+    const legacy = parseRecipe("#v=architecture");
+    expect(legacy.archScope).toBeNull();
+    expect(legacy.dsmScope).toBeNull();
+    expect(legacy.dsmGranularity).toBe("group");
+    expect(legacy.dsmLimit).toBe(0);
+
+    const invalid = parseRecipe("#dsm_granularity=module&dsm_limit=999999&arch_scope=%20.%20");
+    expect(invalid.dsmGranularity).toBe("group");
+    expect(invalid.dsmLimit).toBe(20000);
+    expect(invalid.archScope).toBeNull();
   });
 });

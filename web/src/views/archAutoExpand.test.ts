@@ -11,6 +11,7 @@ function group(path: string, fileCount: number, overrides: Partial<ArchNode> = {
     expanded: false,
     file_count: fileCount,
     directory_count: 2,
+    direct_child_count: 2,
     symbol_count: 0,
     loc: 0,
     scc_id: null,

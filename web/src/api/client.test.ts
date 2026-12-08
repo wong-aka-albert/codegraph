@@ -8,11 +8,13 @@ import type {
 } from "./types";
 import {
   HttpBridgeClient,
+  archOptions,
   contractOptions,
   contractQuery,
   dataModelFromWasm,
   dataModelOptions,
   dataModelQuery,
+  dsmOptions,
   exportFromWasm,
   exportQuery,
   reflexionFromWasm,
@@ -471,5 +473,64 @@ describe("离线逻辑反射", () => {
       "scope",
       "violations_only",
     ]);
+  });
+});
+
+describe("架构/DSM 的新参数贯通", () => {
+  it("HttpBridgeClient 透传 scope 与「全部不截断」的 limit=0", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify({ items: [], cells: [], cycle_blocks: [], truncated: false, total_items: 0 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const client = new HttpBridgeClient();
+    const filters = { hide_tests: false, extracted_only: false, relations: ["calls" as const] };
+
+    await client.arch({
+      ...filters,
+      expanded: ["src"],
+      reduce: true,
+      expand_cross: false,
+      scope: "src/api",
+    });
+    const arch = new URL(urls[0]!, "http://127.0.0.1");
+    expect(arch.pathname).toBe("/api/view/arch");
+    expect(arch.searchParams.get("scope")).toBe("src/api");
+
+    await client.dsm({ ...filters, granularity: "directory", scope: "src/api", limit: 0 });
+    const dsm = new URL(urls[1]!, "http://127.0.0.1");
+    expect(dsm.pathname).toBe("/api/view/dsm");
+    expect(dsm.searchParams.get("granularity")).toBe("directory");
+    expect(dsm.searchParams.get("scope")).toBe("src/api");
+    // `0` 是有效值，不能被当成空串丢掉。
+    expect(dsm.searchParams.get("limit")).toBe("0");
+  });
+
+  it("WASM 选项 JSON 逐字段对齐 core ArchOptions/DsmOptions", () => {
+    const filters = { hide_tests: true, extracted_only: false, relations: ["calls" as const] };
+    const arch = archOptions({
+      ...filters,
+      expanded: ["src", "src/api"],
+      reduce: false,
+      expand_cross: true,
+      scope: null,
+    });
+    expect(Object.keys(arch).sort()).toEqual([
+      "expand_cross_edges",
+      "expanded_containers",
+      "filters",
+      "reduce",
+      "scope",
+    ]);
+    expect(arch.scope).toBeNull();
+
+    const dsm = dsmOptions({ ...filters, granularity: "file", scope: "src/api", limit: 0 });
+    expect(Object.keys(dsm).sort()).toEqual(["filters", "granularity", "limit", "scope"]);
+    expect(dsm.limit).toBe(0);
+    expect(dsm.granularity).toBe("file");
+    expect(dsm.scope).toBe("src/api");
   });
 });

@@ -5,6 +5,7 @@ import type {
   ContractParams,
   DataModelParams,
   DomainParams,
+  DsmParams,
   EventsParams,
   FlowParams,
   ReflexionParams,
@@ -28,6 +29,23 @@ export function archParams(recipe: ViewRecipe): ArchParams {
     expanded: [...recipe.expanded],
     reduce: recipe.reduce,
     expand_cross: recipe.expandCross,
+    scope: recipe.archScope,
+  };
+}
+
+/**
+ * DSM 参数。
+ *
+ * `limit: 0` 是「全部（不截断）」的合法取值：`queryString` 只跳过
+ * `undefined/null/""`，数字 `0` 会如实写成 `limit=0`，不会被静默丢弃。
+ */
+export function dsmParams(recipe: ViewRecipe): DsmParams {
+  return {
+    ...recipe.filters,
+    relations: [...recipe.filters.relations],
+    granularity: recipe.dsmGranularity,
+    scope: recipe.dsmScope,
+    limit: recipe.dsmLimit,
   };
 }
 

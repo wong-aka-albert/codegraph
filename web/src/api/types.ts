@@ -84,6 +84,8 @@ export interface ArchParams extends ViewFilters {
   expanded: string[];
   reduce: boolean;
   expand_cross: boolean;
+  /** 目录作用域；null 表示全仓顶层分组。 */
+  scope: string | null;
 }
 
 export interface ArchNode {
@@ -95,6 +97,8 @@ export interface ArchNode {
   expanded: boolean;
   file_count: number;
   directory_count: number;
+  /** 展开该容器一层时新增的直接子节点数（直接子目录数 + 直属文件数）；文件节点为 0。 */
+  direct_child_count: number;
   symbol_count: number;
   loc: number;
   scc_id: number | null;
@@ -121,6 +125,8 @@ export interface ArchitectureView {
   edges: ArchEdge[];
   isolated_groups: ArchNode[];
   expanded_containers: string[];
+  /** 回显归一化后的目录作用域；无作用域时省略。 */
+  scope?: string | null;
 }
 
 export interface ContextNode {
@@ -315,8 +321,12 @@ export interface DomainModelView {
   fallback_from_references: boolean;
 }
 
+export type DsmGranularity = "group" | "directory" | "file";
+
 export interface DsmParams extends ViewFilters {
-  granularity: "group" | "file";
+  granularity: DsmGranularity;
+  /** 目录作用域；null 表示全仓。 */
+  scope: string | null;
   limit: number;
 }
 
@@ -324,7 +334,7 @@ export interface DsmItem {
   id: string;
   label: string;
   path: string;
-  kind: "group" | "file";
+  kind: "group" | "directory" | "file";
   file_count: number;
   symbol_count: number;
   loc: number;
@@ -349,6 +359,8 @@ export interface DsmView {
   truncated: boolean;
   /** 截断前的分组/文件总数；truncated 时工具栏据此写出「已显示 N / 总数」。 */
   total_items: number;
+  /** 回显归一化后的目录作用域；无作用域时省略。 */
+  scope?: string | null;
 }
 
 export interface TreemapNode {

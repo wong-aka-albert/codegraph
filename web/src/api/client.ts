@@ -73,6 +73,43 @@ export function contractQuery(params: ContractParams): Record<string, QueryValue
   };
 }
 
+/** WASM 侧口径：组装完整的 core `ArchOptions` JSON（`scope` 为目录作用域）。 */
+export function archOptions(params: ArchParams): {
+  filters: ViewFilters;
+  expanded_containers: string[];
+  reduce: boolean;
+  expand_cross_edges: boolean;
+  scope: string | null;
+} {
+  return {
+    filters: filtersOf(params),
+    expanded_containers: params.expanded,
+    reduce: params.reduce,
+    expand_cross_edges: params.expand_cross,
+    scope: params.scope,
+  };
+}
+
+/**
+ * WASM 侧口径：组装完整的 core `DsmOptions` JSON。
+ *
+ * `limit: 0` 必须原样进入 JSON——那是「全部（不截断）」的合法取值，
+ * 不能被 `||` 之类的默认值兜底改写。
+ */
+export function dsmOptions(params: DsmParams): {
+  filters: ViewFilters;
+  granularity: DsmParams["granularity"];
+  scope: string | null;
+  limit: number;
+} {
+  return {
+    filters: filtersOf(params),
+    granularity: params.granularity,
+    scope: params.scope,
+    limit: params.limit,
+  };
+}
+
 /** WASM 侧口径：组装完整的 core `ContractOptions` JSON。 */
 export function contractOptions(params: ContractParams): {
   filters: ViewFilters;
@@ -280,6 +317,7 @@ export class HttpBridgeClient implements DataClient {
         expanded: params.expanded,
         reduce: params.reduce,
         expand_cross: params.expand_cross,
+        scope: params.scope,
         hide_tests: params.hide_tests,
         extracted_only: params.extracted_only,
         relations: params.relations,
@@ -515,12 +553,7 @@ export class WasmClient implements DataClient {
   }
 
   arch(params: ArchParams): Promise<ArchitectureView> {
-    return Promise.resolve(parse(this.engine.arch(JSON.stringify({
-      filters: filtersOf(params),
-      expanded_containers: params.expanded,
-      reduce: params.reduce,
-      expand_cross_edges: params.expand_cross,
-    }))));
+    return Promise.resolve(parse(this.engine.arch(JSON.stringify(archOptions(params)))));
   }
 
   flow(params: FlowParams): Promise<EntryFlowView> {
@@ -572,11 +605,7 @@ export class WasmClient implements DataClient {
   }
 
   dsm(params: DsmParams): Promise<DsmView> {
-    return Promise.resolve(parse(this.engine.dsm(JSON.stringify({
-      filters: filtersOf(params),
-      granularity: params.granularity,
-      limit: params.limit,
-    }))));
+    return Promise.resolve(parse(this.engine.dsm(JSON.stringify(dsmOptions(params)))));
   }
 
   treemap(params: ViewFilters): Promise<TreemapView> {

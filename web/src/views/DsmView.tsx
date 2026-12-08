@@ -89,7 +89,7 @@ export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenI
   const [cell, setCell] = useState<number>(DSM_CELL);
   const [selected, setSelected] = useState<{ row: number; col: number } | null>(null);
   const [cycleIndex, setCycleIndex] = useState(0);
-  const params = useMemo(() => ({ ...filters, granularity, limit }), [filters, granularity, limit]);
+  const params = useMemo(() => ({ ...filters, granularity, scope: null, limit }), [filters, granularity, limit]);
   const query = useData(() => client.dsm(params), [client, params]);
   const data = query.data;
   const count = data?.items.length ?? 0;

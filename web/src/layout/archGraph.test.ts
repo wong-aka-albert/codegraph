@@ -18,6 +18,7 @@ function node(
     expanded: kind !== "file",
     file_count: kind === "file" ? 1 : 0,
     directory_count: 0,
+    direct_child_count: 0,
     symbol_count: 0,
     loc: 0,
     scc_id: null,

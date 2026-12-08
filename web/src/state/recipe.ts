@@ -2,6 +2,7 @@ import type {
   ContractHealth,
   ContractProtocol,
   DataViewMode,
+  DsmGranularity,
   FlowLaneGranularity,
   ReflexionMode,
   Relation,
@@ -16,6 +17,14 @@ export interface ViewRecipe {
   from: string | null;
   to: string | null;
   expanded: string[];
+  /** 架构图目录作用域（null 表示全仓顶层分组）。 */
+  archScope: string | null;
+  /** DSM 聚合粒度。 */
+  dsmGranularity: DsmGranularity;
+  /** DSM 目录作用域前缀（null 表示全仓）。 */
+  dsmScope: string | null;
+  /** DSM 行列上限；0 表示全部（受核心 DSM_MAX_LIMIT 保护）。 */
+  dsmLimit: number;
   filters: ViewFilters;
   reduce: boolean;
   expandCross: boolean;
@@ -157,6 +166,10 @@ export function defaultRecipe(): ViewRecipe {
     from: null,
     to: null,
     expanded: [],
+    archScope: null,
+    dsmGranularity: "group",
+    dsmScope: null,
+    dsmLimit: 0,
     filters: {
       hide_tests: false,
       extracted_only: false,
@@ -216,10 +229,30 @@ function uniqueSorted<T extends string>(values: readonly T[]): T[] {
   return [...new Set(values)].sort();
 }
 
+/** DSM 矩阵硬上限，与核心 `DSM_MAX_LIMIT` 保持一致。 */
+export const DSM_MAX_LIMIT = 20_000;
+
+/** 目录作用域归一化：修剪空白、`\` 转 `/`、去首尾 `/`；空串与 `"."` 视为无作用域。 */
+export function normalizeScopeToken(raw: string | null): string | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (trimmed === "" || trimmed === ".") return null;
+  return trimmed;
+}
+
+/** DSM 行列上限：`0` 保持「全部不截断」，其余钳制在 1..=DSM_MAX_LIMIT。 */
+export function normalizeDsmLimit(limit: number): number {
+  if (!Number.isFinite(limit) || limit <= 0) return 0;
+  return Math.max(1, Math.min(DSM_MAX_LIMIT, Math.round(limit)));
+}
+
 export function normalizeRecipe(recipe: ViewRecipe): ViewRecipe {
   return {
     ...recipe,
     expanded: [...new Set(recipe.expanded)].sort(),
+    archScope: normalizeScopeToken(recipe.archScope),
+    dsmScope: normalizeScopeToken(recipe.dsmScope),
+    dsmLimit: normalizeDsmLimit(recipe.dsmLimit),
     filters: {
       ...recipe.filters,
       relations: [...new Set(recipe.filters.relations)],

@@ -218,6 +218,11 @@ impl Bridge {
                     .filter(|value| !value.is_empty())
                     .map(str::to_string)
                     .collect();
+                let scope = query
+                    .get("scope")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
                 let view = architecture_view(
                     &self.graph,
                     &ArchOptions {
@@ -225,7 +230,7 @@ impl Bridge {
                         expanded_containers,
                         reduce: query.flag("reduce"),
                         expand_cross_edges: query.flag("expand_cross"),
-                        scope: None,
+                        scope,
                     },
                 );
                 Ok(ApiResponse::json(200, view))
@@ -407,16 +412,28 @@ impl Bridge {
             ("GET", "/api/view/dsm") => {
                 let granularity = match query.get("granularity").unwrap_or("group") {
                     "group" => DsmGranularity::Group,
+                    "directory" => DsmGranularity::Directory,
                     "file" => DsmGranularity::File,
-                    _ => return Err(ApiError::new(400, "granularity 仅支持 group/file")),
+                    _ => {
+                        return Err(ApiError::new(
+                            400,
+                            "granularity 仅支持 group/directory/file",
+                        ));
+                    }
                 };
+                let scope = query
+                    .get("scope")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
                 let view = dsm_view(
                     &self.graph,
                     &DsmOptions {
                         filters: filters(&query, FilterOptions::default()),
                         granularity,
-                        limit: query.usize("limit", 1_000)?.clamp(1, 2_000),
-                        scope: None,
+                        // 默认全量不截断，上限统一由核心 `DSM_MAX_LIMIT` 把控。
+                        limit: query.usize("limit", 0)?,
+                        scope,
                     },
                 );
                 Ok(ApiResponse::json(200, view))
@@ -2157,6 +2174,52 @@ reason = "a 不得依赖别人"
             invalid["error"]["message"]
                 .as_str()
                 .is_some_and(|message| message.contains("include")),
+            "{invalid}"
+        );
+    }
+
+    #[test]
+    fn arch_and_dsm_honor_scope_and_directory_granularity() {
+        let (_dir, bridge) = fixture();
+        let server = bridge.spawn(0).unwrap();
+        let address = server.local_addr();
+        let (status, arch) = request(address, "GET", "/api/view/arch?scope=crates", "");
+        assert_eq!(status, 200, "{arch}");
+        assert_eq!(arch["scope"], "crates");
+        let nodes = arch["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes.len(), 2, "{arch}");
+        assert!(
+            nodes.iter().all(|node| node["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with("crates/"))),
+            "作用域外节点不得出现: {arch}"
+        );
+        assert_eq!(arch["edges"][0]["src"], "group:crates/a");
+        assert_eq!(arch["edges"][0]["dst"], "group:crates/b");
+        assert!(
+            nodes
+                .iter()
+                .all(|node| node["direct_child_count"].as_u64().is_some())
+        );
+
+        let (status, dsm) = request(
+            address,
+            "GET",
+            "/api/view/dsm?granularity=directory&scope=crates/a&limit=0",
+            "",
+        );
+        assert_eq!(status, 200, "{dsm}");
+        assert_eq!(dsm["scope"], "crates/a");
+        assert_eq!(dsm["items"][0]["id"], "dir:crates/a/src");
+        assert_eq!(dsm["truncated"], false);
+        assert_eq!(dsm["total_items"], 1);
+
+        let (status, invalid) = request(address, "GET", "/api/view/dsm?granularity=module", "");
+        assert_eq!(status, 400);
+        assert!(
+            invalid["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("group/directory/file")),
             "{invalid}"
         );
     }

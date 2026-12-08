@@ -10,6 +10,7 @@ const group: ArchNode = {
   expanded: false,
   file_count: 20,
   directory_count: 10,
+  direct_child_count: 12,
   symbol_count: 200,
   loc: 2_000,
   scc_id: null,

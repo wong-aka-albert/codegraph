@@ -5,6 +5,7 @@ import {
   contractParams,
   dataModelParams,
   domainParams,
+  dsmParams,
   flowParams,
 } from "./params";
 import { defaultRecipe } from "../state/recipe";
@@ -20,6 +21,7 @@ describe("DataClient 参数投影", () => {
     recipe.expanded = ["crates/core"];
     recipe.reduce = true;
     recipe.expandCross = true;
+    recipe.archScope = "src";
     expect(archParams(recipe)).toEqual({
       hide_tests: true,
       extracted_only: true,
@@ -27,6 +29,27 @@ describe("DataClient 参数投影", () => {
       expanded: ["crates/core"],
       reduce: true,
       expand_cross: true,
+      scope: "src",
+    });
+  });
+
+  it("DSM 参数透传粒度、作用域与「全部不截断」的 limit=0", () => {
+    const recipe = defaultRecipe();
+    expect(dsmParams(recipe)).toEqual({
+      hide_tests: false,
+      extracted_only: false,
+      relations: recipe.filters.relations,
+      granularity: "group",
+      scope: null,
+      limit: 0,
+    });
+    recipe.dsmGranularity = "directory";
+    recipe.dsmScope = "src/api";
+    recipe.dsmLimit = 500;
+    expect(dsmParams(recipe)).toMatchObject({
+      granularity: "directory",
+      scope: "src/api",
+      limit: 500,
     });
   });
 

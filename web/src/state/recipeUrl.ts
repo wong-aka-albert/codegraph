@@ -44,6 +44,10 @@ export function serializeRecipe(recipe: ViewRecipe): string {
   params.set("out", String(normalized.hopsOut));
   params.set("depth", String(normalized.pathDepth));
   params.set("expanded", [...normalized.expanded].sort().join(","));
+  if (normalized.archScope) params.set("arch_scope", normalized.archScope);
+  params.set("dsm_granularity", normalized.dsmGranularity);
+  if (normalized.dsmScope) params.set("dsm_scope", normalized.dsmScope);
+  params.set("dsm_limit", String(normalized.dsmLimit));
   params.set("hide_tests", normalized.filters.hide_tests ? "1" : "0");
   params.set("extracted", normalized.filters.extracted_only ? "1" : "0");
   params.set("relations", [...new Set(normalized.filters.relations)].sort().join(","));
@@ -109,6 +113,15 @@ export function parseRecipe(hash: string): ViewRecipe {
     from: params.get("from") || null,
     to: params.get("to") || null,
     expanded: (params.get("expanded") ?? "").split(",").filter(Boolean),
+    archScope: params.get("arch_scope") || null,
+    dsmGranularity:
+      params.get("dsm_granularity") === "directory"
+        ? "directory"
+        : params.get("dsm_granularity") === "file"
+          ? "file"
+          : "group",
+    dsmScope: params.get("dsm_scope") || null,
+    dsmLimit: numberValue(params.get("dsm_limit"), defaults.dsmLimit),
     filters: {
       hide_tests: boolValue(params.get("hide_tests"), defaults.filters.hide_tests),
       extracted_only: boolValue(params.get("extracted"), defaults.filters.extracted_only),
