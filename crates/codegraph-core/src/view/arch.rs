@@ -285,6 +285,9 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
                 .map(|file| (file.id.clone(), OrderedSet::new())),
         )
         .collect();
+    // 只和自己内部有依赖的容器也算联网：单 crate 仓库（全部代码都在 `src/` 下）
+    // 若按「零外部连边」判定就会整仓进 isolated_groups，首屏只剩一块空白。
+    let mut internal: OrderedSet<String> = OrderedSet::new();
     for link in &links {
         let (Some(src), Some(dst)) = (
             placements.get(&link.src_file),
@@ -294,7 +297,9 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
         };
         let src_root = root_endpoint(&link.src_file, src);
         let dst_root = root_endpoint(&link.dst_file, dst);
-        if src_root != dst_root {
+        if src_root == dst_root {
+            internal.insert(src_root);
+        } else {
             root_adjacency.entry(src_root).or_default().insert(dst_root);
         }
     }
@@ -306,6 +311,7 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
     for targets in root_adjacency.values() {
         connected.extend(targets.iter().cloned());
     }
+    connected.extend(internal);
 
     // 只保留真实存在（且位于联网容器内）的容器路径，回传值即"被访问到的容器"。
     let mut expanded: Vec<String> = Vec::new();

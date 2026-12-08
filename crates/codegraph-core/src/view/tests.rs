@@ -1342,3 +1342,53 @@ fn dsm_directory_granularity_and_scope_drilldown() {
         vec!["dir:deploy", "dir:src", "dir:src/api", "dir:src/db"]
     );
 }
+
+/// 单 crate 仓库：全部代码都在 `src/` 下、没有任何跨组边，分组仍必须出现在画布里。
+///
+/// 旧口径把「零外部连边」的分组统统丢进 `isolated_groups`，这种仓库首屏就是一块空白，
+/// 逐级展开也无从谈起。
+#[test]
+fn single_root_repository_is_not_isolated() {
+    let mut graph = Graph::new();
+    for path in ["src/main.rs", "src/lib.rs", "src/api/routes.rs"] {
+        add_file(&mut graph, path, 10);
+    }
+    let main_fn = add_symbol(&mut graph, "src/main.rs", "main", NodeKind::Function, 2);
+    let routes = add_symbol(
+        &mut graph,
+        "src/api/routes.rs",
+        "routes",
+        NodeKind::Function,
+        2,
+    );
+    add_edge(
+        &mut graph,
+        &main_fn,
+        &routes,
+        Relation::Calls,
+        "src/main.rs",
+        3,
+    );
+
+    let view = architecture_view(&graph, &ArchOptions::default());
+    assert!(view.isolated_groups.is_empty());
+    let group = view
+        .nodes
+        .iter()
+        .find(|node| node.id == "group:src")
+        .expect("单根分组必须可见");
+    assert_eq!(group.direct_child_count, 3, "main.rs + lib.rs + api/");
+    assert_eq!(group.file_count, 3);
+
+    let expanded = architecture_view(
+        &graph,
+        &ArchOptions {
+            expanded_containers: vec!["src".into()],
+            ..ArchOptions::default()
+        },
+    );
+    let ids: Vec<&str> = expanded.nodes.iter().map(|node| node.id.as_str()).collect();
+    assert!(ids.contains(&"dir:src/api"));
+    assert!(ids.contains(&"file:src/lib.rs"));
+    assert!(!ids.contains(&"file:src/api/routes.rs"), "目录未展开");
+}
