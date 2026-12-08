@@ -25,6 +25,7 @@ import {
   DSM_MIN_CELL,
   cycleScrollTarget,
   dsmCellAt,
+  dsmItemLabels,
   dsmExtent,
   dsmGeometry,
   dsmRowHeaderAt,
@@ -33,6 +34,8 @@ import {
   type DsmPalette,
   type DsmScroll,
 } from "./dsmCanvas";
+import { CanvasLegend } from "../components/CanvasLegend";
+import { DSM_LEGEND_ITEMS } from "../components/legendItems";
 import {
   DSM_LIMITS,
   autoCellForCount,
@@ -146,6 +149,13 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
   const zoomAnchorRef = useRef<{ x: number; y: number; col: number; row: number } | null>(null);
   const pointerRef = useRef<{ x: number; y: number } | null>(null);
 
+  // 行头标签：重名文件（lib.rs × N）退化成最短可区分路径尾巴，唯一时保持短名。
+  const matrixItems = useMemo(() => {
+    const items = data?.items ?? [];
+    const labels = dsmItemLabels(items);
+    return items.map((item, index) => ({ ...item, label: labels[index] ?? item.label }));
+  }, [data]);
+
   const paint = useCallback(() => {
     frameRef.current = 0;
     const canvas = canvasRef.current;
@@ -176,7 +186,7 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
       dpr,
       scroll: view.scroll,
       geometry,
-      items: data.items,
+      items: matrixItems,
       rows: rowIndex,
       cycleBlocks: data.cycle_blocks,
       palette: paletteRef.current,
@@ -194,7 +204,7 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
     canvas.dataset.drawCells = String(stats.cells);
     canvas.dataset.drawLod = stats.lod;
     canvas.dataset.drawDims = `${stats.visibleRows}x${stats.visibleColumns}`;
-  }, [auditFlags, count, data, extent.height, extent.width, geometry, impactDepths, rowIndex, selected, theme]);
+  }, [auditFlags, count, data, extent.height, extent.width, geometry, impactDepths, matrixItems, rowIndex, selected, theme]);
 
   const schedule = useCallback(() => {
     if (frameRef.current !== 0) return;
@@ -592,6 +602,8 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
         </div>
       )}
       {data && count > 0 && (
+        <div className="dsm-canvas-wrap">
+        <CanvasLegend title="矩阵图例" items={DSM_LEGEND_ITEMS} />
         <div
           className="dsm-scroll"
           ref={attachScroller}
@@ -610,6 +622,7 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
               onDoubleClick={onDoubleClick}
             />
           </div>
+        </div>
         </div>
       )}
       <div className="dsm-tooltip" ref={tooltipRef} role="tooltip" />

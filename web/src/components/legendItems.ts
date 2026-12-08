@@ -48,3 +48,11 @@ export const REFLEX_LEGEND_ITEMS: readonly LegendItem[] = [
   { swatch: "solid", color: "var(--sem-risk)", label: "红色 = 违规越界（带 file:line 证据）" },
   { swatch: "dashed", color: "var(--sem-external)", label: "虚线 = 缺失（规则允许但代码里没有）" },
 ];
+
+/** 依赖矩阵：编号口径、环块、颜色与下钻手势。 */
+export const DSM_LEGEND_ITEMS: readonly LegendItem[] = [
+  { swatch: "text", symbol: "↕", label: "编号 = 拓扑序：被依赖的在前，同环成员连号" },
+  { swatch: "text", symbol: "▣", color: "var(--sem-risk)", label: "对角红框 = 循环依赖（同一 SCC 连块）" },
+  { swatch: "solid", label: "色块深浅 = 该格引用条数" },
+  { swatch: "text", symbol: "↘", label: "双击行头 = 下钻目录 / 分组" },
+];

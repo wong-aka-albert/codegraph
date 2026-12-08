@@ -8,6 +8,7 @@ import {
   cellFill,
   cycleScrollTarget,
   dsmCellAt,
+  dsmItemLabels,
   dsmCellRect,
   dsmExtent,
   dsmGeometry,
@@ -182,6 +183,26 @@ describe("行头命中与热力档最小格", () => {
   it("滚动后行头命中跟随滚动偏移", () => {
     const scrolled = { top: geometry.cell * 5, left: 0 };
     expect(dsmRowHeaderAt({ x: 10, y: geometry.colHeader + 1 }, scrolled, geometry)).toBe(5);
+  });
+
+  it("同名文件的行头标签退化到最短可区分路径，唯一名保持短名", () => {
+    const labels = dsmItemLabels([
+      { label: "App.tsx", path: "web/src/App.tsx" },
+      { label: "lib.rs", path: "crates/codegraph-core/src/lib.rs" },
+      { label: "lib.rs", path: "crates/codegraph-artifacts/src/lib.rs" },
+      { label: "lib.rs", path: "crates/codegraph-langs/src/lib.rs" },
+      { label: "tests.rs", path: "crates/codegraph-core/src/view/tests.rs" },
+      { label: "tests.rs", path: "crates/codegraph-core/src/view/data_model/tests.rs" },
+    ]);
+    expect(labels[0]).toBe("App.tsx"); // 唯一名不动
+    expect(labels[1]).toBe("codegraph-core/src/lib.rs");
+    expect(labels[2]).toBe("codegraph-artifacts/src/lib.rs");
+    expect(labels[3]).toBe("codegraph-langs/src/lib.rs");
+    // 同一 crate 内重名：继续加段直到只剩最后一层目录还能区分
+    expect(labels[4]).toBe("view/tests.rs");
+    expect(labels[5]).toBe("data_model/tests.rs");
+    // 标签唯一性:除唯一名外,两两不同
+    expect(new Set(labels.slice(1)).size).toBe(5);
   });
 
   it("「下一循环」把整块居中，且绝不把块首藏进粘性表头", () => {

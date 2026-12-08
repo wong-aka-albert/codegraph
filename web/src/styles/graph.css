@@ -4,7 +4,9 @@
 .canvas-legend-toggle { pointer-events: auto; border: 1px solid var(--border-subtle); border-radius: 999px; background: var(--bg-card); color: var(--text-muted); font: inherit; font-size: 11px; padding: 2px 9px; cursor: pointer; }
 .canvas-legend-toggle:hover, .canvas-legend-toggle.open { color: var(--accent); border-color: var(--accent); }
 .canvas-legend-list { pointer-events: auto; list-style: none; margin: 0; padding: 8px 10px; border: 1px solid var(--border-hi); border-radius: 8px; background: var(--bg-card); box-shadow: var(--card-shadow); display: flex; flex-direction: column; gap: 5px; max-width: 264px; }
-.canvas-legend-list li { display: flex; align-items: center; gap: 7px; color: var(--text-secondary); font-size: 11.5px; white-space: nowrap; }
+/* 允许折行：图例文案长短不一，nowrap + max-width 会把长句直接裁掉。 */
+.canvas-legend-list li { display: flex; align-items: flex-start; gap: 7px; color: var(--text-secondary); font-size: 11.5px; line-height: 1.5; white-space: normal; }
+.canvas-legend-list .legend-swatch { line-height: 1.5; }
 .legend-swatch { flex: none; width: 16px; text-align: center; color: var(--text-muted); font-size: 11px; line-height: 1; }
 .legend-swatch.solid { height: 0; border-top: 2px solid currentColor; }
 .legend-swatch.dashed { height: 0; border-top: 2px dashed currentColor; }

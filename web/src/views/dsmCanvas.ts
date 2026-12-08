@@ -56,6 +56,40 @@ export function dsmLod(cell: number): DsmLod {
 }
 
 /**
+ * 行头显示的标签。
+ *
+ * 文件级矩阵里 `lib.rs` / `tests.rs` 会各出现好几次，只写文件名等于让用户猜「哪个」。
+ * 名字唯一时保持原样（`App.tsx` 比 `web/src/App.tsx` 好读），重名时退化成**最短可区分
+ * 的路径尾巴**（`codegraph-core/src/lib.rs` vs `codegraph-artifacts/src/lib.rs`）。
+ */
+export function dsmItemLabels(
+  items: ReadonlyArray<{ label: string; path: string }>,
+): string[] {
+  const groups = new Map<string, string[]>();
+  for (const item of items) {
+    const bucket = groups.get(item.label);
+    if (bucket) bucket.push(item.path);
+    else groups.set(item.label, [item.path]);
+  }
+  return items.map((item) => {
+    const group = groups.get(item.label) ?? [];
+    if (group.length <= 1) return item.label;
+    return shortestDistinguishingTail(item.path, group);
+  });
+}
+
+/** 从路径尾部往前加段，直到与同名的其它文件不再冲突。 */
+function shortestDistinguishingTail(path: string, group: readonly string[]): string {
+  const segments = path.split("/").filter(Boolean);
+  for (let depth = 2; depth <= segments.length; depth += 1) {
+    const tail = segments.slice(-depth).join("/");
+    const clash = group.some((other) => other !== path && (other === tail || other.endsWith(`/${tail}`)));
+    if (!clash) return tail;
+  }
+  return path;
+}
+
+/**
  * 「下一循环」的滚动目标（单个轴）。
  *
  * 两件事必须同时成立：
