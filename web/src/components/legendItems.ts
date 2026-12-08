@@ -52,7 +52,7 @@ export const REFLEX_LEGEND_ITEMS: readonly LegendItem[] = [
 /** 依赖矩阵：编号口径、环块、颜色与下钻手势。 */
 export const DSM_LEGEND_ITEMS: readonly LegendItem[] = [
   { swatch: "text", symbol: "↕", label: "编号 = 拓扑序：被依赖的在前，同环成员连号" },
-  { swatch: "text", symbol: "▣", color: "var(--sem-risk)", label: "对角红框 = 循环依赖（同一 SCC 连块）" },
+  { swatch: "text", symbol: "▣", color: "var(--sem-risk)", label: "对角红框 = 循环依赖（互有调用；纯 mod 声明不算）" },
   { swatch: "solid", label: "色块深浅 = 该格引用条数" },
   { swatch: "text", symbol: "↘", label: "双击行头 = 下钻目录 / 分组" },
 ];
