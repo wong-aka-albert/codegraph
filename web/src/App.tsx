@@ -27,6 +27,7 @@ import { DsmView } from "./views/DsmView";
 import { PathView } from "./views/PathView";
 import { TreemapView } from "./views/TreemapView";
 import { assessExpansion, collapseWithDescendants } from "./views/expansion";
+import { commonDirectory } from "./views/dsmDrill";
 import { initialImpactTargets } from "./views/overlayStyle";
 
 const RECIPE_STORAGE_KEY = "codegraph.view-recipe.v2";
@@ -665,16 +666,20 @@ function Workbench({ client }: { client: DataClient }) {
               <DsmView
                 client={client}
                 theme={theme}
-                filters={recipe.filters}
+                recipe={recipe}
+                onRecipe={commit}
                 audit={audit.data}
                 impact={impact.data}
                 onEdge={chooseEdge}
                 onOpenInArch={(paths) => {
-                  const groupPaths = new Set((architecture.data?.nodes ?? [])
-                    .filter((node) => node.kind === "group")
-                    .map((node) => node.path));
-                  const nextExpanded = paths.filter((path) => groupPaths.has(path));
-                  commit({ ...recipe, view: "architecture", expanded: nextExpanded });
+                  // 直接切到两条耦合路径的最深共同目录：逐级展开下，
+                  // 「展开若干祖先」既啰嗦又可能被预算拦住，聚焦目录一定找得到节点。
+                  commit({
+                    ...recipe,
+                    view: "architecture",
+                    archScope: commonDirectory(paths),
+                    expanded: [],
+                  });
                 }}
               />
             )}

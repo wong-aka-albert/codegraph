@@ -14,8 +14,10 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { AuditOverlay, DataClient, DsmCell, ImpactOverlay, PathEdge, ViewFilters } from "../api/types";
+import type { AuditOverlay, DataClient, DsmCell, DsmItem, ImpactOverlay, PathEdge } from "../api/types";
+import { dsmParams } from "../api/params";
 import { useData } from "../hooks/useData";
+import type { ViewRecipe } from "../state/recipe";
 import { auditFlag, impactDepth } from "./overlayStyle";
 import {
   DSM_CELL,
@@ -24,17 +26,31 @@ import {
   dsmCellAt,
   dsmExtent,
   dsmGeometry,
+  dsmRowHeaderAt,
   drawDsm,
   indexDsmCells,
   type DsmPalette,
   type DsmScroll,
 } from "./dsmCanvas";
+import {
+  DSM_LIMITS,
+  autoCellForCount,
+  canDrillItem,
+  drillRecipe,
+  dsmLimitLabel,
+  scopeTrail,
+  withDsmGranularity,
+  withDsmLimit,
+  withDsmScope,
+} from "./dsmDrill";
 
 interface Props {
   client: DataClient;
   /** 主题由 App 传入：canvas 是位图，切主题必须主动重画一帧，不能等下一次鼠标事件。 */
   theme: "dark" | "light";
-  filters: ViewFilters;
+  /** DSM 的粒度/作用域/上限全部收编进配方，URL 可分享、可回退。 */
+  recipe: ViewRecipe;
+  onRecipe(next: ViewRecipe): void;
   audit: AuditOverlay | null;
   impact: ImpactOverlay | null;
   onEdge(title: string, links: PathEdge[]): void;
@@ -46,8 +62,6 @@ interface ViewState {
   size: { width: number; height: number };
   hover: { row: number; col: number } | null;
 }
-
-const LIMITS = [25, 50, 100, 200, 500, 2_000] as const;
 
 /** 从 CSS 变量读一帧的绘制调色板；主题切换时重新读一次即可。 */
 function readPalette(): DsmPalette {
@@ -83,16 +97,30 @@ function readPalette(): DsmPalette {
   };
 }
 
-export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenInArch }: Props) {
-  const [granularity, setGranularity] = useState<"group" | "file">("group");
-  const [limit, setLimit] = useState(50);
+/** 贴边夹紧：position: fixed 以 0,0 为基准，靠右/靠下时不夹紧会把提示框推出视口。 */
+function placeTooltip(tooltip: HTMLDivElement, clientX: number, clientY: number): void {
+  const width = tooltip.offsetWidth;
+  const height = tooltip.offsetHeight;
+  const x = Math.max(8, Math.min(clientX + 14, window.innerWidth - width - 8));
+  const y = Math.max(8, Math.min(clientY + 16, window.innerHeight - height - 8));
+  tooltip.style.transform = `translate(${x}px, ${y}px)`;
+}
+
+export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge, onOpenInArch }: Props) {
   const [cell, setCell] = useState<number>(DSM_CELL);
   const [selected, setSelected] = useState<{ row: number; col: number } | null>(null);
   const [cycleIndex, setCycleIndex] = useState(0);
-  const params = useMemo(() => ({ ...filters, granularity, scope: null, limit }), [filters, granularity, limit]);
+  /** 单击可下钻行头后，工具栏给出的快捷下钻入口（照顾触屏与不习惯双击的场景）。 */
+  const [drillRow, setDrillRow] = useState<number | null>(null);
+  const params = useMemo(() => dsmParams(recipe), [recipe]);
   const query = useData(() => client.dsm(params), [client, params]);
   const data = query.data;
   const count = data?.items.length ?? 0;
+  const granularity = recipe.dsmGranularity;
+  const limit = recipe.dsmLimit;
+  const drillItem = drillRow === null ? undefined : data?.items[drillRow];
+  /** 轴口径签名：粒度/作用域/上限任一变化都等于换了一套行列。 */
+  const axisSignature = `${granularity}|${recipe.dsmScope ?? ""}|${limit}`;
 
   const geometry = useMemo(() => dsmGeometry(cell, count), [cell, count]);
   const extent = useMemo(() => dsmExtent(geometry), [geometry]);
@@ -254,8 +282,13 @@ export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenI
     scheduleRef.current();
   }, [cell, count]);
 
-  // 粒度/上限变化：新矩阵的行列轴序整体换掉，滚动位置、悬停与选中都要归零。
+  // 粒度/作用域/上限变化：新矩阵的行列轴序整体换掉，滚动位置、悬停与选中都要归零。
+  const axisRef = useRef<string | null>(null);
   useEffect(() => {
+    if (axisRef.current === axisSignature) return;
+    const first = axisRef.current === null;
+    axisRef.current = axisSignature;
+    if (first) return;
     const element = scrollerRef.current;
     if (element) {
       element.scrollTop = 0;
@@ -265,8 +298,22 @@ export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenI
     viewRef.current.hover = null;
     if (tooltipRef.current) tooltipRef.current.style.display = "none";
     setSelected(null);
+    setDrillRow(null);
     scheduleRef.current();
-  }, [granularity, limit]);
+  }, [axisSignature]);
+
+  // 每套「轴口径 + 规模」第一次拿到数据时自适应格子边长：
+  // 几千行大矩阵先给整体热力与对角循环块，而不是只看到左上角十几个名字。
+  const autoZoomRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (count === 0) return;
+    const key = `${axisSignature}|${count}`;
+    if (autoZoomRef.current === key) return;
+    autoZoomRef.current = key;
+    if (count > 400) {
+      setCell((current) => (current >= 20 ? autoCellForCount(count) : current));
+    }
+  }, [axisSignature, count]);
 
   const onScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
     viewRef.current.scroll = {
@@ -297,13 +344,17 @@ export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenI
     }
     tooltip.textContent = `${row.path} → ${col.path} · ${found.count} 条`;
     tooltip.style.display = "block";
-    // 贴边夹紧：不加这一步，靠右/靠下的格子会把提示框推出视口（position: fixed 以 0,0 为基准）。
-    const width = tooltip.offsetWidth;
-    const height = tooltip.offsetHeight;
-    const x = Math.max(8, Math.min(clientX + 14, window.innerWidth - width - 8));
-    const y = Math.max(8, Math.min(clientY + 16, window.innerHeight - height - 8));
-    tooltip.style.transform = `translate(${x}px, ${y}px)`;
+    placeTooltip(tooltip, clientX, clientY);
   }, [data, rowIndex]);
+
+  /** 行头悬停提示：告诉用户双击能钻进这个目录的矩阵。 */
+  const paintRowTooltip = useCallback((item: DsmItem, clientX: number, clientY: number) => {
+    const tooltip = tooltipRef.current;
+    if (!tooltip) return;
+    tooltip.textContent = `${item.path} · ${item.file_count} 文件（双击下钻内部矩阵）`;
+    tooltip.style.display = "block";
+    placeTooltip(tooltip, clientX, clientY);
+  }, []);
 
   const onPointerMove = useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -312,12 +363,21 @@ export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenI
     const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
     pointerRef.current = point;
     const hit = dsmCellAt(point, viewRef.current.scroll, geometry);
+    // 行头是「下钻入口」而不是数据格：命中行头时换成 pointer 光标 + 下钻提示。
+    const rowHead = hit ? null : dsmRowHeaderAt(point, viewRef.current.scroll, geometry);
+    const rowItem = rowHead === null ? undefined : data?.items[rowHead];
+    const drillable = canDrillItem(rowItem, recipe.dsmScope);
+    canvas.style.cursor = drillable ? "pointer" : "";
     const previous = viewRef.current.hover;
-    paintTooltip(hit, event.clientX, event.clientY);
+    if (drillable && rowItem) {
+      paintRowTooltip(rowItem, event.clientX, event.clientY);
+    } else {
+      paintTooltip(hit, event.clientX, event.clientY);
+    }
     if (hit?.row === previous?.row && hit?.col === previous?.col) return;
     viewRef.current.hover = hit;
     schedule();
-  }, [geometry, paintTooltip, schedule]);
+  }, [data, geometry, paintRowTooltip, paintTooltip, recipe.dsmScope, schedule]);
 
   const onPointerLeave = useCallback(() => {
     pointerRef.current = null;
@@ -343,8 +403,30 @@ export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenI
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-    selectCell(dsmCellAt(point, viewRef.current.scroll, geometry));
-  }, [geometry, selectCell]);
+    const hit = dsmCellAt(point, viewRef.current.scroll, geometry);
+    if (hit) {
+      setDrillRow(null);
+      selectCell(hit);
+      return;
+    }
+    const rowHead = dsmRowHeaderAt(point, viewRef.current.scroll, geometry);
+    const rowItem = rowHead === null ? undefined : data?.items[rowHead];
+    setDrillRow(canDrillItem(rowItem, recipe.dsmScope) ? rowHead : null);
+  }, [data, geometry, recipe.dsmScope, selectCell]);
+
+  const onDoubleClick = useCallback((event: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    if (dsmCellAt(point, viewRef.current.scroll, geometry)) return;
+    const rowHead = dsmRowHeaderAt(point, viewRef.current.scroll, geometry);
+    if (rowHead === null) return;
+    const item = data?.items[rowHead];
+    if (!canDrillItem(item, recipe.dsmScope) || !item) return;
+    setDrillRow(null);
+    onRecipe(drillRecipe(recipe, item));
+  }, [data, geometry, onRecipe, recipe]);
 
   const fit = useCallback(() => {
     const element = scrollerRef.current;
@@ -362,6 +444,11 @@ export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenI
     if (tooltipRef.current) tooltipRef.current.style.display = "none";
     scheduleRef.current();
   }, [cell]);
+
+  // 鼠标离开画布时把光标还原，避免 pointer 残留在空白处。
+  useEffect(() => () => {
+    if (canvasRef.current) canvasRef.current.style.cursor = "";
+  }, []);
 
   const jumpNextCycle = useCallback(() => {
     const blocks = data?.cycle_blocks ?? [];
@@ -407,11 +494,36 @@ export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenI
           </span>
         )}
         <label>粒度 <select value={granularity} onChange={(event) => {
-          setGranularity(event.target.value as "group" | "file");
-        }}><option value="group">分组</option><option value="file">文件</option></select></label>
-        <label>上限 <select value={limit} onChange={(event) => setLimit(Number(event.target.value))}>
-          {LIMITS.map((value) => <option key={value} value={value}>{value === 2_000 ? "2000（上限）" : value}</option>)}
+          onRecipe(withDsmGranularity(recipe, event.target.value));
+        }}>
+          <option value="group">分组</option>
+          <option value="directory">目录</option>
+          <option value="file">文件</option>
         </select></label>
+        <label>上限 <select value={limit} onChange={(event) => {
+          onRecipe(withDsmLimit(recipe, event.target.value));
+        }}>
+          {DSM_LIMITS.map((value) => <option key={value} value={value}>{dsmLimitLabel(value)}</option>)}
+        </select></label>
+        {recipe.dsmScope && (
+          <nav className="dsm-scope-bar" aria-label="DSM 作用域">
+            {scopeTrail(recipe.dsmScope).map((step) => (
+              <button
+                key={step.label}
+                type="button"
+                className={step.path === recipe.dsmScope ? "is-current" : ""}
+                aria-current={step.path === recipe.dsmScope ? "page" : undefined}
+                onClick={() => onRecipe(withDsmScope(recipe, step.path))}
+              >{step.label}</button>
+            ))}
+          </nav>
+        )}
+        {drillItem && canDrillItem(drillItem, recipe.dsmScope) && (
+          <button
+            className="dsm-drill-row"
+            onClick={() => onRecipe(drillRecipe(recipe, drillItem))}
+          >下钻 {drillItem.label} ↘</button>
+        )}
         <div className="dsm-zoom" role="group" aria-label="矩阵缩放">
           <button
             type="button"
@@ -450,7 +562,13 @@ export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenI
       </div>
       {query.error && <div className="view-message error">{query.error}</div>}
       {query.loading && !data && <div className="view-message"><span className="spinner" />正在计算 SCC 块与稀疏矩阵…</div>}
-      {data && count === 0 && <div className="view-message">当前筛选下没有可聚合的文件或分组。</div>}
+      {data && count === 0 && (
+        <div className="view-message">
+          {recipe.dsmScope
+            ? `作用域 ${recipe.dsmScope} 下没有可聚合的文件。`
+            : "当前筛选下没有可聚合的文件或分组。"}
+        </div>
+      )}
       {data && count > 0 && (
         <div
           className="dsm-scroll"
@@ -467,6 +585,7 @@ export function DsmView({ client, theme, filters, audit, impact, onEdge, onOpenI
               onPointerMove={onPointerMove}
               onPointerLeave={onPointerLeave}
               onPointerUp={onPointerUp}
+              onDoubleClick={onDoubleClick}
             />
           </div>
         </div>

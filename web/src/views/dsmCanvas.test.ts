@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { DsmCell } from "../api/types";
 import {
   DSM_COL_HEADER,
+  DSM_MIN_CELL,
   DSM_ROW_HEADER,
   cellBucket,
   cellFill,
@@ -10,6 +11,7 @@ import {
   dsmExtent,
   dsmGeometry,
   dsmLod,
+  dsmRowHeaderAt,
   dsmWindow,
   formatCellCount,
   indexDsmCells,
@@ -28,8 +30,9 @@ function cell(row: number, column: number, count = 1): DsmCell {
 }
 
 describe("DSM canvas 几何与命中测试", () => {
-  it("格子尺寸夹在 2–36px，内容总尺寸包含冻结表头", () => {
-    expect(dsmGeometry(1, 10).cell).toBe(2);
+  it("格子尺寸夹在 1–36px，内容总尺寸包含冻结表头", () => {
+    expect(dsmGeometry(0, 10).cell).toBe(1);
+    expect(dsmGeometry(1, 10).cell).toBe(1);
     expect(dsmGeometry(99, 10).cell).toBe(36);
     const extent = dsmExtent(dsmGeometry(28, 10));
     expect(extent).toEqual({ width: DSM_ROW_HEADER + 280, height: DSM_COL_HEADER + 280 });
@@ -157,5 +160,36 @@ describe("DSM 配色对比度", () => {
     expect(cellFill(palette, 1, "heat", true, 2)).toBe(palette.cycleHi);
     expect(cellFill(palette, 1, "detail", true, 2)).toBe(palette.cycle);
     expect(cellFill(palette, 1, "detail", true, 20)).toBe(palette.cycleHi);
+  });
+});
+
+describe("行头命中与热力档最小格", () => {
+  const scroll = { top: 0, left: 0 };
+  const geometry = dsmGeometry(12, 40);
+
+  it("行头内坐标返回行号，左上角交汇区与右侧矩阵区返回 null", () => {
+    expect(dsmRowHeaderAt({ x: 10, y: geometry.colHeader + 3 }, scroll, geometry)).toBe(0);
+    expect(dsmRowHeaderAt({ x: 10, y: geometry.colHeader + geometry.cell * 2 + 1 }, scroll, geometry)).toBe(2);
+    // 左上角表头交汇区。
+    expect(dsmRowHeaderAt({ x: 10, y: 4 }, scroll, geometry)).toBeNull();
+    // 右侧矩阵网格区不属于行头。
+    expect(dsmRowHeaderAt({ x: geometry.rowHeader + 5, y: geometry.colHeader + 5 }, scroll, geometry)).toBeNull();
+    // 超出总行数。
+    expect(dsmRowHeaderAt({ x: 10, y: geometry.colHeader + geometry.cell * geometry.count + 1 }, scroll, geometry)).toBeNull();
+  });
+
+  it("滚动后行头命中跟随滚动偏移", () => {
+    const scrolled = { top: geometry.cell * 5, left: 0 };
+    expect(dsmRowHeaderAt({ x: 10, y: geometry.colHeader + 1 }, scrolled, geometry)).toBe(5);
+  });
+
+  it("1px 最小格下 5,000 行的虚拟窗口仍然有界", () => {
+    expect(DSM_MIN_CELL).toBe(1);
+    const tiny = dsmGeometry(DSM_MIN_CELL, 5_000);
+    const window = dsmWindow({ top: 0, left: 0 }, { width: 1_200, height: 800 }, tiny);
+    expect(window.rows.end - window.rows.start).toBeLessThan(900);
+    expect(window.columns.end - window.columns.start).toBeLessThan(1_300);
+    // 内容总尺寸仍是完整的 5,000 格：滚动条长度不被虚拟化偷掉。
+    expect(dsmExtent(tiny).width).toBeGreaterThan(5_000);
   });
 });

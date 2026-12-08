@@ -22,8 +22,8 @@ export const DSM_CELL = 28;
 export const DSM_ROW_HEADER = 220;
 /** 列表头高度（顶部冻结行）。 */
 export const DSM_COL_HEADER = 38;
-/** 缩放下限：2px 时 2,000 个文件也能一屏看完。 */
-export const DSM_MIN_CELL = 2;
+/** 缩放下限：1px 时 5,000+ 文件也能一屏概览热力结构与循环块。 */
+export const DSM_MIN_CELL = 1;
 /** 缩放上限。 */
 export const DSM_MAX_CELL = 36;
 
@@ -46,7 +46,7 @@ export interface DsmGeometry {
   count: number;
 }
 
-/** 语义缩放档位：2–7px 只看热力点，8–19px 看色块与网格，≥20px 看数字与完整行名。 */
+/** 语义缩放档位：1–7px 只看热力点，8–19px 看色块与网格，≥20px 看数字与完整行名。 */
 export type DsmLod = "heat" | "dense" | "detail";
 
 export function dsmLod(cell: number): DsmLod {
@@ -99,6 +99,25 @@ export function dsmCellAt(
   const row = Math.floor(localY / geometry.cell);
   if (row < 0 || col < 0 || row >= geometry.count || col >= geometry.count) return null;
   return { row, col };
+}
+
+/**
+ * 左侧冻结行头的命中判定：落在表头内返回行下标。
+ *
+ * 用于「双击行头下钻」与悬停提示；左上角交汇区与右侧矩阵格区域返回 null，
+ * 这样它和 [`dsmCellAt`] 天然互斥，事件处理里不用再做优先级判断。
+ */
+export function dsmRowHeaderAt(
+  point: { x: number; y: number },
+  scroll: DsmScroll,
+  geometry: DsmGeometry,
+): number | null {
+  if (point.x < 0 || point.x >= geometry.rowHeader) return null;
+  const localY = point.y + scroll.top - geometry.colHeader;
+  if (localY < 0) return null;
+  const row = Math.floor(localY / geometry.cell);
+  if (row < 0 || row >= geometry.count) return null;
+  return row;
 }
 
 /** 单元格的屏幕矩形（不含滚动偏移的换算已内置）。 */
