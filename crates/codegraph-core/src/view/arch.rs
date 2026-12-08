@@ -43,6 +43,8 @@ pub struct ArchNode {
     pub file_count: usize,
     /// 分组内唯一目录数，用于展开前精确计算活跃节点预算。
     pub directory_count: usize,
+    /// 展开该容器一层时新增的直接子节点数（直接子目录数 + 直属文件数）；文件节点为 0。
+    pub direct_child_count: usize,
     /// 包含的符号数。
     pub symbol_count: usize,
     /// 包含的真实 LOC 汇总。
@@ -89,12 +91,14 @@ pub struct ArchEdge {
 pub struct ArchOptions {
     /// 共用过滤器。
     pub filters: FilterOptions,
-    /// 按需展开的分组路径。
+    /// 按需展开的容器路径（分组或目录）。
     pub expanded_containers: Vec<String>,
     /// 是否直接移除传递冗余边。
     pub reduce: bool,
     /// 是否把跨容器关系展开到具体文件；默认收敛到容器边界。
     pub expand_cross_edges: bool,
+    /// 可选作用域目录前缀（如 `"src"` 或 `"src/api"`）；给出时只投影该目录内部并以其下一级子目录为顶层节点。
+    pub scope: Option<String>,
 }
 
 /// 分层架构视图。
@@ -108,6 +112,9 @@ pub struct ArchitectureView {
     pub isolated_groups: Vec<ArchNode>,
     /// 实际展开的容器（忽略图中不存在的路径）。
     pub expanded_containers: Vec<String>,
+    /// 回显归一化后的作用域前缀（无作用域时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// 文件级依赖及原始证据；包导入展开后仍保留最初那条 import。
@@ -116,6 +123,41 @@ pub(crate) struct DependencyLink {
     pub(crate) src_file: String,
     pub(crate) dst_file: String,
     pub(crate) evidence: PathEdge,
+}
+
+/// 文件在视图中的落位：顶层容器与目录链。
+struct Placement {
+    /// 顶层容器路径；`None` 表示作用域直属文件。
+    container: Option<String>,
+    /// 从容器根到直属父目录的目录链（`dir:` 节点的完整路径）。
+    chain: Vec<String>,
+}
+
+/// 单个目录容器的汇总统计与直接子项。
+#[derive(Default)]
+struct DirEntry {
+    /// 父级：容器路径或上级目录路径。
+    parent: String,
+    /// 目录链上的层数（容器直属目录为 1）。
+    depth: usize,
+    /// 直接子目录路径。
+    child_dirs: OrderedSet<String>,
+    /// 直属文件路径。
+    files: OrderedSet<String>,
+    file_count: usize,
+    symbol_count: usize,
+    loc: u64,
+    is_test: bool,
+}
+
+/// 一个顶层容器的目录模型。
+#[derive(Default)]
+struct TreeModel {
+    dirs: OrderedMap<String, DirEntry>,
+    /// 容器直属子目录。
+    root_dirs: OrderedSet<String>,
+    /// 容器直属文件路径。
+    root_files: OrderedSet<String>,
 }
 
 #[derive(Default)]
@@ -140,125 +182,228 @@ impl EdgeAccumulator {
     }
 }
 
-/// 投影分层架构图；包导入先展开，再分别计算分组与展开文件的缩点拓扑。
+/// 归一化目录作用域：修剪空白、`\\` 转 `/`、去掉首尾 `/`；空串或 `"."` 视为无作用域。
+pub(crate) fn normalize_scope(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim().replace('\\', "/");
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// 文件是否落在指定目录作用域内；`scope == None` 时全部命中。
+pub(crate) fn file_in_scope(file: &str, scope: Option<&str>) -> bool {
+    match scope {
+        None => true,
+        Some(prefix) => {
+            file == prefix
+                || file
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
+    }
+}
+
+/// 文件所属的顶层容器；`None` 表示作用域直属文件（直接产出顶层文件节点）。
+fn container_for_file(file: &str, scope: Option<&str>) -> Option<String> {
+    let Some(scope) = scope else {
+        return Some(group_of(file));
+    };
+    let relative = relative_in_group(scope, file);
+    relative
+        .split_once('/')
+        .map(|(segment, _)| format!("{scope}/{segment}"))
+}
+
+/// 投影分层架构图：统一逐级一层展开，支持目录作用域与 `dir:` 端点证据。
 pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureView {
-    let links = dependency_links(graph, &options.filters);
+    let scope = normalize_scope(options.scope.as_deref());
+    let scope_ref = scope.as_deref();
+    let links: Vec<DependencyLink> = dependency_links(graph, &options.filters)
+        .into_iter()
+        .filter(|link| {
+            file_in_scope(&link.src_file, scope_ref) && file_in_scope(&link.dst_file, scope_ref)
+        })
+        .collect();
     let symbol_counts = symbol_counts(graph, &options.filters);
-    let mut files_by_group: OrderedMap<String, Vec<Node>> = OrderedMap::new();
+
+    let mut files_by_container: OrderedMap<String, Vec<Node>> = OrderedMap::new();
+    let mut direct_files: Vec<Node> = Vec::new();
     for node in graph
         .nodes()
         .filter(|node| node.kind == NodeKind::File && options.filters.allows_node(node))
     {
-        files_by_group
-            .entry(group_of(&node.file))
-            .or_default()
-            .push(node.clone());
-    }
-    for files in files_by_group.values_mut() {
-        files.sort_by(|left, right| left.id.cmp(&right.id));
-    }
-
-    let mut group_adjacency: OrderedMap<String, OrderedSet<String>> = files_by_group
-        .keys()
-        .map(|group| (group.clone(), OrderedSet::new()))
-        .collect();
-    for link in &links {
-        let src = group_of(&link.src_file);
-        let dst = group_of(&link.dst_file);
-        if src != dst {
-            group_adjacency.entry(src.clone()).or_default().insert(dst);
+        if !file_in_scope(&node.file, scope_ref) {
+            continue;
+        }
+        match container_for_file(&node.file, scope_ref) {
+            Some(container) => files_by_container
+                .entry(container)
+                .or_default()
+                .push(node.clone()),
+            None => direct_files.push(node.clone()),
         }
     }
-    let group_topology = Topology::build(&group_adjacency);
-    let mut connected: OrderedSet<String> = group_adjacency
+    for files in files_by_container.values_mut() {
+        files.sort_by(|left, right| left.id.cmp(&right.id));
+    }
+    direct_files.sort_by(|left, right| left.id.cmp(&right.id));
+
+    let mut trees: OrderedMap<String, TreeModel> = OrderedMap::new();
+    let mut placements: OrderedMap<String, Placement> = OrderedMap::new();
+    for (container, files) in &files_by_container {
+        let (model, chains) = build_tree(container, files, &symbol_counts, scope.is_some());
+        for (file, chain) in chains {
+            placements.insert(
+                file,
+                Placement {
+                    container: Some(container.clone()),
+                    chain,
+                },
+            );
+        }
+        trees.insert(container.clone(), model);
+    }
+    for file in &direct_files {
+        placements.insert(
+            file.file.clone(),
+            Placement {
+                container: None,
+                chain: Vec::new(),
+            },
+        );
+    }
+
+    let mut root_adjacency: OrderedMap<String, OrderedSet<String>> = files_by_container
+        .keys()
+        .map(|container| (format!("group:{container}"), OrderedSet::new()))
+        .chain(
+            direct_files
+                .iter()
+                .map(|file| (file.id.clone(), OrderedSet::new())),
+        )
+        .collect();
+    for link in &links {
+        let (Some(src), Some(dst)) = (
+            placements.get(&link.src_file),
+            placements.get(&link.dst_file),
+        ) else {
+            continue;
+        };
+        let src_root = root_endpoint(&link.src_file, src);
+        let dst_root = root_endpoint(&link.dst_file, dst);
+        if src_root != dst_root {
+            root_adjacency.entry(src_root).or_default().insert(dst_root);
+        }
+    }
+    let mut connected: OrderedSet<String> = root_adjacency
         .iter()
         .filter(|(_, targets)| !targets.is_empty())
-        .map(|(group, _)| group.clone())
+        .map(|(root, _)| root.clone())
         .collect();
-    for targets in group_adjacency.values() {
+    for targets in root_adjacency.values() {
         connected.extend(targets.iter().cloned());
     }
 
-    let mut expanded: Vec<String> = options
-        .expanded_containers
-        .iter()
-        .filter(|group| files_by_group.contains_key(*group) && connected.contains(*group))
-        .cloned()
-        .collect();
+    // 只保留真实存在（且位于联网容器内）的容器路径，回传值即"被访问到的容器"。
+    let mut expanded: Vec<String> = Vec::new();
+    for raw in &options.expanded_containers {
+        let Some(path) = normalize_scope(Some(raw)) else {
+            continue;
+        };
+        let legal = trees.iter().any(|(container, model)| {
+            connected.contains(&format!("group:{container}"))
+                && (path == *container || model.dirs.contains_key(&path))
+        });
+        if legal {
+            expanded.push(path);
+        }
+    }
     expanded.sort();
     expanded.dedup();
     let expanded_set: OrderedSet<String> = expanded.iter().cloned().collect();
-    let expanded_topology: OrderedMap<String, Topology> = expanded
-        .iter()
-        .map(|group| {
-            let mut adjacency: OrderedMap<String, OrderedSet<String>> = files_by_group
-                .get(group)
-                .into_iter()
-                .flatten()
-                .map(|file| (file.id.clone(), OrderedSet::new()))
-                .collect();
-            for link in links.iter().filter(|link| {
-                group_of(&link.src_file) == *group && group_of(&link.dst_file) == *group
-            }) {
-                if is_pure_module_declaration(link) {
-                    continue;
-                }
-                adjacency
-                    .entry(format!("file:{}", link.src_file))
-                    .or_default()
-                    .insert(format!("file:{}", link.dst_file));
-            }
-            (group.clone(), Topology::build(&adjacency))
-        })
-        .collect();
 
-    let mut projected: OrderedMap<(String, String), EdgeAccumulator> = OrderedMap::new();
-    for link in links {
-        let (src, dst) = display_pair(
-            &link.src_file,
-            &link.dst_file,
-            &expanded_set,
-            options.expand_cross_edges,
-        );
-        if src == dst {
+    let mut nodes: Vec<ArchNode> = Vec::new();
+    let mut isolated_groups: Vec<ArchNode> = Vec::new();
+    for (container, files) in &files_by_container {
+        let Some(model) = trees.get(container) else {
+            continue;
+        };
+        let root = format!("group:{container}");
+        let mut node = container_node(container, files, &symbol_counts, model);
+        if !connected.contains(&root) {
+            node.expanded = false;
+            isolated_groups.push(node);
             continue;
         }
-        projected.entry((src, dst)).or_default().add(link.evidence);
+        node.expanded = expanded_set.contains(container);
+        let is_expanded = node.expanded;
+        nodes.push(node);
+        if is_expanded {
+            emit_children(
+                &mut nodes,
+                container,
+                &root,
+                model,
+                files,
+                &expanded_set,
+                &symbol_counts,
+            );
+        }
+    }
+    for file in &direct_files {
+        nodes.push(file_node(file, None, &symbol_counts));
     }
 
-    let mut edges = Vec::new();
-    for ((src, dst), mut accumulator) in projected {
-        let src_file = src.strip_prefix("file:");
-        let dst_file = dst.strip_prefix("file:");
-        let src_group = src
-            .strip_prefix("group:")
-            .map(str::to_string)
-            .or_else(|| src_file.map(group_of))
-            .unwrap_or_default();
-        let dst_group = dst
-            .strip_prefix("group:")
-            .map(str::to_string)
-            .or_else(|| dst_file.map(group_of))
-            .unwrap_or_default();
-        let internal_topology = (src_group == dst_group)
-            .then(|| expanded_topology.get(&src_group))
-            .flatten();
-        let (cycle, redundant) = if let (Some(topology), Some(src_file), Some(dst_file)) =
-            (internal_topology, src_file, dst_file)
-        {
+    let mut topology_adjacency: OrderedMap<String, OrderedSet<String>> = nodes
+        .iter()
+        .chain(isolated_groups.iter())
+        .map(|node| (node.id.clone(), OrderedSet::new()))
+        .collect();
+    let mut projected: OrderedMap<(String, String), EdgeAccumulator> = OrderedMap::new();
+    for link in &links {
+        let (Some(src), Some(dst)) = (
+            placements.get(&link.src_file),
+            placements.get(&link.dst_file),
+        ) else {
+            continue;
+        };
+        let src_root = root_endpoint(&link.src_file, src);
+        let dst_root = root_endpoint(&link.dst_file, dst);
+        let file_level = src_root == dst_root
+            || options.expand_cross_edges
+            || (container_expanded(src, &expanded_set) && container_expanded(dst, &expanded_set));
+        let (src_endpoint, dst_endpoint) = if file_level {
             (
-                topology.is_feedback_cycle(&src, &dst),
-                topology.is_transitive_redundant(
-                    &format!("file:{src_file}"),
-                    &format!("file:{dst_file}"),
-                ),
+                visible_endpoint(&link.src_file, src, &expanded_set),
+                visible_endpoint(&link.dst_file, dst, &expanded_set),
             )
         } else {
-            (
-                group_topology.is_feedback_cycle(&src_group, &dst_group),
-                group_topology.is_transitive_redundant(&src_group, &dst_group),
-            )
+            (src_root, dst_root)
         };
+        if src_endpoint == dst_endpoint {
+            continue;
+        }
+        // 纯 `mod x;` 声明不参与拓扑，否则 Rust 模块树会自己成环。
+        if !is_pure_module_declaration(link) {
+            topology_adjacency
+                .entry(src_endpoint.clone())
+                .or_default()
+                .insert(dst_endpoint.clone());
+        }
+        projected
+            .entry((src_endpoint, dst_endpoint))
+            .or_default()
+            .add(link.evidence.clone());
+    }
+
+    let topology = Topology::build(&topology_adjacency);
+    let mut edges = Vec::new();
+    for ((src, dst), mut accumulator) in projected {
+        let cycle = topology.is_feedback_cycle(&src, &dst);
+        let redundant = topology.is_transitive_redundant(&src, &dst);
         if options.reduce && redundant {
             continue;
         }
@@ -276,36 +421,11 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
         });
     }
 
-    let mut nodes = Vec::new();
-    let mut isolated_groups = Vec::new();
-    for (group, files) in &files_by_group {
-        let mut node = group_node(group, files, &symbol_counts, &group_topology);
-        let is_expanded = expanded_set.contains(group) && connected.contains(group);
-        node.expanded = is_expanded;
-        if !connected.contains(group) {
-            isolated_groups.push(node);
-            continue;
-        }
-        nodes.push(node);
-        if is_expanded {
-            append_expanded_nodes(
-                &mut nodes,
-                group,
-                files,
-                &symbol_counts,
-                expanded_topology.get(group),
-                &group_topology,
-            );
-        }
+    for node in nodes.iter_mut().chain(isolated_groups.iter_mut()) {
+        node.scc_id = topology.component(&node.id);
+        node.topo_layer = topology.layer(&node.id);
+        node.has_cycle = topology.has_cycle(&node.id);
     }
-    nodes.sort_by(|left, right| {
-        left.topo_layer
-            .cmp(&right.topo_layer)
-            .then_with(|| left.kind.cmp(&right.kind))
-            .then_with(|| left.path.cmp(&right.path))
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    isolated_groups.sort_by(|left, right| left.path.cmp(&right.path));
 
     let mut indegree: OrderedMap<&str, usize> = OrderedMap::new();
     let mut outdegree: OrderedMap<&str, usize> = OrderedMap::new();
@@ -318,11 +438,334 @@ pub fn architecture_view(graph: &Graph, options: &ArchOptions) -> ArchitectureVi
         node.out_degree = outdegree.get(node.id.as_str()).copied().unwrap_or(0);
     }
 
+    nodes.sort_by(|left, right| {
+        left.topo_layer
+            .cmp(&right.topo_layer)
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    isolated_groups.sort_by(|left, right| left.path.cmp(&right.path));
+
     ArchitectureView {
         nodes,
         edges,
         isolated_groups,
         expanded_containers: expanded,
+        scope,
+    }
+}
+
+/// 构建一个容器的目录模型与文件目录链。
+fn build_tree(
+    container: &str,
+    files: &[Node],
+    symbol_counts: &OrderedMap<String, usize>,
+    scoped: bool,
+) -> (TreeModel, OrderedMap<String, Vec<String>>) {
+    let mut model = TreeModel::default();
+    let mut chains: OrderedMap<String, Vec<String>> = OrderedMap::new();
+    for file in files {
+        let relative = if scoped {
+            relative_in_group(container, &file.file)
+        } else {
+            projected_relative(container, &file.file)
+        };
+        let parts: Vec<&str> = relative
+            .rsplit_once('/')
+            .map(|(directory, _)| {
+                directory
+                    .split('/')
+                    .filter(|part| !part.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut current = if container == "(root)" {
+            String::new()
+        } else {
+            container.to_string()
+        };
+        let mut chain: Vec<String> = Vec::with_capacity(parts.len());
+        for part in parts {
+            current = if current.is_empty() {
+                part.to_string()
+            } else {
+                format!("{current}/{part}")
+            };
+            chain.push(current.clone());
+        }
+        accumulate_dirs(&mut model, container, file, &chain, symbol_counts);
+        chains.insert(file.file.clone(), chain);
+    }
+    (model, chains)
+}
+
+/// 累计目录统计与直接子项关系。
+fn accumulate_dirs(
+    model: &mut TreeModel,
+    container: &str,
+    file: &Node,
+    chain: &[String],
+    symbol_counts: &OrderedMap<String, usize>,
+) {
+    let symbols = symbol_counts.get(&file.file).copied().unwrap_or(0);
+    let loc = u64::from(file.end_line);
+    let mut parent = container.to_string();
+    for (index, path) in chain.iter().enumerate() {
+        let entry = model.dirs.entry(path.clone()).or_insert_with(|| DirEntry {
+            parent: parent.clone(),
+            depth: index + 1,
+            ..DirEntry::default()
+        });
+        entry.file_count += 1;
+        entry.symbol_count += symbols;
+        entry.loc += loc;
+        entry.is_test |= file.is_test_heuristic();
+        if index + 1 == chain.len() {
+            entry.files.insert(file.file.clone());
+        }
+        parent = path.clone();
+    }
+    match chain.split_first() {
+        Some((first, _)) => {
+            model.root_dirs.insert(first.clone());
+            for pair in chain.windows(2) {
+                if let Some(entry) = model.dirs.get_mut(&pair[0]) {
+                    entry.child_dirs.insert(pair[1].clone());
+                }
+            }
+        }
+        None => {
+            model.root_files.insert(file.file.clone());
+        }
+    }
+}
+
+/// 产出容器一层子项：直属文件与一级子目录，只有已展开的子目录才继续下钻。
+fn emit_children(
+    nodes: &mut Vec<ArchNode>,
+    container: &str,
+    parent_id: &str,
+    model: &TreeModel,
+    files: &[Node],
+    expanded_set: &OrderedSet<String>,
+    symbol_counts: &OrderedMap<String, usize>,
+) {
+    let by_path: OrderedMap<&str, &Node> = files
+        .iter()
+        .map(|file| (file.file.as_str(), file))
+        .collect();
+    for path in &model.root_files {
+        if let Some(file) = by_path.get(path.as_str()) {
+            nodes.push(file_node(file, Some(parent_id.to_string()), symbol_counts));
+        }
+    }
+    let mut ordered: Vec<(&String, &DirEntry)> = model.dirs.iter().collect();
+    ordered.sort_by(|(left, left_dir), (right, right_dir)| {
+        left_dir
+            .depth
+            .cmp(&right_dir.depth)
+            .then_with(|| left.cmp(right))
+    });
+    let mut visible: OrderedSet<String> = OrderedSet::new();
+    for (path, entry) in ordered {
+        let parent_ready = if entry.parent == container {
+            true
+        } else {
+            visible.contains(&entry.parent) && expanded_set.contains(&entry.parent)
+        };
+        if !parent_ready {
+            continue;
+        }
+        let expanded = expanded_set.contains(path);
+        let parent = if entry.parent == container {
+            parent_id.to_string()
+        } else {
+            format!("dir:{}", entry.parent)
+        };
+        nodes.push(directory_node(path, entry, parent, expanded, model));
+        visible.insert(path.clone());
+        if expanded {
+            for file_path in &entry.files {
+                if let Some(file) = by_path.get(file_path.as_str()) {
+                    nodes.push(file_node(file, Some(format!("dir:{path}")), symbol_counts));
+                }
+            }
+        }
+    }
+}
+
+/// 容器（分组）节点。
+fn container_node(
+    container: &str,
+    files: &[Node],
+    symbol_counts: &OrderedMap<String, usize>,
+    model: &TreeModel,
+) -> ArchNode {
+    ArchNode {
+        id: format!("group:{container}"),
+        label: label_of_group(container),
+        path: container.to_string(),
+        kind: ArchNodeKind::Group,
+        parent: None,
+        expanded: false,
+        file_count: files.len(),
+        directory_count: model.dirs.len(),
+        direct_child_count: model.root_dirs.len() + model.root_files.len(),
+        symbol_count: files
+            .iter()
+            .map(|file| symbol_counts.get(&file.file).copied().unwrap_or(0))
+            .sum(),
+        loc: files.iter().map(|file| u64::from(file.end_line)).sum(),
+        scc_id: None,
+        topo_layer: 0,
+        has_cycle: false,
+        in_degree: 0,
+        out_degree: 0,
+        is_test: !files.is_empty() && files.iter().all(|file| file.is_test_heuristic()),
+        file: None,
+    }
+}
+
+/// 目录节点。
+fn directory_node(
+    path: &str,
+    entry: &DirEntry,
+    parent: String,
+    expanded: bool,
+    model: &TreeModel,
+) -> ArchNode {
+    ArchNode {
+        id: format!("dir:{path}"),
+        label: path
+            .rsplit('/')
+            .next()
+            .filter(|label| !label.is_empty())
+            .unwrap_or(path)
+            .to_string(),
+        path: path.to_string(),
+        kind: ArchNodeKind::Directory,
+        parent: Some(parent),
+        expanded,
+        file_count: entry.file_count,
+        directory_count: descendant_dir_count(model, path),
+        direct_child_count: entry.child_dirs.len() + entry.files.len(),
+        symbol_count: entry.symbol_count,
+        loc: entry.loc,
+        scc_id: None,
+        topo_layer: 0,
+        has_cycle: false,
+        in_degree: 0,
+        out_degree: 0,
+        is_test: entry.is_test,
+        file: None,
+    }
+}
+
+/// 文件节点。
+fn file_node(
+    file: &Node,
+    parent: Option<String>,
+    symbol_counts: &OrderedMap<String, usize>,
+) -> ArchNode {
+    ArchNode {
+        id: file.id.clone(),
+        label: file.label.clone(),
+        path: file.file.clone(),
+        kind: ArchNodeKind::File,
+        parent,
+        expanded: false,
+        file_count: 1,
+        directory_count: 0,
+        direct_child_count: 0,
+        symbol_count: symbol_counts.get(&file.file).copied().unwrap_or(0),
+        loc: u64::from(file.end_line),
+        scc_id: None,
+        topo_layer: 0,
+        has_cycle: false,
+        in_degree: 0,
+        out_degree: 0,
+        is_test: file.is_test_heuristic(),
+        file: Some(file.file.clone()),
+    }
+}
+
+/// 目录下的后代目录总数（不含自己）。
+fn descendant_dir_count(model: &TreeModel, path: &str) -> usize {
+    let prefix = format!("{path}/");
+    model
+        .dirs
+        .keys()
+        .filter(|candidate| candidate.starts_with(&prefix))
+        .count()
+}
+
+/// 文件的顶层根端点：分组停 `group:`，作用域直属文件保留 `file:`。
+fn root_endpoint(file: &str, placement: &Placement) -> String {
+    match &placement.container {
+        Some(container) => format!("group:{container}"),
+        None => format!("file:{file}"),
+    }
+}
+
+/// 容器是否已展开（作用域直属文件没有展开概念）。
+fn container_expanded(placement: &Placement, expanded: &OrderedSet<String>) -> bool {
+    placement
+        .container
+        .as_ref()
+        .is_some_and(|container| expanded.contains(container))
+}
+
+/// 文件到当前可见显示端点的映射：沿目录链找第一个未展开的祖先。
+fn visible_endpoint(file: &str, placement: &Placement, expanded: &OrderedSet<String>) -> String {
+    let Some(container) = &placement.container else {
+        return format!("file:{file}");
+    };
+    if !expanded.contains(container) {
+        return format!("group:{container}");
+    }
+    for directory in &placement.chain {
+        if !expanded.contains(directory) {
+            return format!("dir:{directory}");
+        }
+    }
+    format!("file:{file}")
+}
+
+/// 证据查询端点。
+#[derive(Clone, Copy)]
+enum EndpointTarget<'a> {
+    Group(&'a str),
+    Dir(&'a str),
+    File(&'a str),
+}
+
+fn parse_endpoint(endpoint: &str) -> EndpointTarget<'_> {
+    if let Some(group) = endpoint.strip_prefix("group:") {
+        EndpointTarget::Group(group)
+    } else if let Some(dir) = endpoint.strip_prefix("dir:") {
+        EndpointTarget::Dir(dir)
+    } else if let Some(file) = endpoint.strip_prefix("file:") {
+        EndpointTarget::File(file)
+    } else {
+        EndpointTarget::Group(endpoint)
+    }
+}
+
+fn matches_endpoint(file_path: &str, target: EndpointTarget<'_>) -> bool {
+    match target {
+        EndpointTarget::Group(group) => {
+            group_of(file_path) == group || file_in_scope(file_path, Some(group))
+        }
+        EndpointTarget::Dir(directory) => {
+            if file_in_scope(file_path, Some(directory)) {
+                return true;
+            }
+            let group = group_of(file_path);
+            let projected = format!("{group}/{}", projected_relative(&group, file_path));
+            file_in_scope(&projected, Some(directory))
+        }
+        EndpointTarget::File(file) => file_path == file,
     }
 }
 
@@ -333,46 +776,28 @@ pub fn contributing_links(
     dst_group: &str,
     limit: usize,
 ) -> Vec<PathEdge> {
-    contributing_filtered(graph, src_group, dst_group, None, None, limit)
+    contributing_links_for_endpoints(
+        graph,
+        &format!("group:{src_group}"),
+        &format!("group:{dst_group}"),
+        limit,
+    )
 }
 
-/// 查询两个显示端点之间的证据；文件端点不会被扩大成整个分组。
+/// 查询两个显示端点之间的证据；支持 `group:` / `dir:` / `file:` 三种前缀。
 pub fn contributing_links_for_endpoints(
     graph: &Graph,
     src: &str,
     dst: &str,
     limit: usize,
 ) -> Vec<PathEdge> {
-    let (src_group, src_file) = endpoint_filter(src);
-    let (dst_group, dst_file) = endpoint_filter(dst);
-    contributing_filtered(graph, &src_group, &dst_group, src_file, dst_file, limit)
-}
-
-fn endpoint_filter(endpoint: &str) -> (String, Option<&str>) {
-    if let Some(group) = endpoint.strip_prefix("group:") {
-        (group.to_string(), None)
-    } else if let Some(file) = endpoint.strip_prefix("file:") {
-        (group_of(file), Some(file))
-    } else {
-        (endpoint.to_string(), None)
-    }
-}
-
-fn contributing_filtered(
-    graph: &Graph,
-    src_group: &str,
-    dst_group: &str,
-    src_file: Option<&str>,
-    dst_file: Option<&str>,
-    limit: usize,
-) -> Vec<PathEdge> {
+    let src_target = parse_endpoint(src);
+    let dst_target = parse_endpoint(dst);
     let mut links: Vec<PathEdge> = dependency_links(graph, &FilterOptions::default())
         .into_iter()
         .filter(|link| {
-            group_of(&link.src_file) == src_group
-                && group_of(&link.dst_file) == dst_group
-                && src_file.is_none_or(|file| link.src_file == file)
-                && dst_file.is_none_or(|file| link.dst_file == file)
+            matches_endpoint(&link.src_file, src_target)
+                && matches_endpoint(&link.dst_file, dst_target)
         })
         .map(|link| link.evidence)
         .collect();
@@ -380,34 +805,6 @@ fn contributing_filtered(
     links.dedup();
     links.truncate(limit.clamp(1, 500));
     links
-}
-
-fn display_pair(
-    src_file: &str,
-    dst_file: &str,
-    expanded: &OrderedSet<String>,
-    expand_cross: bool,
-) -> (String, String) {
-    let src_group = group_of(src_file);
-    let dst_group = group_of(dst_file);
-    let src_expanded = expanded.contains(&src_group);
-    let dst_expanded = expanded.contains(&dst_group);
-    let file_level = if src_group == dst_group {
-        src_expanded
-    } else {
-        expand_cross || (src_expanded && dst_expanded)
-    };
-    let src = if file_level && src_expanded {
-        format!("file:{src_file}")
-    } else {
-        format!("group:{src_group}")
-    };
-    let dst = if file_level && dst_expanded {
-        format!("file:{dst_file}")
-    } else {
-        format!("group:{dst_group}")
-    };
-    (src, dst)
 }
 
 fn is_pure_module_declaration(link: &DependencyLink) -> bool {
@@ -443,153 +840,6 @@ fn relative_in_group<'a>(group: &str, file: &'a str) -> &'a str {
 fn projected_relative<'a>(group: &str, file: &'a str) -> &'a str {
     let relative = relative_in_group(group, file);
     relative.strip_prefix("src/").unwrap_or(relative)
-}
-
-fn directory_count(group: &str, files: &[Node]) -> usize {
-    let mut directories = OrderedSet::new();
-    for file in files {
-        let relative = projected_relative(group, &file.file);
-        let Some((parent, _)) = relative.rsplit_once('/') else {
-            continue;
-        };
-        let mut path = String::new();
-        for part in parent.split('/').filter(|part| !part.is_empty()) {
-            if !path.is_empty() {
-                path.push('/');
-            }
-            path.push_str(part);
-            directories.insert(path.clone());
-        }
-    }
-    directories.len()
-}
-
-fn group_node(
-    group: &str,
-    files: &[Node],
-    symbol_counts: &OrderedMap<String, usize>,
-    topology: &Topology,
-) -> ArchNode {
-    ArchNode {
-        id: format!("group:{group}"),
-        label: label_of_group(group),
-        path: group.to_string(),
-        kind: ArchNodeKind::Group,
-        parent: None,
-        expanded: false,
-        file_count: files.len(),
-        directory_count: directory_count(group, files),
-        symbol_count: files
-            .iter()
-            .map(|file| symbol_counts.get(&file.file).copied().unwrap_or(0))
-            .sum(),
-        loc: files.iter().map(|file| u64::from(file.end_line)).sum(),
-        scc_id: topology.component(group),
-        topo_layer: topology.layer(group),
-        has_cycle: topology.has_cycle(group),
-        in_degree: 0,
-        out_degree: 0,
-        is_test: !files.is_empty() && files.iter().all(|file| file.is_test_heuristic()),
-        file: None,
-    }
-}
-
-fn append_expanded_nodes(
-    nodes: &mut Vec<ArchNode>,
-    group: &str,
-    files: &[Node],
-    symbol_counts: &OrderedMap<String, usize>,
-    file_topology: Option<&Topology>,
-    group_topology: &Topology,
-) {
-    let group_id = format!("group:{group}");
-    let mut directories: OrderedMap<String, ArchNode> = OrderedMap::new();
-    for file in files {
-        let relative = projected_relative(group, &file.file);
-        let directory_parts: Vec<&str> = relative
-            .rsplit_once('/')
-            .map(|(directory, _)| {
-                directory
-                    .split('/')
-                    .filter(|part| !part.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut parent = group_id.clone();
-        let mut current_path = if group == "(root)" {
-            String::new()
-        } else {
-            group.to_string()
-        };
-        let mut ancestors = Vec::new();
-        for part in directory_parts {
-            current_path = if current_path.is_empty() {
-                part.to_string()
-            } else {
-                format!("{current_path}/{part}")
-            };
-            let id = format!("dir:{current_path}");
-            ancestors.push(current_path.clone());
-            directories
-                .entry(current_path.clone())
-                .or_insert_with(|| ArchNode {
-                    id: id.clone(),
-                    label: part.to_string(),
-                    path: current_path.clone(),
-                    kind: ArchNodeKind::Directory,
-                    parent: Some(parent.clone()),
-                    expanded: true,
-                    file_count: 0,
-                    directory_count: 0,
-                    symbol_count: 0,
-                    loc: 0,
-                    scc_id: None,
-                    topo_layer: group_topology.layer(group),
-                    has_cycle: false,
-                    in_degree: 0,
-                    out_degree: 0,
-                    is_test: false,
-                    file: None,
-                });
-            parent = id;
-        }
-        let symbols = symbol_counts.get(&file.file).copied().unwrap_or(0);
-        let loc = u64::from(file.end_line);
-        for ancestor in ancestors {
-            if let Some(directory) = directories.get_mut(&ancestor) {
-                directory.file_count += 1;
-                directory.symbol_count += symbols;
-                directory.loc += loc;
-                directory.is_test |= file.is_test_heuristic();
-            }
-        }
-        let topology = file_topology.unwrap_or(group_topology);
-        let topology_id = if file_topology.is_some() {
-            file.id.as_str()
-        } else {
-            group
-        };
-        nodes.push(ArchNode {
-            id: file.id.clone(),
-            label: file.label.clone(),
-            path: file.file.clone(),
-            kind: ArchNodeKind::File,
-            parent: Some(parent),
-            expanded: false,
-            file_count: 1,
-            directory_count: 0,
-            symbol_count: symbols,
-            loc,
-            scc_id: topology.component(topology_id),
-            topo_layer: topology.layer(topology_id),
-            has_cycle: topology.has_cycle(topology_id),
-            in_degree: 0,
-            out_degree: 0,
-            is_test: file.is_test_heuristic(),
-            file: Some(file.file.clone()),
-        });
-    }
-    nodes.extend(directories.into_values());
 }
 
 pub(crate) fn symbol_counts(graph: &Graph, filters: &FilterOptions) -> OrderedMap<String, usize> {

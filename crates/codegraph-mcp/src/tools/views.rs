@@ -105,6 +105,7 @@ pub(super) fn architecture(service: &GraphService, args: &Value) -> Result<Value
             expanded_containers,
             reduce,
             expand_cross_edges: false,
+            scope: None,
         },
     );
     let truncated = view.nodes.len() > limit || view.edges.len() > limit;

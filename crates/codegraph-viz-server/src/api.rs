@@ -225,6 +225,7 @@ impl Bridge {
                         expanded_containers,
                         reduce: query.flag("reduce"),
                         expand_cross_edges: query.flag("expand_cross"),
+                        scope: None,
                     },
                 );
                 Ok(ApiResponse::json(200, view))

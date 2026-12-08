@@ -960,3 +960,222 @@ fn dsm_truncation_keeps_most_coupled_items_and_reports_total() {
             .all(|cell| cell.row < 2 && cell.column < 2)
     );
 }
+
+/// 逐级展开夹具：`src` 下三个子目录（各含一个多层嵌套文件）+ 一个直属入口文件。
+fn drill_fixture() -> Graph {
+    let mut graph = Graph::new();
+    for path in [
+        "src/a/one.rs",
+        "src/a/nested/two.rs",
+        "src/b/one.rs",
+        "src/b/nested/two.rs",
+        "src/c/one.rs",
+        "src/c/nested/two.rs",
+        "src/root_entry.rs",
+        "deploy/run.sh",
+    ] {
+        add_file(&mut graph, path, 12);
+    }
+    let a_one = add_symbol(&mut graph, "src/a/one.rs", "a_one", NodeKind::Function, 2);
+    let a_two = add_symbol(
+        &mut graph,
+        "src/a/nested/two.rs",
+        "a_two",
+        NodeKind::Function,
+        2,
+    );
+    let b_one = add_symbol(&mut graph, "src/b/one.rs", "b_one", NodeKind::Function, 2);
+    let root = add_symbol(
+        &mut graph,
+        "src/root_entry.rs",
+        "main",
+        NodeKind::Function,
+        2,
+    );
+    let deploy = add_symbol(&mut graph, "deploy/run.sh", "run", NodeKind::Function, 1);
+    add_edge(
+        &mut graph,
+        &a_one,
+        &b_one,
+        Relation::Calls,
+        "src/a/one.rs",
+        3,
+    );
+    add_edge(
+        &mut graph,
+        &a_two,
+        &b_one,
+        Relation::Calls,
+        "src/a/nested/two.rs",
+        3,
+    );
+    add_edge(
+        &mut graph,
+        &root,
+        &deploy,
+        Relation::Calls,
+        "src/root_entry.rs",
+        3,
+    );
+    graph
+}
+
+#[test]
+fn arch_expands_one_level_and_drills_progressively() {
+    let graph = drill_fixture();
+    let collapsed = architecture_view(&graph, &ArchOptions::default());
+    let group = collapsed
+        .nodes
+        .iter()
+        .find(|node| node.id == "group:src")
+        .expect("src 分组");
+    assert_eq!(group.direct_child_count, 4, "3 个直接子目录 + 1 个直属文件");
+    assert_eq!(group.file_count, 7);
+    assert!(!group.expanded);
+
+    let first = architecture_view(
+        &graph,
+        &ArchOptions {
+            expanded_containers: vec!["src".into()],
+            ..ArchOptions::default()
+        },
+    );
+    assert_eq!(first.expanded_containers, vec!["src".to_string()]);
+    let ids: Vec<&str> = first.nodes.iter().map(|node| node.id.as_str()).collect();
+    for expected in [
+        "group:src",
+        "dir:src/a",
+        "dir:src/b",
+        "dir:src/c",
+        "file:src/root_entry.rs",
+        "group:deploy",
+    ] {
+        assert!(ids.contains(&expected), "缺少 {expected}: {ids:?}");
+    }
+    assert!(!ids.contains(&"file:src/a/one.rs"), "折叠目录不吐深层文件");
+    assert!(!ids.contains(&"file:src/a/nested/two.rs"));
+    let dir_a = first
+        .nodes
+        .iter()
+        .find(|node| node.id == "dir:src/a")
+        .expect("dir:src/a");
+    assert_eq!(dir_a.parent.as_deref(), Some("group:src"));
+    assert!(!dir_a.expanded);
+    assert_eq!(dir_a.direct_child_count, 2, "one.rs + nested/");
+    assert_eq!(dir_a.file_count, 2);
+    assert_eq!(dir_a.directory_count, 1);
+    let entry = first
+        .nodes
+        .iter()
+        .find(|node| node.id == "file:src/root_entry.rs")
+        .expect("直属文件");
+    assert_eq!(entry.parent.as_deref(), Some("group:src"));
+    assert_eq!(entry.direct_child_count, 0);
+
+    let second = architecture_view(
+        &graph,
+        &ArchOptions {
+            expanded_containers: vec!["src".into(), "src/a".into()],
+            ..ArchOptions::default()
+        },
+    );
+    let ids: Vec<&str> = second.nodes.iter().map(|node| node.id.as_str()).collect();
+    assert!(ids.contains(&"file:src/a/one.rs"));
+    assert!(
+        !ids.contains(&"file:src/a/nested/two.rs"),
+        "nested 仍未展开"
+    );
+    assert!(
+        second
+            .nodes
+            .iter()
+            .find(|node| node.id == "dir:src/a")
+            .is_some_and(|node| node.expanded)
+    );
+    assert!(
+        !second
+            .nodes
+            .iter()
+            .find(|node| node.id == "dir:src/b")
+            .is_some_and(|node| node.expanded)
+    );
+    assert!(
+        second
+            .edges
+            .iter()
+            .any(|edge| edge.src == "file:src/a/one.rs" && edge.dst == "dir:src/b"),
+        "a 展开后跨目录边收敛到未展开的 dir:src/b: {:?}",
+        second.edges
+    );
+    let evidence = contributing_links_for_endpoints(&graph, "dir:src/a", "dir:src/b", 50);
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence.iter().all(|edge| {
+        edge.file
+            .as_deref()
+            .is_some_and(|file| file.starts_with("src/a/"))
+    }));
+    assert!(
+        contributing_links_for_endpoints(&graph, "dir:src/a", "dir:src/c", 50).is_empty(),
+        "dir 端点不能跨目录串味"
+    );
+}
+
+#[test]
+fn arch_scope_focuses_into_subdirectory_as_root() {
+    let graph = drill_fixture();
+    let scoped = architecture_view(
+        &graph,
+        &ArchOptions {
+            scope: Some(" src/ ".into()),
+            ..ArchOptions::default()
+        },
+    );
+    assert_eq!(scoped.scope.as_deref(), Some("src"));
+    let mut groups: Vec<&str> = scoped
+        .nodes
+        .iter()
+        .filter(|node| node.kind == ArchNodeKind::Group)
+        .map(|node| node.id.as_str())
+        .collect();
+    groups.sort_unstable();
+    assert_eq!(groups, vec!["group:src/a", "group:src/b"]);
+    let isolated: Vec<&str> = scoped
+        .isolated_groups
+        .iter()
+        .map(|node| node.path.as_str())
+        .collect();
+    assert_eq!(isolated, vec!["src/c"]);
+    let entry = scoped
+        .nodes
+        .iter()
+        .find(|node| node.id == "file:src/root_entry.rs")
+        .expect("作用域直属文件仍是顶层节点");
+    assert!(entry.parent.is_none());
+    assert!(
+        scoped
+            .nodes
+            .iter()
+            .chain(scoped.isolated_groups.iter())
+            .all(|node| !node.path.starts_with("deploy")),
+        "作用域外目录不得出现"
+    );
+    assert_eq!(scoped.edges.len(), 1);
+    assert_eq!(scoped.edges[0].src, "group:src/a");
+    assert_eq!(scoped.edges[0].dst, "group:src/b");
+    // 反斜杠写法同样归一化为同一作用域。
+    let windows = architecture_view(
+        &graph,
+        &ArchOptions {
+            scope: Some(r"src\a".into()),
+            ..ArchOptions::default()
+        },
+    );
+    assert_eq!(windows.scope.as_deref(), Some("src/a"));
+    assert!(
+        windows.nodes.is_empty()
+            || windows
+                .nodes
+                .iter()
+                .all(|node| node.path.starts_with("src/a"))
+    );
+}
