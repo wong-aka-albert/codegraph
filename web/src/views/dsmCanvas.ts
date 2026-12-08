@@ -407,6 +407,23 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
     ctx.fillRect(Math.round(rect.x), Math.round(rect.y), Math.max(1, geometry.cell - 1), Math.max(1, geometry.cell - 1));
   }
 
+  // SCC 循环块：按块的**真实**起止画框（外层已 clip 到单元格区）。
+  // 不能先把起止夹到窗口内——那样块只露出一角时会画出多余的闭合边，看着像多了一个环。
+  for (const block of input.cycleBlocks) {
+    if (block.end <= window.rows.start || block.start >= window.rows.end) continue;
+    if (block.end <= window.columns.start || block.start >= window.columns.end) continue;
+    const rect = dsmCellRect(block.start, block.start, scroll, geometry);
+    const span = (block.end - block.start) * geometry.cell;
+    ctx.strokeStyle = palette.cycleText;
+    ctx.lineWidth = geometry.cell < 8 ? 1 : 1.5;
+    ctx.strokeRect(
+      Math.round(rect.x) + 0.5,
+      Math.round(rect.y) + 0.5,
+      Math.max(2, span - 1),
+      Math.max(2, span - 1),
+    );
+  }
+
   // 当前聚焦的环：先在块范围铺一层极淡的底色，再画粗一档的强调边框。
   if (input.focusBlock) {
     const focus = input.focusBlock;
@@ -424,23 +441,6 @@ export function drawDsm(input: DsmDrawInput): DsmDrawStats {
       Math.round(rect.y) + 1,
       Math.max(3, span - 2),
       Math.max(3, span - 2),
-    );
-  }
-
-  // SCC 循环块：按块的**真实**起止画框（外层已 clip 到单元格区）。
-  // 不能先把起止夹到窗口内——那样块只露出一角时会画出多余的闭合边，看着像多了一个环。
-  for (const block of input.cycleBlocks) {
-    if (block.end <= window.rows.start || block.start >= window.rows.end) continue;
-    if (block.end <= window.columns.start || block.start >= window.columns.end) continue;
-    const rect = dsmCellRect(block.start, block.start, scroll, geometry);
-    const span = (block.end - block.start) * geometry.cell;
-    ctx.strokeStyle = palette.cycleText;
-    ctx.lineWidth = geometry.cell < 8 ? 1 : 1.5;
-    ctx.strokeRect(
-      Math.round(rect.x) + 0.5,
-      Math.round(rect.y) + 0.5,
-      Math.max(2, span - 1),
-      Math.max(2, span - 1),
     );
   }
 

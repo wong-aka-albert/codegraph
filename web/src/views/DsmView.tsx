@@ -465,6 +465,16 @@ export function DsmView({ client, theme, recipe, onRecipe, audit, impact, onEdge
     if (canvasRef.current) canvasRef.current.style.cursor = "";
   }, []);
 
+  // 环块列表本身一变（换筛选/隐藏测试/关系过滤），上次聚焦的下标就没有意义了：
+  // 不重置会出现 (3/1) 这种越界计数，高亮也会指向不存在的块。
+  const cycleSignature = useMemo(
+    () => (data?.cycle_blocks ?? []).map((block) => `${block.start}-${block.end}`).join(","),
+    [data],
+  );
+  useEffect(() => {
+    setFocusCycle(null);
+  }, [cycleSignature]);
+
   const jumpNextCycle = useCallback(() => {
     const blocks = data?.cycle_blocks ?? [];
     if (blocks.length === 0) return;

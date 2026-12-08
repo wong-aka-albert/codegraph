@@ -135,6 +135,12 @@ struct CellAccumulator {
     seen: HashSet<PathEdge>,
     count: usize,
     samples: Vec<PathEdge>,
+    /// 这一格是否存在参与拓扑(非纯模块声明)的边。
+    ///
+    /// 纯 `mod x;` 边留在矩阵里是为了能看见它,但它不参与 SCC:依赖方可能因此排在
+    /// 被依赖方之后,格子落到 row < column。若拿它去判"上三角违例",就会给一条
+    /// 模块声明画红色告警 —— 那是假警报,不是设计问题。
+    has_topology_edge: bool,
 }
 
 /// 一行/一列的分桶累计,`file_to_item` 与它是唯一真值来源。
@@ -224,13 +230,17 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
         if src == dst || !selected_items.contains(src) || !selected_items.contains(dst) {
             continue;
         }
-        if !is_pure_module_declaration(&link) {
+        let pure_declaration = is_pure_module_declaration(&link);
+        if !pure_declaration {
             adjacency
                 .entry(src.clone())
                 .or_default()
                 .insert(dst.clone());
         }
         let accumulator = cells.entry((src.clone(), dst.clone())).or_default();
+        if !pure_declaration {
+            accumulator.has_topology_edge = true;
+        }
         if accumulator.seen.insert(link.evidence.clone()) {
             accumulator.count += 1;
             accumulator.samples.push(link.evidence);
@@ -289,7 +299,8 @@ pub fn dsm_view(graph: &Graph, options: &DsmOptions) -> DsmView {
                 column,
                 count: accumulator.count,
                 is_cycle: topology.is_feedback_cycle(&src, &dst),
-                in_upper_triangle: row < column,
+                // 纯模块声明边不参与拓扑,它的行列先后没有语义,不能算违例。
+                in_upper_triangle: row < column && accumulator.has_topology_edge,
                 sample_callsites: accumulator.samples,
             })
         })

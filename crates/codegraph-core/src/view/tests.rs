@@ -1622,3 +1622,152 @@ fn dsm_ignores_pure_module_declaration_edges_when_detecting_cycles() {
     let total: usize = view.cells.iter().map(|cell| cell.count).sum();
     assert_eq!(total, 2, "两条边都该在矩阵里");
 }
+
+/// 模块树判定要覆盖 Rust 2018+ 的 `<stem>.rs → <stem>/<child>.rs` 与根目录入口文件。
+#[test]
+fn arch_module_declaration_covers_rust_2018_and_root_entries() {
+    use crate::query::PathEdge;
+    use crate::view::arch::{DependencyLink, is_pure_module_declaration};
+
+    fn link(src: &str, dst: &str) -> DependencyLink {
+        DependencyLink {
+            src_file: src.to_string(),
+            dst_file: dst.to_string(),
+            evidence: PathEdge {
+                src: format!("{src}::a"),
+                dst: format!("{dst}::b"),
+                relation: Relation::Imports,
+                confidence: Confidence::Extracted,
+                file: Some(src.to_string()),
+                line: 1,
+            },
+        }
+    }
+    fn calls(src: &str, dst: &str) -> DependencyLink {
+        let mut value = link(src, dst);
+        value.evidence.relation = Relation::Calls;
+        value
+    }
+
+    // Rust 2018+：src/tools.rs 里的 `mod views;` → src/tools/views.rs
+    assert!(is_pure_module_declaration(&link(
+        "crates/a/src/tools.rs",
+        "crates/a/src/tools/views.rs"
+    )));
+    assert!(is_pure_module_declaration(&link(
+        "crates/a/src/tools.rs",
+        "crates/a/src/tools/query/mod.rs"
+    )));
+    // 目录入口仍是同目录
+    assert!(is_pure_module_declaration(&link(
+        "crates/a/src/view/mod.rs",
+        "crates/a/src/view/arch.rs"
+    )));
+    // 根目录入口文件（路径里没有 `/`）
+    assert!(is_pure_module_declaration(&link("lib.rs", "store.rs")));
+    assert!(is_pure_module_declaration(&link("main.rs", "cli/mod.rs")));
+
+    // 更深一层、跨目录、非 Imports 都不算声明
+    assert!(!is_pure_module_declaration(&link(
+        "crates/a/src/tools.rs",
+        "crates/a/src/other/views.rs"
+    )));
+    assert!(!is_pure_module_declaration(&link(
+        "crates/a/src/tools.rs",
+        "crates/a/src/tools/deep/views.rs"
+    )));
+    assert!(!is_pure_module_declaration(&calls(
+        "crates/a/src/tools.rs",
+        "crates/a/src/tools/views.rs"
+    )));
+    assert!(!is_pure_module_declaration(&link("not-rust.txt", "x.rs")));
+}
+
+/// 真实调用不能被"模块声明"顶掉：父文件里既有 `mod x;` 又有对子模块的调用，
+/// 这仍然是拓扑边，双向依赖必须照旧被判成环。
+#[test]
+fn dsm_keeps_cycle_when_module_parent_really_uses_child() {
+    let mut graph = Graph::new();
+    for path in ["src/a/mod.rs", "src/a/child.rs"] {
+        add_file(&mut graph, path, 10);
+    }
+    let run = add_symbol(&mut graph, "src/a/mod.rs", "run", NodeKind::Function, 2);
+    let child = add_symbol(&mut graph, "src/a/child.rs", "child", NodeKind::Function, 2);
+    // 子 → 父：调用
+    add_edge(
+        &mut graph,
+        &child,
+        &run,
+        Relation::Calls,
+        "src/a/child.rs",
+        3,
+    );
+    // 父 → 子：既有 `mod child;`，也有真实调用（后者不是纯声明）
+    add_edge(
+        &mut graph,
+        &run,
+        &child,
+        Relation::Imports,
+        "src/a/mod.rs",
+        1,
+    );
+    add_edge(&mut graph, &run, &child, Relation::Calls, "src/a/mod.rs", 5);
+
+    let view = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::File,
+            ..DsmOptions::default()
+        },
+    );
+    assert_eq!(view.cycle_blocks.len(), 1, "真实调用必须保住这个环");
+    assert!(view.items.iter().all(|item| item.is_cycle));
+}
+
+/// 纯模块声明边留在矩阵里，但不能被当成"上三角违例"报红。
+#[test]
+fn dsm_pure_declaration_edges_are_not_flagged_as_upper_triangle() {
+    let mut graph = Graph::new();
+    for path in ["src/a/mod.rs", "src/a/child.rs"] {
+        add_file(&mut graph, path, 10);
+    }
+    let run = add_symbol(&mut graph, "src/a/mod.rs", "run", NodeKind::Function, 2);
+    let child = add_symbol(&mut graph, "src/a/child.rs", "child", NodeKind::Function, 2);
+    add_edge(
+        &mut graph,
+        &child,
+        &run,
+        Relation::Calls,
+        "src/a/child.rs",
+        3,
+    );
+    add_edge(
+        &mut graph,
+        &run,
+        &child,
+        Relation::Imports,
+        "src/a/mod.rs",
+        1,
+    );
+
+    let view = dsm_view(
+        &graph,
+        &DsmOptions {
+            granularity: DsmGranularity::File,
+            ..DsmOptions::default()
+        },
+    );
+    let declared = view
+        .cells
+        .iter()
+        .find(|cell| {
+            view.items[cell.row].path == "src/a/mod.rs"
+                && view.items[cell.column].path == "src/a/child.rs"
+        })
+        .expect("模块声明格");
+    assert_eq!(declared.count, 1, "声明边仍要在矩阵里可见");
+    assert!(
+        !declared.in_upper_triangle,
+        "纯模块声明不参与拓扑，行列先后没有语义，不能报上三角违例"
+    );
+}

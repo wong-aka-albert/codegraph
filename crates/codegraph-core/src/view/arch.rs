@@ -855,32 +855,69 @@ pub fn contributing_links_for_endpoints(
     links
 }
 
-/// 纯模块声明边：`mod.rs`/`lib.rs`/`main.rs` 声明它的直接子模块或子文件。
+/// 纯模块声明边：父模块声明它的直接子模块或子文件（`mod x;`）。
 ///
 /// 这种边只是把文件「挂进」模块树，不是设计上的依赖方向。它不进拓扑（否则每个目录
 /// 都会因为 `mod x;` + `use crate::x` 连成一个假环），只在画布上按显示边处理。
+///
+/// 覆盖三种模块树形态：
+/// - 目录入口 `mod.rs` / `lib.rs` / `main.rs` → 子项解析到**同目录**；
+/// - Rust 2018+ 同级入口 `<stem>.rs` → 子项解析到 `<stem>/`（本仓 `src/tools.rs` → `src/tools/views.rs`）；
+/// - 仓库根目录下的入口文件（路径里没有 `/`）→ 子项解析到根目录。
+///
+/// 只对 `Imports` 生效：父文件里真实使用子文件（`Calls`/`References`/`HasField`…）时
+/// 仍然算拓扑边，真环不会被漏掉。
 pub(crate) fn is_pure_module_declaration(link: &DependencyLink) -> bool {
     if link.evidence.relation != Relation::Imports {
         return false;
     }
-    let Some((parent_dir, entry)) = link.src_file.rsplit_once('/') else {
+    let Some((dir, entry)) = split_dir_entry(&link.src_file) else {
         return false;
     };
-    if !matches!(entry, "mod.rs" | "lib.rs" | "main.rs") {
+    let prefix = match entry {
+        "mod.rs" | "lib.rs" | "main.rs" => dir.to_string(),
+        _ => match entry.strip_suffix(".rs") {
+            Some(stem) if !stem.is_empty() => {
+                if dir.is_empty() {
+                    stem.to_string()
+                } else {
+                    format!("{dir}/{stem}")
+                }
+            }
+            _ => return false,
+        },
+    };
+    let relative = if prefix.is_empty() {
+        link.dst_file.as_str()
+    } else {
+        let Some(rest) = link.dst_file.strip_prefix(&prefix) else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix('/') else {
+            return false;
+        };
+        rest
+    };
+    if relative.is_empty() {
         return false;
     }
-    let Some(relative) = link
-        .dst_file
-        .strip_prefix(parent_dir)
-        .and_then(|rest| rest.strip_prefix('/'))
-    else {
-        return false;
-    };
     let direct_file = !relative.contains('/') && relative.ends_with(".rs");
     let direct_module = relative
         .strip_suffix("/mod.rs")
         .is_some_and(|child| !child.is_empty() && !child.contains('/'));
     direct_file || direct_module
+}
+
+/// `a/b/c.rs` → (`a/b`, `c.rs`)；根目录文件 → (``, `c.rs`)。
+fn split_dir_entry(path: &str) -> Option<(&str, &str)> {
+    if path.is_empty() {
+        return None;
+    }
+    match path.rsplit_once('/') {
+        Some((dir, entry)) if !entry.is_empty() => Some((dir, entry)),
+        Some(_) => None,
+        None => Some(("", path)),
+    }
 }
 
 /// 文件相对于所属容器的逻辑路径(不含容器前缀)。
