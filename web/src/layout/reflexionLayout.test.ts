@@ -1,14 +1,30 @@
 import { describe, expect, it } from "vitest";
 import type { ClusterView, ReflexionView } from "../api/types";
 import {
+  CLUSTER_FILE_ROWS,
+  CLUSTER_FILE_ROW_HEIGHT,
   CLUSTER_NODE_SIZE,
   MODULE_NODE_SIZE,
+  UNMAPPED_FILE_ROWS,
+  UNMAPPED_FILE_ROW_HEIGHT,
   UNMAPPED_NODE_SIZE,
+  clusterNodeSize,
+  unmappedNodeSize,
   clusterLayoutGraph,
   clusterLinks,
   reflexionLayoutGraph,
   reflexionLinks,
 } from "./reflexionLayout";
+
+/** `cluster.files` 里的一项（只用到 file/weight，其余字段给足）。 */
+function fileRef(index: number) {
+  return {
+    file: `crates/a/src/orders/f${index}.rs`,
+    group: "crates/a",
+    weight: 1,
+    loc: 10,
+  };
+}
 
 const clusterView: ClusterView = {
   clusters: [
@@ -174,9 +190,33 @@ describe("视图 10 布局输入", () => {
     expect(graph.children?.[0]).toMatchObject({
       id: "cluster:0",
       width: CLUSTER_NODE_SIZE.width,
-      height: CLUSTER_NODE_SIZE.height,
+      height: clusterNodeSize(clusterView.clusters[0]!).height,
     });
     expect(graph.edges).toHaveLength(1);
+  });
+
+  it("聚类卡片高度跟着文件行数走，最后一行不会被裁掉", () => {
+    const empty = clusterNodeSize({ files: [] });
+    const one = clusterNodeSize({ files: [fileRef(0)] });
+    const full = clusterNodeSize({ files: [0, 1, 2, 3].map(fileRef) });
+    const overflow = clusterNodeSize({ files: [0, 1, 2, 3, 4, 5].map(fileRef) });
+    expect(empty.height).toBe(CLUSTER_NODE_SIZE.height);
+    expect(one.height).toBe(CLUSTER_NODE_SIZE.height + CLUSTER_FILE_ROW_HEIGHT);
+    expect(full.height).toBe(
+      CLUSTER_NODE_SIZE.height + CLUSTER_FILE_ROWS * CLUSTER_FILE_ROW_HEIGHT,
+    );
+    // 最多按 4 行算，超出部分 core 已经截断，不再继续长高。
+    expect(overflow.height).toBe(full.height);
+    expect(full.height).toBeGreaterThan(156);
+  });
+
+  it("未归档卡片同样按行数给高度", () => {
+    expect(unmappedNodeSize(0).height).toBe(UNMAPPED_NODE_SIZE.height);
+    expect(unmappedNodeSize(3).height).toBe(
+      UNMAPPED_NODE_SIZE.height + UNMAPPED_FILE_ROWS * UNMAPPED_FILE_ROW_HEIGHT,
+    );
+    expect(unmappedNodeSize(9).height).toBe(unmappedNodeSize(3).height);
+    expect(unmappedNodeSize(3).height).toBeGreaterThan(96);
   });
 
   it("反射边区分一致/违规，缺失规则画灰虚线且不伪造证据", () => {

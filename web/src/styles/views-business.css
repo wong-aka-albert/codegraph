@@ -281,6 +281,17 @@
   color: var(--text-primary); overflow: hidden;
 }
 .reflexion-card.selected { border-color: var(--accent); }
+/*
+ * 卡片是「布局给的高度 + overflow:hidden」:头部各行一律不可压缩。
+ * 少了这条,高度算少几像素时内聚条与路径会先被挤成 0 高(看起来像列表少一行),
+ * 而不是干脆裁掉最后一行——两种都难查。
+ */
+.reflexion-card > .card-kicker,
+.reflexion-card > .symbol-title,
+.reflexion-card > .reflexion-metrics,
+.reflexion-card > .cohesion-bar,
+.reflexion-card > .card-path,
+.reflexion-card > .reflexion-files { flex: none; }
 .cluster-card { border-left-color: var(--sem-fn); }
 .module-card { border-left-color: var(--sem-trait); }
 .module-card.has-violation { border-left-color: var(--sem-risk); }

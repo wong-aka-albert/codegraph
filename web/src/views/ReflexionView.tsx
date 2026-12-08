@@ -42,12 +42,14 @@ import { useInteractiveGraph, layoutSignature } from "../hooks/useInteractiveGra
 import { useData } from "../hooks/useData";
 import { LayoutFitController } from "./dataModelFit";
 import {
+  CLUSTER_FILE_ROWS,
   REFLEXION_LAYOUT_OPTIONS,
-  UNMAPPED_NODE_SIZE,
+  UNMAPPED_FILE_ROWS,
   clusterLayoutGraph,
   clusterLinks,
   reflexionLayoutGraph,
   reflexionLinks,
+  unmappedNodeSize,
   type ReflexionLink,
 } from "../layout/reflexionLayout";
 import { useElkLayout } from "../layout/useElkLayout";
@@ -117,7 +119,7 @@ function ClusterCard({ data, selected }: NodeProps<ClusterCardNode>) {
         {shortPath(cluster.dominant_group, 34)} · {Math.round(cluster.dominant_ratio * 100)}%
       </div>
       <ul className="reflexion-files">
-        {cluster.files.slice(0, 4).map((file) => (
+        {cluster.files.slice(0, CLUSTER_FILE_ROWS).map((file) => (
           <li key={file.file}>
             <button
               type="button"
@@ -163,7 +165,7 @@ function UnmappedCard({ data }: NodeProps<UnmappedCardNode>) {
       <strong>未归档文件</strong>
       <div className="card-path">不在任何 [[modules]] 的 include 范围内</div>
       <ul className="reflexion-files">
-        {data.files.slice(0, 3).map((file) => (
+        {data.files.slice(0, UNMAPPED_FILE_ROWS).map((file) => (
           <li key={file}>
             <button
               type="button"
@@ -360,8 +362,8 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
           id: UNMAPPED_NODE_ID,
           type: "unmappedCard",
           position: { x: unmappedPosition.x, y: unmappedPosition.y },
-          width: UNMAPPED_NODE_SIZE.width,
-          height: UNMAPPED_NODE_SIZE.height,
+          width: unmappedNodeSize(projection.unmapped_files.length).width,
+          height: unmappedNodeSize(projection.unmapped_files.length).height,
           data: {
             count: projection.summary.unmapped_files,
             files: projection.unmapped_files.map((file) => file.file),
