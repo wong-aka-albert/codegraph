@@ -74,6 +74,7 @@ import {
   reflexionEdgeTitle,
   reflexionModuleVerdict,
 } from "./reflexionShared";
+import { SPACE_PAN_CLASS, useSpacePan } from "./canvasViewport";
 
 type ClusterCardNode = Node<
   {
@@ -278,6 +279,7 @@ interface Props {
 }
 
 export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusinessEmpty }: Props) {
+  const spacePan = useSpacePan();
   const mode = recipe.reflexionMode;
   const clusterQueryParams = useMemo(() => clusterParams(recipe), [recipe]);
   const reflectQueryParams = useMemo(() => reflexionParams(recipe), [recipe]);
@@ -447,6 +449,7 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
 
   const flow = (
     <ReactFlow
+      className={spacePan ? SPACE_PAN_CLASS : undefined}
       nodes={interaction.nodes}
       edges={interaction.edges}
       nodeTypes={nodeTypes}
@@ -455,7 +458,7 @@ export function ReflexionView({ client, recipe, onRecipe, onNode, onEdge, onBusi
       elevateNodesOnSelect={false}
       minZoom={0.08}
       maxZoom={1.8}
-      nodesDraggable
+      nodesDraggable={!spacePan}
       nodesConnectable={false}
       onPaneClick={() => interaction.clearSelection()}
       onNodeClick={(_, node) => {

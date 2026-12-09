@@ -21,6 +21,7 @@ import { kindIcon, semanticCategory, shortPath, visibilityOf, type InspectorNode
 import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
 import { ORTHOGONAL_ROUTING_OPTIONS } from "../layout/routes";
 import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
+import { SPACE_PAN_CLASS, useSpacePan } from "./canvasViewport";
 
 interface Props {
   client: DataClient;
@@ -93,6 +94,7 @@ export function inspectorFromContext(node: import("../api/types").ContextNode): 
 }
 
 export function ButterflyView({ client, recipe, audit, impact, canBack, onBack, onRecipe, onNode, onEdge }: Props) {
+  const spacePan = useSpacePan();
   const [pinned, setPinned] = useState(false);
   const [lod, setLod] = useState<"macro" | "mid" | "micro">("mid");
   const params = useMemo(() => butterflyParams(recipe), [recipe]);
@@ -251,6 +253,7 @@ export function ButterflyView({ client, recipe, audit, impact, canBack, onBack, 
         {data.truncated && <span className="warning">预算截断</span>}
       </div>
       <ReactFlow
+        className={spacePan ? SPACE_PAN_CLASS : undefined}
         nodes={interaction.nodes}
         edges={interaction.edges}
         nodeTypes={nodeTypes}
@@ -264,7 +267,7 @@ export function ButterflyView({ client, recipe, audit, impact, canBack, onBack, 
         fitViewOptions={{ padding: 0.1, minZoom: 0.15, maxZoom: 1 }}
         minZoom={0.15}
         maxZoom={1.8}
-        nodesDraggable
+        nodesDraggable={!spacePan}
         nodesConnectable={false}
         onPaneClick={interaction.clearSelection}
         onNodeClick={(_, node) => {

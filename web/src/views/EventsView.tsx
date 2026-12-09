@@ -62,6 +62,7 @@ import {
   inspectorFromParty,
   pathEdgeFromEventEdge,
 } from "./eventsShared";
+import { SPACE_PAN_CLASS, useSpacePan } from "./canvasViewport";
 
 type ContainerData = {
   container: EventContainer;
@@ -172,6 +173,7 @@ export function EventsView({
   onImpact,
   onBusinessEmpty,
 }: Props) {
+  const spacePan = useSpacePan();
   const params = useMemo(() => eventsParams(recipe), [recipe]);
   // 稳定序列化做请求身份:Audit/Blast 等无关 recipe 字段变化不重发查询。
   const key = JSON.stringify(params);
@@ -345,6 +347,7 @@ export function EventsView({
           <div className="view-message error">ELK 布局失败：{layout.error}</div>
         ) : (
           <ReactFlow
+            className={spacePan ? SPACE_PAN_CLASS : undefined}
             nodes={interaction.nodes}
             edges={interaction.edges}
             nodeTypes={nodeTypes}
@@ -353,7 +356,7 @@ export function EventsView({
             elevateNodesOnSelect={false}
             minZoom={0.04}
             maxZoom={1.8}
-            nodesDraggable
+            nodesDraggable={!spacePan}
             nodesConnectable={false}
             onPaneClick={() => {
               interaction.clearSelection();

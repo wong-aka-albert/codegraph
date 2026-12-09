@@ -76,6 +76,7 @@ import {
 import { ContractsToolbar } from "./ContractsToolbar";
 import { BudgetConfirm } from "./BudgetConfirm";
 import { budgetGate } from "./budgetShared";
+import { SPACE_PAN_CLASS, useSpacePan } from "./canvasViewport";
 
 type ContainerNode = Node<
   { container: ContractContainer; side: ContractPartyNode["side"] } & Record<string, unknown>,
@@ -268,6 +269,7 @@ export function ContractsView({
   onImpact,
   onBusinessEmpty,
 }: Props) {
+  const spacePan = useSpacePan();
   const params = useMemo(() => contractParams(recipe), [recipe]);
   // 用稳定序列化做请求身份：Audit/Blast 等无关 recipe 字段变化不重发契约查询，
   // 也不会在每次渲染时清掉刚选中的 Handler。
@@ -472,6 +474,7 @@ export function ContractsView({
           <div className="view-message error">ELK 布局失败：{layout.error}</div>
         ) : (
           <ReactFlow
+            className={spacePan ? SPACE_PAN_CLASS : undefined}
             nodes={interaction.nodes}
             edges={interaction.edges}
             nodeTypes={nodeTypes}
@@ -480,7 +483,7 @@ export function ContractsView({
             elevateNodesOnSelect={false}
             minZoom={0.04}
             maxZoom={1.8}
-            nodesDraggable
+            nodesDraggable={!spacePan}
             nodesConnectable={false}
             onPaneClick={() => {
               interaction.clearSelection();

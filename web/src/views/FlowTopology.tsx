@@ -8,6 +8,7 @@ import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
 import { aggregateFlowSteps, BUSINESS_LAYOUT_OPTIONS, flowLayoutGraph, type FlowTopologyEdge } from "../layout/businessGraph";
 import { useElkLayout } from "../layout/useElkLayout";
 import { flowStepLink, inspectorFromFlow } from "./flowShared";
+import { SPACE_PAN_CLASS, useSpacePan } from "./canvasViewport";
 
 type LaneNode = Node<{ lane: FlowLane } & Record<string, unknown>, "flowLane">;
 type SymbolNode = Node<{ flow: FlowNode } & Record<string, unknown>, "flowSymbol">;
@@ -48,6 +49,7 @@ interface Props {
 }
 
 export function FlowTopology({ data, onNode, onEdge }: Props) {
+  const spacePan = useSpacePan();
   const graph = useMemo(() => flowLayoutGraph(data), [data]);
   const layout = useElkLayout(graph, BUSINESS_LAYOUT_OPTIONS);
   const baseNodes = useMemo<GraphNode[]>(() => {
@@ -110,6 +112,7 @@ export function FlowTopology({ data, onNode, onEdge }: Props) {
     <div className="flow-view">
       <div className="view-status"><span>{baseNodes.length} 节点（含泳道）</span><span>{baseEdges.length} 聚合调用边</span><button className="layout-reset" disabled={!interaction.canReset} onClick={interaction.resetLayout}>重置布局</button></div>
       <ReactFlow
+        className={spacePan ? SPACE_PAN_CLASS : undefined}
         nodes={interaction.nodes}
         edges={interaction.edges}
         nodeTypes={nodeTypes}
@@ -120,7 +123,7 @@ export function FlowTopology({ data, onNode, onEdge }: Props) {
         fitViewOptions={{ padding: 0.12, minZoom: 0.12, maxZoom: 1 }}
         minZoom={0.1}
         maxZoom={1.8}
-        nodesDraggable
+        nodesDraggable={!spacePan}
         nodesConnectable={false}
         onPaneClick={interaction.clearSelection}
         onNodeClick={(_, node) => {

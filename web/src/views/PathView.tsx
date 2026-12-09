@@ -10,6 +10,7 @@ import { kindIcon, semanticCategory, shortPath, type InspectorNode } from "../co
 import { ElkOrthogonalEdge, type RoutedEdgeData } from "../components/ElkOrthogonalEdge";
 import { ORTHOGONAL_ROUTING_OPTIONS } from "../layout/routes";
 import { useInteractiveGraph } from "../hooks/useInteractiveGraph";
+import { SPACE_PAN_CLASS, useSpacePan } from "./canvasViewport";
 
 interface Props {
   client: DataClient;
@@ -125,6 +126,7 @@ type PathFlowEdge = Edge<RoutedEdgeData>;
 const ALL_PATH_RELATIONS: Relation[] = ["calls", "references", "imports", "implements", "inherits"];
 
 export function PathView({ client, recipe, audit, impact, onRecipe, onNode, onEdge }: Props) {
+  const spacePan = useSpacePan();
   const [from, setFrom] = useState(recipe.from ?? "");
   const [to, setTo] = useState(recipe.to ?? "");
   const [selectedPath, setSelectedPath] = useState(0);
@@ -285,6 +287,7 @@ export function PathView({ client, recipe, audit, impact, onRecipe, onNode, onEd
           <div className="path-canvas-wrap">
             {layout.loading ? <div className="view-message"><span className="spinner" />正在布局路径…</div> : layout.error ? <div className="view-message error">{layout.error}</div> : (
               <ReactFlow
+                className={spacePan ? SPACE_PAN_CLASS : undefined}
                 nodes={interaction.nodes}
                 edges={interaction.edges}
                 nodeTypes={nodeTypes}
@@ -295,7 +298,7 @@ export function PathView({ client, recipe, audit, impact, onRecipe, onNode, onEd
                 fitViewOptions={{ padding: 0.14, minZoom: 0.15, maxZoom: 1 }}
                 minZoom={0.1}
                 maxZoom={1.8}
-                nodesDraggable
+                nodesDraggable={!spacePan}
                 nodesConnectable={false}
                 onPaneClick={interaction.clearSelection}
                 onNodeClick={(_, node) => {

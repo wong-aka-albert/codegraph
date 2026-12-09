@@ -22,6 +22,7 @@ import { kindIcon, nodeKindLabel, semanticCategory, shortPath, type InspectorNod
 import { CanvasLegend } from "../components/CanvasLegend";
 import { ARCH_LEGEND_ITEMS } from "../components/legendItems";
 import { ArchBreadcrumb, ArchGuardrailBanner, type PendingExpansion } from "./archChrome";
+import { SPACE_PAN_CLASS, useSpacePan } from "./canvasViewport";
 
 type LodLevel = "macro" | "mid" | "micro";
 
@@ -166,6 +167,7 @@ export function ArchView({
   onOpenInDsm,
   onEdge,
 }: Props) {
+  const spacePan = useSpacePan();
   const [direction, setDirection] = useState<"DOWN" | "RIGHT">("DOWN");
   const [lod, setLod] = useState<LodLevel>("mid");
   const [viewWidth, setViewWidth] = useState(960);
@@ -307,6 +309,7 @@ export function ArchView({
         />
       )}
       <ReactFlow
+        className={spacePan ? SPACE_PAN_CLASS : undefined}
         nodes={interaction.nodes}
         edges={interaction.edges}
         nodeTypes={nodeTypes}
@@ -323,7 +326,7 @@ export function ArchView({
         fitViewOptions={{ padding: 0.12, minZoom: 0.15, maxZoom: 1 }}
         minZoom={0.15}
         maxZoom={1.8}
-        nodesDraggable
+        nodesDraggable={!spacePan}
         nodesConnectable={false}
         elementsSelectable
         onPaneClick={interaction.clearSelection}

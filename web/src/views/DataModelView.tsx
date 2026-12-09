@@ -79,6 +79,7 @@ import { LayoutFitController, DATA_MODEL_FIT_OPTIONS, dataModelFitIdentity } fro
 import { DataModelToolbar, DATA_DEFAULTS } from "./DataModelToolbar";
 import { BudgetConfirm } from "./BudgetConfirm";
 import { budgetGate } from "./budgetShared";
+import { SPACE_PAN_CLASS, useSpacePan } from "./canvasViewport";
 
 type ContainerNode = Node<{ container: DataContainer } & Record<string, unknown>, "dataContainer">;
 type TableColumnNode = Node<
@@ -309,6 +310,7 @@ export function DataModelView({
   onView,
   onBusinessEmpty,
 }: Props) {
+  const spacePan = useSpacePan();
   const params = useMemo(() => dataModelParams(recipe), [recipe]);
   // 稳定序列化做请求身份：与数据模型无关的 recipe 字段变化不重发请求。
   const paramsKey = useMemo(() => JSON.stringify(params), [params]);
@@ -568,6 +570,7 @@ export function DataModelView({
           <div className="view-message error">ELK 布局失败：{layout.error}</div>
         ) : (
           <ReactFlow
+            className={spacePan ? SPACE_PAN_CLASS : undefined}
             nodes={interaction.nodes}
             edges={interaction.edges}
             nodeTypes={nodeTypes}
@@ -579,7 +582,7 @@ export function DataModelView({
             fitViewOptions={DATA_MODEL_FIT_OPTIONS}
             minZoom={0.04}
             maxZoom={1.8}
-            nodesDraggable
+            nodesDraggable={!spacePan}
             nodesConnectable={false}
             onPaneClick={() => {
               interaction.clearSelection();

@@ -12,6 +12,10 @@
 .legend-swatch.dashed { height: 0; border-top: 2px dashed currentColor; }
 .legend-swatch.cycle, .legend-swatch.diamond, .legend-swatch.hollow, .legend-swatch.text { border: 0; }
 .react-flow { background: var(--bg-canvas); }
+/* 空格平移（Figma 手型工具）：此刻节点不可拖动，指针统一给抓取手型。 */
+.react-flow.space-pan .react-flow__pane,
+.react-flow.space-pan .react-flow__node { cursor: grab; }
+.react-flow.space-pan .react-flow__pane.dragging { cursor: grabbing; }
 .react-flow__node { font-family: inherit; transition: opacity .15s ease, filter .15s ease; }
 .react-flow__handle { opacity: 0; pointer-events: none; }
 .react-flow__controls { box-shadow: none; border: 1px solid var(--border-subtle); border-radius: 6px; overflow: hidden; }

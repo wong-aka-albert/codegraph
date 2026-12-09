@@ -25,6 +25,7 @@ import type { ViewRecipe } from "../state/recipe";
 import { BudgetConfirm } from "./BudgetConfirm";
 import { budgetGate, budgetStatusOf, warnMessage, type BudgetAssessment } from "./budgetShared";
 import { HARD_NODE_BUDGET } from "./expansion";
+import { SPACE_PAN_CLASS, useSpacePan } from "./canvasViewport";
 
 /** 活跃节点软护栏：超软护栏给「仍然渲染」确认，硬护栏复用 [`HARD_NODE_BUDGET`]（架构画布同款）。 */
 export const DOMAIN_NODE_BUDGET = 250;
@@ -149,6 +150,7 @@ interface Props {
 }
 
 export function DomainView({ client, recipe, onNode, onEdge }: Props) {
+  const spacePan = useSpacePan();
   const params = useMemo(() => domainParams(recipe), [recipe]);
   const query = useData(() => client.domain(params), [client, params]);
   const data = query.data;
@@ -268,6 +270,7 @@ export function DomainView({ client, recipe, onNode, onEdge }: Props) {
           <div className="view-message error">ELK 布局失败：{layout.error}</div>
         ) : (
           <ReactFlow
+            className={spacePan ? SPACE_PAN_CLASS : undefined}
             nodes={interaction.nodes}
             edges={interaction.edges}
             nodeTypes={nodeTypes}
@@ -276,7 +279,7 @@ export function DomainView({ client, recipe, onNode, onEdge }: Props) {
             elevateNodesOnSelect={false}
             minZoom={0.08}
             maxZoom={1.8}
-            nodesDraggable
+            nodesDraggable={!spacePan}
             nodesConnectable={false}
             onPaneClick={interaction.clearSelection}
             onNodeClick={(_, node) => {
