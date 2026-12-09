@@ -7,12 +7,13 @@ import type {
   Relation,
 } from "../api/types";
 import { defaultRecipe } from "../state/recipe";
+import { HARD_NODE_BUDGET } from "./expansion";
 import {
   DATA_MODEL_EDGE_BUDGET,
   DATA_MODEL_NODE_BUDGET,
   DATA_SOURCES,
   dataActiveNodeCount,
-  dataBudgetError,
+  dataBudgetAssessment,
   dataContainerKey,
   dataEdgeLabel,
   dataEdgeLinks,
@@ -391,19 +392,33 @@ describe("空态口径", () => {
 });
 
 describe("预算护栏", () => {
-  it("节点/边超预算时给出明确原因，正常规模返回 null", () => {
-    const tables = Array.from({ length: DATA_MODEL_NODE_BUDGET + 1 }, (_, index) => table({
+  it("软护栏以上给 warn（可仍然渲染），硬护栏以上才拒绝布局，正常规模放行", () => {
+    const softOver = Array.from({ length: DATA_MODEL_NODE_BUDGET + 1 }, (_, index) => table({
       id: `table:t${index}`,
       label: `t${index}`,
     }));
-    expect(dataBudgetError(view({ tables }))).toContain(`超过 ${DATA_MODEL_NODE_BUDGET} 护栏`);
+    const warned = dataBudgetAssessment(view({ tables: softOver }));
+    expect(warned.status).toBe("warn");
+    expect(warned.message).toContain(`建议上限 ${DATA_MODEL_NODE_BUDGET}`);
+    expect(warned.message).toContain("仍以当前规模渲染");
 
+    const hardOver = Array.from({ length: HARD_NODE_BUDGET + 1 }, (_, index) => table({
+      id: `table:t${index}`,
+      label: `t${index}`,
+    }));
+    const blocked = dataBudgetAssessment(view({ tables: hardOver }));
+    expect(blocked.status).toBe("block");
+    expect(blocked.message).toContain(`硬护栏 ${HARD_NODE_BUDGET}`);
+
+    // 边只有软护栏：core 侧已在 MAX_DATA_EDGES(=4,000) 封顶，这里超 2,000 只提示不拦停。
     const edges = Array.from({ length: DATA_MODEL_EDGE_BUDGET + 1 }, (_, index) => edge({
       src: `crates/x::f${index}`,
     }));
-    expect(dataBudgetError(view({ edges }))).toContain(`超过 ${DATA_MODEL_EDGE_BUDGET} 护栏`);
+    const edgeWarn = dataBudgetAssessment(view({ edges }));
+    expect(edgeWarn.status).toBe("warn");
+    expect(edgeWarn.message).toContain("表关系边");
 
-    expect(dataBudgetError(view())).toBeNull();
+    expect(dataBudgetAssessment(view()).status).toBe("allow");
     // ERD 只有表节点；所有权还要算表列容器、参与方与模块容器。
     expect(dataActiveNodeCount(view({ mode: "erd", tables: [table()], parties: [writer] }))).toBe(1);
     expect(dataActiveNodeCount(view({

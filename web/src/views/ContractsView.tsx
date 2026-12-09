@@ -60,7 +60,7 @@ import {
 } from "./contractsFocus";
 import {
   contractActiveNodeCount,
-  contractBudgetError,
+  contractBudgetAssessment,
   contractContainerKey,
   contractEdgeTitle,
   contractEndpointTitle,
@@ -73,6 +73,7 @@ import {
   pathEdgeFromContractEdge,
 } from "./contractsShared";
 import { ContractsToolbar } from "./ContractsToolbar";
+import { BudgetConfirm } from "./BudgetConfirm";
 
 type ContainerNode = Node<
   { container: ContractContainer; side: ContractPartyNode["side"] } & Record<string, unknown>,
@@ -296,16 +297,24 @@ export function ContractsView({
     onBusinessEmpty(noContracts);
   }, [noContracts, onBusinessEmpty]);
 
-  const budgetError = data ? contractBudgetError(data) : null;
+  const assessment = useMemo(() => (data ? contractBudgetAssessment(data) : null), [data]);
+  // 软护栏默认不出图，点「仍然渲染」后在本组筛选参数内记住选择；换口径后重新评估。
+  const [budgetForced, setBudgetForced] = useState(false);
+  useEffect(() => {
+    setBudgetForced(false);
+  }, [paramsKey]);
+  const budgetBlocked = assessment?.status === "block";
+  const budgetConfirm = assessment?.status === "warn" && !budgetForced;
+  const budgetHolds = Boolean(budgetBlocked || budgetConfirm);
   const graph = useMemo(
-    () => (data && !budgetError && data.endpoints.length > 0 ? contractsLayoutGraph(data) : null),
-    [data, budgetError],
+    () => (data && !budgetHolds && data.endpoints.length > 0 ? contractsLayoutGraph(data) : null),
+    [data, budgetHolds],
   );
   const layout = useElkLayout(graph, CONTRACTS_LAYOUT_OPTIONS);
   const links = useMemo(() => (data ? contractEdgeLinks(data) : []), [data]);
 
   const baseNodes = useMemo<GraphNode[]>(() => {
-    if (!data || budgetError) return [];
+    if (!data || budgetHolds) return [];
     const result: GraphNode[] = [];
     const appendContainers = (
       groups: ContractContainer[],
@@ -381,10 +390,10 @@ export function ContractsView({
       });
     }
     return result;
-  }, [budgetError, data, layout.positions, onImpact]);
+  }, [budgetHolds, data, layout.positions, onImpact]);
 
   const baseEdges = useMemo<ContractFlowEdge[]>(() => {
-    if (!data || budgetError) return [];
+    if (!data || budgetHolds) return [];
     return links.map((link) => {
       const route = layout.edges[link.id];
       return {
@@ -396,7 +405,7 @@ export function ContractsView({
         style: contractEdgeStyle(link.edge),
       };
     });
-  }, [budgetError, data, layout.edges, links]);
+  }, [budgetHolds, data, layout.edges, links]);
 
   const interaction = useInteractiveGraph(baseNodes, baseEdges);
   // 初始焦点只在布局/筛选身份变化时重算：Audit/Blast 叠加、悬停、选中与拖拽都不改视口。
@@ -448,8 +457,10 @@ export function ContractsView({
         </div>
       )}
       <div className="contracts-canvas">
-        {budgetError ? (
-          <div className="view-message error">{budgetError}</div>
+        {budgetBlocked ? (
+          <div className="view-message error">{assessment?.message}</div>
+        ) : budgetConfirm ? (
+          <BudgetConfirm message={assessment?.message ?? ""} onForce={() => setBudgetForced(true)} />
         ) : data.endpoints.length === 0 ? (
           <div className="view-message">
             {hasContractFilters(recipe)

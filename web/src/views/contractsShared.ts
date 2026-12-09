@@ -7,7 +7,7 @@
  * - [`contractPartyKey`]/[`contractContainerKey`] —React Flow/ELK 节点命名空间（左右两侧同名容器不冲突）;
  * - [`handlersForEndpoint`]/[`callersForEndpoint`]/[`isFlowEntryHandler`] —真实边反推参与方与 Flow 联动资格;
  * - [`inspectorFromEndpoint`]/[`inspectorFromParty`]/[`pathEdgeFromContractEdge`] —Inspector 与边证据映射;
- * - [`contractActiveNodeCount`]/[`contractBudgetError`] —活跃节点/边的预算护栏。
+ * - [`contractActiveNodeCount`]/[`contractBudgetAssessment`] —活跃节点/边的柔性预算评估。
  *
  * 这些函数不依赖 React 或 ELK，便于直接用单测锁定口径。
  */
@@ -22,6 +22,8 @@ import type {
   PathEdge,
 } from "../api/types";
 import type { InspectorNode } from "../components/ui";
+import { combineBudget, budgetStatusOf, type BudgetAssessment } from "./budgetShared";
+import { HARD_NODE_BUDGET } from "./expansion";
 
 export const CONTRACT_PROTOCOLS: readonly ContractProtocol[] = ["http", "rpc", "mcp"];
 export const CONTRACT_HEALTH: readonly ContractHealth[] = [
@@ -31,13 +33,14 @@ export const CONTRACT_HEALTH: readonly ContractHealth[] = [
 ];
 
 /**
- * 活跃节点护栏:容器 + 端点 + 参与方。
+ * 活跃节点软护栏:容器 + 端点 + 参与方。
  *
  * 默认端点预算 100 时，最坏情况约 100 端点 + 200 参与方 + 少量容器；
  * 400 留出余量又不至于让 React Flow/ELK 进入不可交互的规模。
+ * 软护栏以上给「仍然渲染」确认（与架构画布同款），硬护栏复用 [`HARD_NODE_BUDGET`]（1,200）。
  */
 export const CONTRACTS_NODE_BUDGET = 400;
-/** 活跃边护栏:core 本身最多 4000 条，这里在布局前再收一道。 */
+/** 活跃边软护栏:core 本身最多 4,000 条（MAX_CONTRACT_EDGES），这里在布局前再收一道；边只提示不拦停。 */
 export const CONTRACTS_EDGE_BUDGET = 2_000;
 
 export type ContractHealthFilter = "all" | "connected" | "drift";
@@ -227,18 +230,33 @@ export function contractActiveNodeCount(
     + view.server_groups.length;
 }
 
-/** 预算护栏:返回明确的拒绝原因，`null` 表示可以进入布局。 */
-export function contractBudgetError(
+/** 柔性预算评估：软护栏以上给 warn（可「仍然渲染」），硬护栏（架构画布同款 1,200 节点）以上才 block。 */
+export function contractBudgetAssessment(
   view: Pick<ContractsView, "endpoints" | "parties" | "client_groups" | "server_groups" | "edges">,
-): string | null {
+): BudgetAssessment {
   const nodes = contractActiveNodeCount(view);
-  if (nodes > CONTRACTS_NODE_BUDGET) {
-    return `活跃节点 ${nodes} 超过 ${CONTRACTS_NODE_BUDGET} 护栏；请缩小 scope、协议或健康态范围。`;
-  }
-  if (view.edges.length > CONTRACTS_EDGE_BUDGET) {
-    return `契约边 ${view.edges.length} 超过 ${CONTRACTS_EDGE_BUDGET} 护栏；请缩小 scope、协议或健康态范围。`;
-  }
-  return null;
+  const nodeStatus = budgetStatusOf(nodes, CONTRACTS_NODE_BUDGET, HARD_NODE_BUDGET);
+  const node: BudgetAssessment = nodeStatus === "allow" ? { status: "allow", message: null }
+    : nodeStatus === "block"
+    ? {
+      status: "block",
+      message: `活跃节点 ${nodes} 超过硬护栏 ${HARD_NODE_BUDGET}；`
+        + "请缩小 scope、协议或健康态范围，这里不渲染这张图。",
+    }
+    : {
+      status: "warn",
+      message: `节点较多：活跃节点 ${nodes}（建议上限 ${CONTRACTS_NODE_BUDGET}）；`
+        + "可仍以当前规模渲染，或缩小 scope、协议或健康态范围。",
+    };
+  // 边没有硬护栏：core 侧已在 MAX_CONTRACT_EDGES(=4,000) 封顶，2,000 只做柔性提示。
+  const edge: BudgetAssessment = view.edges.length > CONTRACTS_EDGE_BUDGET
+    ? {
+      status: "warn",
+      message: `契约边 ${view.edges.length}（建议上限 ${CONTRACTS_EDGE_BUDGET}）；`
+        + "可仍以当前规模渲染，或缩小 scope、协议或健康态范围。",
+    }
+    : { status: "allow", message: null };
+  return combineBudget(node, edge);
 }
 
 /** 是否设置了任何契约筛选（用于区分「无契约」与「筛掉了」两种空态）。 */

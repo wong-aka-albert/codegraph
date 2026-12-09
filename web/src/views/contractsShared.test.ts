@@ -5,12 +5,13 @@ import type {
   ContractPartyNode,
   ContractsView,
 } from "../api/types";
+import { HARD_NODE_BUDGET } from "./expansion";
 import {
   CONTRACTS_EDGE_BUDGET,
   CONTRACTS_NODE_BUDGET,
   callersForEndpoint,
   contractActiveNodeCount,
-  contractBudgetError,
+  contractBudgetAssessment,
   contractContainerKey,
   contractEdgeTitle,
   contractEndpointTitle,
@@ -227,26 +228,34 @@ describe("契约参与者与 Handler 联动", () => {
 });
 
 describe("契约视图预算护栏", () => {
-  it("节点与边超预算时给出明确拒绝原因", () => {
+  it("软护栏以上给 warn（可仍然渲染），硬护栏以上才拒绝布局，正常规模放行", () => {
     const base = view();
     expect(contractActiveNodeCount(base)).toBe(6);
-    expect(contractBudgetError(base)).toBeNull();
+    expect(contractBudgetAssessment(base).status).toBe("allow");
 
-    const manyParties = Array.from(
-      { length: CONTRACTS_NODE_BUDGET },
+    const manyParties = (count: number): ContractPartyNode[] => Array.from(
+      { length: count },
       (_, index): ContractPartyNode => ({
         ...client,
         id: `web/src/api/client.ts::fn${index}`,
         label: `fn${index}`,
       }),
     );
-    const tooManyNodes = view({ parties: manyParties });
-    expect(contractActiveNodeCount(tooManyNodes)).toBeGreaterThan(CONTRACTS_NODE_BUDGET);
-    expect(contractBudgetError(tooManyNodes)).toContain("活跃节点");
+    const warned = contractBudgetAssessment(view({ parties: manyParties(CONTRACTS_NODE_BUDGET) }));
+    expect(warned.status).toBe("warn");
+    expect(warned.message).toContain(`建议上限 ${CONTRACTS_NODE_BUDGET}`);
+    expect(warned.message).toContain("仍以当前规模渲染");
 
+    const blocked = contractBudgetAssessment(view({ parties: manyParties(HARD_NODE_BUDGET) }));
+    expect(blocked.status).toBe("block");
+    expect(blocked.message).toContain(`硬护栏 ${HARD_NODE_BUDGET}`);
+
+    // 边只有软护栏：core 侧已在 MAX_CONTRACT_EDGES(=4,000) 封顶，这里超 2,000 只提示不拦停。
     const tooManyEdges = view({
       edges: Array.from({ length: CONTRACTS_EDGE_BUDGET + 1 }, () => callEdge),
     });
-    expect(contractBudgetError(tooManyEdges)).toContain("契约边");
+    const edgeWarn = contractBudgetAssessment(tooManyEdges);
+    expect(edgeWarn.status).toBe("warn");
+    expect(edgeWarn.message).toContain("契约边");
   });
 });

@@ -3,7 +3,7 @@
  *
  * 本文件包含:
  * - [`DATA_MODEL_NODE_BUDGET`]/[`DATA_MODEL_EDGE_BUDGET`]/[`dataActiveNodeCount`]/
- *   [`dataBudgetError`] —活跃节点与边的预算护栏;
+ *   [`dataBudgetAssessment`] —柔性预算评估（架构画布同款：软护栏确认、硬护栏拒绝）;
  * - [`DATA_SOURCES`] —诚实空态里列出的真实支持数据源;
  * - [`dataTableKey`]/[`dataPartyKey`]/[`dataContainerKey`] —ELK 与 React Flow 的稳定节点 ID;
  * - [`dataEdgeLinks`] —把真实边解析成可布局端点（所有权只认读写边 + 表间外键，ERD 只认外键）;
@@ -26,15 +26,19 @@ import type {
 } from "../api/types";
 import type { InspectorNode } from "../components/ui";
 import type { ViewRecipe } from "../state/recipe";
+import { combineBudget, budgetStatusOf, type BudgetAssessment } from "./budgetShared";
+import { HARD_NODE_BUDGET } from "./expansion";
 
 /**
- * 活跃节点护栏：容器 + 表 + 参与方。
+ * 活跃节点软护栏：容器 + 表 + 参与方。
  *
  * 默认表预算 80 时，最坏情况约 80 表 + 160 参与方 + 少量容器；
  * 400 留出余量又不至于让 React Flow/ELK 进入不可交互的规模。
+ * 软护栏以上不再直接拒绝渲染，而是给「仍然渲染」确认（与架构画布同款）；
+ * 硬护栏复用架构画布的 [`HARD_NODE_BUDGET`]（1,200），以上才拒绝布局。
  */
 export const DATA_MODEL_NODE_BUDGET = 400;
-/** 活跃边护栏：core 本身最多 4000 条，这里在布局前再收一道。 */
+/** 活跃边软护栏：core 本身最多 4,000 条（MAX_DATA_EDGES），这里在布局前再收一道；边只提示不拦停。 */
 export const DATA_MODEL_EDGE_BUDGET = 2_000;
 
 /** 本仓不扫描数据库时，诚实空态明确列出的受支持数据源（与 core 提示一致）。 */
@@ -440,16 +444,31 @@ export function dataActiveNodeCount(
   return view.tables.length + view.parties.length + view.containers.length + 1;
 }
 
-/** 预算护栏：返回明确的拒绝原因，`null` 表示可以进入布局。 */
-export function dataBudgetError(
+/** 柔性预算评估：软护栏以上给 warn（可「仍然渲染」），硬护栏（架构画布同款 1,200 节点）以上才 block。 */
+export function dataBudgetAssessment(
   view: Pick<DataModelView, "mode" | "tables" | "parties" | "containers" | "edges">,
-): string | null {
+): BudgetAssessment {
   const nodes = dataActiveNodeCount(view);
-  if (nodes > DATA_MODEL_NODE_BUDGET) {
-    return `活跃节点 ${nodes} 超过 ${DATA_MODEL_NODE_BUDGET} 护栏；请用 scope / shared_writes_only 收窄范围或降低 limit。`;
-  }
-  if (view.edges.length > DATA_MODEL_EDGE_BUDGET) {
-    return `表关系边 ${view.edges.length} 超过 ${DATA_MODEL_EDGE_BUDGET} 护栏；请用 scope / shared_writes_only 收窄范围或降低 limit。`;
-  }
-  return null;
+  const nodeStatus = budgetStatusOf(nodes, DATA_MODEL_NODE_BUDGET, HARD_NODE_BUDGET);
+  const node: BudgetAssessment = nodeStatus === "allow" ? { status: "allow", message: null }
+    : nodeStatus === "block"
+    ? {
+      status: "block",
+      message: `活跃节点 ${nodes} 超过硬护栏 ${HARD_NODE_BUDGET}；`
+        + "请用 scope / shared_writes_only 收窄范围或降低 limit，这里不渲染这张图。",
+    }
+    : {
+      status: "warn",
+      message: `节点较多：活跃节点 ${nodes}（建议上限 ${DATA_MODEL_NODE_BUDGET}）；`
+        + "可仍以当前规模渲染，或用 scope / shared_writes_only 收窄范围。",
+    };
+  // 边没有硬护栏：core 侧已在 MAX_DATA_EDGES(=4,000) 封顶，2,000 只做柔性提示。
+  const edge: BudgetAssessment = view.edges.length > DATA_MODEL_EDGE_BUDGET
+    ? {
+      status: "warn",
+      message: `表关系边 ${view.edges.length}（建议上限 ${DATA_MODEL_EDGE_BUDGET}）；`
+        + "可仍以当前规模渲染，或降低 limit / 收窄 scope。",
+    }
+    : { status: "allow", message: null };
+  return combineBudget(node, edge);
 }

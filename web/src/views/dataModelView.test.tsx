@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { DataClient, DataModelView as DataModelProjection } from "../api/types";
 import { defaultRecipe } from "../state/recipe";
 import { DataEmptyPanel, DataModelView } from "./DataModelView";
+import { BudgetConfirm } from "./BudgetConfirm";
 import { DATA_SOURCES, dataEmptyState } from "./dataModelShared";
 
 const noop = () => {};
@@ -113,5 +114,17 @@ describe("数据模型视图", () => {
     expect(html).toContain("可选表: table:orders, table:users");
     expect(html).toContain("绝不会擅自换成另一张表");
     expect(html).toContain("重置筛选");
+  });
+
+  it("柔性护栏确认条：给原因与「仍然渲染」普通按钮，不弹原生对话框", () => {
+    const html = renderToStaticMarkup(
+      <BudgetConfirm
+        message="节点较多：活跃节点 556（建议上限 400）；可仍以当前规模渲染。"
+        onForce={noop}
+      />,
+    );
+    expect(html).toContain("节点较多：活跃节点 556");
+    expect(html).toContain("仍然渲染");
+    expect(html).toContain('role="status"');
   });
 });

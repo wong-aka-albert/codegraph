@@ -58,7 +58,7 @@ import type { ViewRecipe } from "../state/recipe";
 import {
   DATA_TABLE_COLUMN_ID,
   dataActiveNodeCount,
-  dataBudgetError,
+  dataBudgetAssessment,
   dataContainerKey,
   dataEdgeLabel,
   dataEdgeLinks,
@@ -76,6 +76,7 @@ import {
 } from "./dataModelShared";
 import { LayoutFitController, DATA_MODEL_FIT_OPTIONS, dataModelFitIdentity } from "./dataModelFit";
 import { DataModelToolbar, DATA_DEFAULTS } from "./DataModelToolbar";
+import { BudgetConfirm } from "./BudgetConfirm";
 
 type ContainerNode = Node<{ container: DataContainer } & Record<string, unknown>, "dataContainer">;
 type TableColumnNode = Node<
@@ -338,10 +339,18 @@ export function DataModelView({
   useEffect(() => {
     onBusinessEmpty(noSource);
   }, [noSource, onBusinessEmpty]);
-  const budgetError = data ? dataBudgetError(data) : null;
+  const assessment = useMemo(() => (data ? dataBudgetAssessment(data) : null), [data]);
+  // 软护栏默认不出图，点「仍然渲染」后在本组筛选参数内记住选择；换口径后重新评估。
+  const [budgetForced, setBudgetForced] = useState(false);
+  useEffect(() => {
+    setBudgetForced(false);
+  }, [paramsKey]);
+  const budgetBlocked = assessment?.status === "block";
+  const budgetConfirm = assessment?.status === "warn" && !budgetForced;
+  const budgetHolds = Boolean(budgetBlocked || budgetConfirm);
   const graph = useMemo(
-    () => (data && !budgetError && data.tables.length > 0 ? dataModelLayoutGraph(data) : null),
-    [data, budgetError],
+    () => (data && !budgetHolds && data.tables.length > 0 ? dataModelLayoutGraph(data) : null),
+    [data, budgetHolds],
   );
   const layout = useElkLayout(graph, DATA_MODEL_LAYOUT_OPTIONS);
   const links = useMemo(() => (data ? dataEdgeLinks(data) : []), [data]);
@@ -360,7 +369,7 @@ export function DataModelView({
   }, [onRecipe, recipe]);
 
   const baseNodes = useMemo<GraphNode[]>(() => {
-    if (!data || budgetError) return [];
+    if (!data || budgetHolds) return [];
     const erd = data.mode === "erd";
     const result: GraphNode[] = [];
     const tableSize = erd ? DATA_TABLE_SIZE_ERD : DATA_TABLE_SIZE;
@@ -438,10 +447,10 @@ export function DataModelView({
       }
     }
     return result;
-  }, [budgetError, data, expandErd, layout.positions]);
+  }, [budgetHolds, data, expandErd, layout.positions]);
 
   const baseEdges = useMemo<DataFlowEdge[]>(() => {
-    if (!data || budgetError) return [];
+    if (!data || budgetHolds) return [];
     // 只画两端都已落位的边：父容器/表还没就位时不能引用不存在的节点。
     const placed = new Set(baseNodes.map((node) => node.id));
     return links
@@ -470,7 +479,7 @@ export function DataModelView({
           },
         };
       });
-  }, [baseNodes, budgetError, data, layout.edges, links]);
+  }, [baseNodes, budgetHolds, data, layout.edges, links]);
 
   const interaction = useInteractiveGraph(baseNodes, baseEdges);
   const selectedTable = data
@@ -548,8 +557,10 @@ export function DataModelView({
         </div>
       )}
       <div className="data-model-canvas">
-        {budgetError ? (
-          <div className="view-message error">{budgetError}</div>
+        {budgetBlocked ? (
+          <div className="view-message error">{assessment?.message}</div>
+        ) : budgetConfirm ? (
+          <BudgetConfirm message={assessment?.message ?? ""} onForce={() => setBudgetForced(true)} />
         ) : empty ? (
           <DataEmptyPanel state={empty} recipe={recipe} onRecipe={onRecipe} onView={onView} />
         ) : layout.loading ? (
