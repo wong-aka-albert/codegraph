@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { DomainModelView, FlowStep } from "../api/types";
-import { domainActiveNodeCount } from "./DomainView";
+import { DOMAIN_NODE_BUDGET, domainActiveNodeCount, domainBudgetAssessment } from "./DomainView";
+import { HARD_NODE_BUDGET } from "./expansion";
 import {
   SEQUENCE_ROW_HEIGHT,
   SEQUENCE_SELF_LOOP_HEIGHT,
@@ -65,5 +66,19 @@ describe("执行流确定性布局与源码证据", () => {
       containers: Array.from({ length: 51 }, (_, index) => ({ id: String(index) })) as DomainModelView["containers"],
     };
     expect(domainActiveNodeCount(data)).toBe(251);
+  });
+
+  it("领域预算两档：软 250 给确认、硬 1,200 才拒绝布局", () => {
+    const build = (count: number): Pick<DomainModelView, "nodes" | "containers"> => ({
+      nodes: Array.from({ length: count }, (_, index) => ({ id: String(index) })) as DomainModelView["nodes"],
+      containers: [],
+    });
+    expect(domainBudgetAssessment(build(DOMAIN_NODE_BUDGET)).status).toBe("allow");
+    const warned = domainBudgetAssessment(build(DOMAIN_NODE_BUDGET + 1));
+    expect(warned.status).toBe("warn");
+    expect(warned.message).toContain(`建议上限 ${DOMAIN_NODE_BUDGET}`);
+    const blocked = domainBudgetAssessment(build(HARD_NODE_BUDGET + 1));
+    expect(blocked.status).toBe("block");
+    expect(blocked.message).toContain(`硬护栏 ${HARD_NODE_BUDGET}`);
   });
 });

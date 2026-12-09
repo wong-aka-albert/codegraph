@@ -402,6 +402,11 @@ describe("预算护栏", () => {
     expect(warned.message).toContain(`建议上限 ${DATA_MODEL_NODE_BUDGET}`);
     expect(warned.message).toContain("仍以当前规模渲染");
 
+    // 读写合一的同一函数只算一张参与方卡：计数必须与布局/画布去重同口径。
+    const sameFunction = [party({ side: "reader" }), party({ side: "writer" })];
+    // 1 表 + 1 张合并卡 + 0 模块容器 + 1 表列容器。
+    expect(dataActiveNodeCount(view({ tables: [table()], parties: sameFunction }))).toBe(3);
+
     const hardOver = Array.from({ length: HARD_NODE_BUDGET + 1 }, (_, index) => table({
       id: `table:t${index}`,
       label: `t${index}`,
@@ -417,6 +422,13 @@ describe("预算护栏", () => {
     const edgeWarn = dataBudgetAssessment(view({ edges }));
     expect(edgeWarn.status).toBe("warn");
     expect(edgeWarn.message).toContain("表关系边");
+
+    // 节点与边同时超软护栏：两条提示都保留，收窄建议不重复。
+    const both = dataBudgetAssessment(view({ tables: softOver, edges }));
+    expect(both.status).toBe("warn");
+    expect(both.message).toContain("活跃节点");
+    expect(both.message).toContain("表关系边");
+    expect(both.message?.match(/可仍以当前规模渲染/g)).toHaveLength(1);
 
     expect(dataBudgetAssessment(view()).status).toBe("allow");
     // ERD 只有表节点；所有权还要算表列容器、参与方与模块容器。

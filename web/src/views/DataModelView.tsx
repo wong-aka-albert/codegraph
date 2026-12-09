@@ -38,6 +38,7 @@ import type {
   DataClient,
   DataContainer,
   DataModelEdge,
+  DataModelView as DataModelProjection,
   DataPartyNode,
   DataTableNode,
   PathEdge,
@@ -77,6 +78,7 @@ import {
 import { LayoutFitController, DATA_MODEL_FIT_OPTIONS, dataModelFitIdentity } from "./dataModelFit";
 import { DataModelToolbar, DATA_DEFAULTS } from "./DataModelToolbar";
 import { BudgetConfirm } from "./BudgetConfirm";
+import { budgetGate } from "./budgetShared";
 
 type ContainerNode = Node<{ container: DataContainer } & Record<string, unknown>, "dataContainer">;
 type TableColumnNode = Node<
@@ -340,14 +342,11 @@ export function DataModelView({
     onBusinessEmpty(noSource);
   }, [noSource, onBusinessEmpty]);
   const assessment = useMemo(() => (data ? dataBudgetAssessment(data) : null), [data]);
-  // 软护栏默认不出图，点「仍然渲染」后在本组筛选参数内记住选择；换口径后重新评估。
-  const [budgetForced, setBudgetForced] = useState(false);
-  useEffect(() => {
-    setBudgetForced(false);
-  }, [paramsKey]);
-  const budgetBlocked = assessment?.status === "block";
-  const budgetConfirm = assessment?.status === "warn" && !budgetForced;
-  const budgetHolds = Boolean(budgetBlocked || budgetConfirm);
+  // 确认状态绑定到具体响应：换筛选、换 client 或重新拉数后，新 data 引用当帧就回到未确认。
+  // 不用 effect 重置——它会漏掉同参数的新数据，还会在切换当帧按旧确认放行布局。
+  const [forcedData, setForcedData] = useState<DataModelProjection | null>(null);
+  const gate = budgetGate(assessment, forcedData !== null && forcedData === data);
+  const budgetHolds = gate !== "render";
   const graph = useMemo(
     () => (data && !budgetHolds && data.tables.length > 0 ? dataModelLayoutGraph(data) : null),
     [data, budgetHolds],
@@ -557,10 +556,10 @@ export function DataModelView({
         </div>
       )}
       <div className="data-model-canvas">
-        {budgetBlocked ? (
+        {gate === "block" ? (
           <div className="view-message error">{assessment?.message}</div>
-        ) : budgetConfirm ? (
-          <BudgetConfirm message={assessment?.message ?? ""} onForce={() => setBudgetForced(true)} />
+        ) : gate === "confirm" ? (
+          <BudgetConfirm message={assessment?.message ?? ""} onForce={() => setForcedData(data)} />
         ) : empty ? (
           <DataEmptyPanel state={empty} recipe={recipe} onRecipe={onRecipe} onView={onView} />
         ) : layout.loading ? (

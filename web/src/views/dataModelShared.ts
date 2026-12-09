@@ -26,7 +26,7 @@ import type {
 } from "../api/types";
 import type { InspectorNode } from "../components/ui";
 import type { ViewRecipe } from "../state/recipe";
-import { combineBudget, budgetStatusOf, type BudgetAssessment } from "./budgetShared";
+import { budgetStatusOf, warnMessage, type BudgetAssessment } from "./budgetShared";
 import { HARD_NODE_BUDGET } from "./expansion";
 
 /**
@@ -436,12 +436,18 @@ export function dataEmptyState(view: DataEmptyInput, recipe: DataFilterInput): D
   };
 }
 
-/** 活跃节点数：ERD 只有表；Ownership 还有表列容器、参与方与模块容器。 */
+/**
+ * 活跃节点数：ERD 只有表；Ownership 还有表列容器、读写参与方与模块容器。
+ *
+ * 参与方按 [`mergeDataParties`] 去重后计数：同一个函数既读又写同一张表时，
+ * core 给出两条参与方记录，布局（`ownershipLayoutGraph`）与画布都只放一张卡，
+ * 这里必须同口径，否则高估参与方数会误触发硬护栏、图例数字也高于实际。
+ */
 export function dataActiveNodeCount(
   view: Pick<DataModelView, "mode" | "tables" | "parties" | "containers">,
 ): number {
   if (view.mode === "erd") return view.tables.length;
-  return view.tables.length + view.parties.length + view.containers.length + 1;
+  return view.tables.length + mergeDataParties(view.parties).length + view.containers.length + 1;
 }
 
 /** 柔性预算评估：软护栏以上给 warn（可「仍然渲染」），硬护栏（架构画布同款 1,200 节点）以上才 block。 */
@@ -450,25 +456,24 @@ export function dataBudgetAssessment(
 ): BudgetAssessment {
   const nodes = dataActiveNodeCount(view);
   const nodeStatus = budgetStatusOf(nodes, DATA_MODEL_NODE_BUDGET, HARD_NODE_BUDGET);
-  const node: BudgetAssessment = nodeStatus === "allow" ? { status: "allow", message: null }
-    : nodeStatus === "block"
-    ? {
+  if (nodeStatus === "block") {
+    return {
       status: "block",
       message: `活跃节点 ${nodes} 超过硬护栏 ${HARD_NODE_BUDGET}；`
         + "请用 scope / shared_writes_only 收窄范围或降低 limit，这里不渲染这张图。",
-    }
-    : {
-      status: "warn",
-      message: `节点较多：活跃节点 ${nodes}（建议上限 ${DATA_MODEL_NODE_BUDGET}）；`
-        + "可仍以当前规模渲染，或用 scope / shared_writes_only 收窄范围。",
     };
-  // 边没有硬护栏：core 侧已在 MAX_DATA_EDGES(=4,000) 封顶，2,000 只做柔性提示。
-  const edge: BudgetAssessment = view.edges.length > DATA_MODEL_EDGE_BUDGET
-    ? {
-      status: "warn",
-      message: `表关系边 ${view.edges.length}（建议上限 ${DATA_MODEL_EDGE_BUDGET}）；`
-        + "可仍以当前规模渲染，或降低 limit / 收窄 scope。",
-    }
-    : { status: "allow", message: null };
-  return combineBudget(node, edge);
+  }
+  const details: string[] = [];
+  if (nodeStatus === "warn") {
+    details.push(`活跃节点 ${nodes}（建议上限 ${DATA_MODEL_NODE_BUDGET}）`);
+  }
+  // 边没有硬护栏：core 侧已在 MAX_DATA_EDGES(=4,000) 封顶，超 2,000 只提示不拦停。
+  if (view.edges.length > DATA_MODEL_EDGE_BUDGET) {
+    details.push(`表关系边 ${view.edges.length}（建议上限 ${DATA_MODEL_EDGE_BUDGET}）`);
+  }
+  if (details.length === 0) return { status: "allow", message: null };
+  return {
+    status: "warn",
+    message: warnMessage(details, "可仍以当前规模渲染，或用 scope / shared_writes_only 收窄范围。"),
+  };
 }

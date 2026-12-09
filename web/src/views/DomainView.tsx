@@ -22,8 +22,12 @@ import { useData } from "../hooks/useData";
 import { BUSINESS_LAYOUT_OPTIONS, domainLayoutGraph, isCompactDomainOverview } from "../layout/businessGraph";
 import { useElkLayout } from "../layout/useElkLayout";
 import type { ViewRecipe } from "../state/recipe";
+import { BudgetConfirm } from "./BudgetConfirm";
+import { budgetGate, budgetStatusOf, warnMessage, type BudgetAssessment } from "./budgetShared";
+import { HARD_NODE_BUDGET } from "./expansion";
 
-const DOMAIN_NODE_BUDGET = 250;
+/** 活跃节点软护栏：超软护栏给「仍然渲染」确认，硬护栏复用 [`HARD_NODE_BUDGET`]（架构画布同款）。 */
+export const DOMAIN_NODE_BUDGET = 250;
 
 type ContainerNode = Node<{ container: DomainContainer } & Record<string, unknown>, "domainContainer">;
 type TypeCardNode = Node<{ domain: DomainTypeNode; compact?: boolean } & Record<string, unknown>, "domainType">;
@@ -52,6 +56,30 @@ export function domainRoleLabel(role: DomainRole): string {
 
 export function domainActiveNodeCount(data: Pick<DomainModelView, "nodes" | "containers">): number {
   return data.nodes.length + data.containers.length;
+}
+
+/** 柔性预算评估：与数据模型/契约同款，软 250 给确认、硬 1,200 节点（架构画布同款）才拒绝布局。 */
+export function domainBudgetAssessment(
+  data: Pick<DomainModelView, "nodes" | "containers">,
+): BudgetAssessment {
+  const nodes = domainActiveNodeCount(data);
+  const status = budgetStatusOf(nodes, DOMAIN_NODE_BUDGET, HARD_NODE_BUDGET);
+  if (status === "block") {
+    return {
+      status,
+      message: `活跃节点 ${nodes} 超过硬护栏 ${HARD_NODE_BUDGET}；请缩小 scope 或保持降噪，这里不渲染这张图。`,
+    };
+  }
+  if (status === "warn") {
+    return {
+      status,
+      message: warnMessage(
+        [`活跃节点 ${nodes}（建议上限 ${DOMAIN_NODE_BUDGET}）`],
+        "可仍以当前规模渲染，或缩小 scope / 保持降噪。",
+      ),
+    };
+  }
+  return { status: "allow", message: null };
 }
 
 function ContainerCard({ data }: NodeProps<ContainerNode>) {
@@ -124,16 +152,21 @@ export function DomainView({ client, recipe, onNode, onEdge }: Props) {
   const params = useMemo(() => domainParams(recipe), [recipe]);
   const query = useData(() => client.domain(params), [client, params]);
   const data = query.data;
-  const overBudget = data ? domainActiveNodeCount(data) > DOMAIN_NODE_BUDGET : false;
+  const assessment = useMemo(() => (data ? domainBudgetAssessment(data) : null), [data]);
+  // 确认状态绑定到具体响应：换口径、换 client 或重新拉数后，新 data 引用当帧就回到未确认。
+  // 不用 effect 重置——它会漏掉同参数的新数据，还会在切换当帧按旧确认放行布局。
+  const [forcedData, setForcedData] = useState<DomainModelView | null>(null);
+  const gate = budgetGate(assessment, forcedData !== null && forcedData === data);
+  const budgetHolds = gate !== "render";
   const graph = useMemo(
-    () => data && !overBudget && data.nodes.length > 0 ? domainLayoutGraph(data) : null,
-    [data, overBudget],
+    () => data && !budgetHolds && data.nodes.length > 0 ? domainLayoutGraph(data) : null,
+    [data, budgetHolds],
   );
   const layout = useElkLayout(graph, BUSINESS_LAYOUT_OPTIONS);
 
   const compact = data ? isCompactDomainOverview(data) : false;
   const baseNodes = useMemo<GraphNode[]>(() => {
-    if (!data || overBudget) return [];
+    if (!data || budgetHolds) return [];
     const result: GraphNode[] = [];
     for (const container of data.containers) {
       const position = layout.positions[container.id];
@@ -164,9 +197,9 @@ export function DomainView({ client, recipe, onNode, onEdge }: Props) {
       });
     }
     return result;
-  }, [compact, data, layout.positions, overBudget]);
+  }, [compact, data, layout.positions, budgetHolds]);
   const baseEdges = useMemo<DomainFlowEdge[]>(() => {
-    if (!data || overBudget) return [];
+    if (!data || budgetHolds) return [];
     return data.edges.map((domain, index) => {
       const id = `e${index}`;
       const route = layout.edges[id];
@@ -186,7 +219,7 @@ export function DomainView({ client, recipe, onNode, onEdge }: Props) {
         },
       };
     });
-  }, [data, layout.edges, overBudget]);
+  }, [data, layout.edges, budgetHolds]);
   const interaction = useInteractiveGraph(baseNodes, baseEdges);
   /**
    * 视口适配：身份只吃 ELK 坐标签名，hover/选中/拖拽都不改身份；
@@ -223,8 +256,10 @@ export function DomainView({ client, recipe, onNode, onEdge }: Props) {
           title="领域关系"
           items={DOMAIN_LEGEND_ITEMS}
         />
-        {overBudget ? (
-          <div className="view-message error">活跃节点 {domainActiveNodeCount(data)} 超过 {DOMAIN_NODE_BUDGET} 护栏；请缩小 scope 或保持降噪。</div>
+        {gate === "block" ? (
+          <div className="view-message error">{assessment?.message}</div>
+        ) : gate === "confirm" ? (
+          <BudgetConfirm message={assessment?.message ?? ""} onForce={() => setForcedData(data)} />
         ) : data.nodes.length === 0 ? (
           <div className="view-message">当前作用域与过滤条件下没有领域类型；可在左侧恢复孤立类型或关闭脚手架过滤。</div>
         ) : layout.loading ? (

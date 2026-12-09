@@ -42,6 +42,7 @@
 .contracts-canvas { flex: 1; min-height: 0; position: relative; }
 
 /* 数据模型/契约共用的柔性护栏确认条（架构画布同款：画布内普通按钮，绝不用原生 confirm）。 */
+.budget-confirm { flex-wrap: wrap; padding: 16px 24px; text-align: center; }
 .budget-confirm button {
   border: 1px solid var(--border-hi);
   border-radius: 5px;

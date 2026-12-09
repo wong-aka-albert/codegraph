@@ -22,7 +22,7 @@ import type {
   PathEdge,
 } from "../api/types";
 import type { InspectorNode } from "../components/ui";
-import { combineBudget, budgetStatusOf, type BudgetAssessment } from "./budgetShared";
+import { budgetStatusOf, warnMessage, type BudgetAssessment } from "./budgetShared";
 import { HARD_NODE_BUDGET } from "./expansion";
 
 export const CONTRACT_PROTOCOLS: readonly ContractProtocol[] = ["http", "rpc", "mcp"];
@@ -236,27 +236,26 @@ export function contractBudgetAssessment(
 ): BudgetAssessment {
   const nodes = contractActiveNodeCount(view);
   const nodeStatus = budgetStatusOf(nodes, CONTRACTS_NODE_BUDGET, HARD_NODE_BUDGET);
-  const node: BudgetAssessment = nodeStatus === "allow" ? { status: "allow", message: null }
-    : nodeStatus === "block"
-    ? {
+  if (nodeStatus === "block") {
+    return {
       status: "block",
       message: `活跃节点 ${nodes} 超过硬护栏 ${HARD_NODE_BUDGET}；`
         + "请缩小 scope、协议或健康态范围，这里不渲染这张图。",
-    }
-    : {
-      status: "warn",
-      message: `节点较多：活跃节点 ${nodes}（建议上限 ${CONTRACTS_NODE_BUDGET}）；`
-        + "可仍以当前规模渲染，或缩小 scope、协议或健康态范围。",
     };
-  // 边没有硬护栏：core 侧已在 MAX_CONTRACT_EDGES(=4,000) 封顶，2,000 只做柔性提示。
-  const edge: BudgetAssessment = view.edges.length > CONTRACTS_EDGE_BUDGET
-    ? {
-      status: "warn",
-      message: `契约边 ${view.edges.length}（建议上限 ${CONTRACTS_EDGE_BUDGET}）；`
-        + "可仍以当前规模渲染，或缩小 scope、协议或健康态范围。",
-    }
-    : { status: "allow", message: null };
-  return combineBudget(node, edge);
+  }
+  const details: string[] = [];
+  if (nodeStatus === "warn") {
+    details.push(`活跃节点 ${nodes}（建议上限 ${CONTRACTS_NODE_BUDGET}）`);
+  }
+  // 边没有硬护栏：core 侧已在 MAX_CONTRACT_EDGES(=4,000) 封顶，超 2,000 只提示不拦停。
+  if (view.edges.length > CONTRACTS_EDGE_BUDGET) {
+    details.push(`契约边 ${view.edges.length}（建议上限 ${CONTRACTS_EDGE_BUDGET}）`);
+  }
+  if (details.length === 0) return { status: "allow", message: null };
+  return {
+    status: "warn",
+    message: warnMessage(details, "可仍以当前规模渲染，或缩小 scope、协议或健康态范围。"),
+  };
 }
 
 /** 是否设置了任何契约筛选（用于区分「无契约」与「筛掉了」两种空态）。 */

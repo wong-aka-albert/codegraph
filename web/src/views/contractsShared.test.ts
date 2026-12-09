@@ -251,11 +251,18 @@ describe("契约视图预算护栏", () => {
     expect(blocked.message).toContain(`硬护栏 ${HARD_NODE_BUDGET}`);
 
     // 边只有软护栏：core 侧已在 MAX_CONTRACT_EDGES(=4,000) 封顶，这里超 2,000 只提示不拦停。
-    const tooManyEdges = view({
-      edges: Array.from({ length: CONTRACTS_EDGE_BUDGET + 1 }, () => callEdge),
-    });
-    const edgeWarn = contractBudgetAssessment(tooManyEdges);
+    const edgesOver = Array.from({ length: CONTRACTS_EDGE_BUDGET + 1 }, () => callEdge);
+    const edgeWarn = contractBudgetAssessment(view({ edges: edgesOver }));
     expect(edgeWarn.status).toBe("warn");
     expect(edgeWarn.message).toContain("契约边");
+
+    // 节点与边同时超软护栏：两条提示都保留。
+    const both = contractBudgetAssessment(view({
+      parties: manyParties(CONTRACTS_NODE_BUDGET),
+      edges: edgesOver,
+    }));
+    expect(both.status).toBe("warn");
+    expect(both.message).toContain("活跃节点");
+    expect(both.message).toContain("契约边");
   });
 });
