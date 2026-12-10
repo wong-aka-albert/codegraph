@@ -10,7 +10,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::graph::Graph;
-use crate::store::{SCHEMA_VERSION, display_path, now_ms};
+use crate::store::{display_path, now_ms};
 
 /// 解析器语义版本；抽取规则变化时递增。
 pub const EXTRACTOR_VERSION: u32 = 10;
@@ -82,6 +82,12 @@ impl From<crate::link::LinkStats> for LinkSummary {
     }
 }
 
+/// 清单文件自己的 schema 版本。
+///
+/// 与图文件版本**分开**:图文件加 `dropped` 这类语义字段时要拒掉旧图,但清单只要
+/// 新增字段都带默认值就仍然兼容,没必要跟着一起失效。
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+
 /// 索引清单；新增字段都带默认值以保持 schema 1 兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexManifest {
@@ -122,6 +128,12 @@ pub struct IndexManifest {
     /// 被 Git 跟踪状态恢复的文件数。
     #[serde(default)]
     pub restored_files: usize,
+    /// 按文件记录的路由挂载事实(`.nest(prefix, routes::public::router())`)。
+    ///
+    /// 挂载点常在**另一个文件**里(halo-rs:`lib.rs` 挂载、`routes/*/mod.rs` 注册),
+    /// 端点前缀要等全图合并后才算,所以这份事实必须跨增量复用持久化。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mounts: BTreeMap<String, Vec<crate::extract::Mount>>,
 }
 
 impl IndexManifest {
@@ -135,7 +147,7 @@ impl IndexManifest {
     /// 新建生成时间为 0 的空清单；适用于无系统时钟的纯 WASM 环境。
     pub fn empty(root: &Path, extractor: impl Into<String>) -> Self {
         Self {
-            schema: SCHEMA_VERSION,
+            schema: MANIFEST_SCHEMA_VERSION,
             extractor: extractor.into(),
             extractor_version: EXTRACTOR_VERSION,
             root: display_path(root),
@@ -148,6 +160,7 @@ impl IndexManifest {
             kept_dirs: Vec::new(),
             excluded_files: 0,
             restored_files: 0,
+            mounts: BTreeMap::new(),
             warnings: Vec::new(),
         }
     }
@@ -157,10 +170,10 @@ impl IndexManifest {
     pub fn load(path: &Path) -> crate::Result<Self> {
         let text = std::fs::read_to_string(path)?;
         let manifest: Self = serde_json::from_str(&text)?;
-        if manifest.schema != SCHEMA_VERSION {
+        if manifest.schema != MANIFEST_SCHEMA_VERSION {
             return Err(crate::KartaError::Unsupported(format!(
                 "清单 schema {} 与本版本 {} 不一致",
-                manifest.schema, SCHEMA_VERSION
+                manifest.schema, MANIFEST_SCHEMA_VERSION
             )));
         }
         Ok(manifest)

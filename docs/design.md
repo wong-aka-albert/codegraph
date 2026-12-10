@@ -217,16 +217,23 @@ flowchart TB
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "root": "/abs/path/to/repo",
   "generated_at_ms": 1795922285082,
   "nodes": [],
   "edges": [],
+  "unresolved": [],
+  "dropped": [],
   "warnings": []
 }
 ```
 
 - `schema` 高于当前版本 → 拒绝加载；低于当前版本 → 由迁移逻辑处理（P1）。
+  当前为 **2**：新增 `dropped` 改变了图文件里"引用"的语义，读图方必须精确匹配；
+  作为增量缓存时旧图仍可加载（结构未变，`dropped` 每轮重算）。
+- `unresolved` 是链接的**输入**（解析器产出的全部引用，含已解析），`dropped` 是链接的
+  **输出**（没能落成边的引用）。任何"盲区/未解析"统计都必须读 `dropped`，读
+  `unresolved` 会把已解析的引用也算成盲区。
 - 节点按 `id`、边按 `(src,dst,relation,file,line)` 排序后再写盘，保证稳定。
 - 悬空边 → 加载失败；索引损坏要响亮，不静默丢边。
 
@@ -278,6 +285,15 @@ pub struct FileFragment {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,              // 只能在单文件内确定的边
     pub unresolved: Vec<UnresolvedRef>, // 知道名字、不知道身份的目标
+    pub mounts: Vec<Mount>,            // 跨文件路由挂载事实（只有制品解析器填）
+}
+
+pub struct Mount {
+    pub prefix: Option<String>, // 静态前缀；None = 动态/多义，不猜
+    pub target: String,         // 被挂载的路由函数路径文本
+    pub parent: Option<String>, // 挂载动作所在函数（前缀沿 router 树往下传）
+    pub file: String,
+    pub line: u32,
 }
 
 pub struct UnresolvedRef {
@@ -556,6 +572,23 @@ SQL 解析深度由 `sqlparser` 自带的 recursion limit 兜底（默认 50）�
    MCP 工具名、表按忽略大小写与引号的短名比对，避免 `/api/users/{param}` 与源码里
    `/api/users/${id}` 这类归一化差异被误报。
 
+### 7.5 路由挂载前缀与端点身份
+
+路由注册（`.route("/posts", …)`）与挂载（`.nest("/api", routes::public::router())`）通常在
+**不同文件**里，单文件视野只能记下"谁挂在谁下面"。因此：
+
+1. 制品解析器把 `nest`（带前缀）与 `merge`（空前缀，`prefix: Some("")`）都记成 `Mount`，
+   连同挂载动作所在的函数（`parent`）；
+2. 索引阶段按模块路径约定把 `target` 解析成"文件 + 函数"（基准是挂载文件所在模块目录，
+   `crate::`/`self::`/`super::`/首段为 crate 名分别处理；解析不出就**不动**并告警）；
+3. 前缀沿 router 树递归合成：`merge` 不增加前缀但继续往下传，`nest` 追加；
+   同一 router 被挂多个前缀 → 产出多个端点（这正是 `/api/posts` 与 `/apis/console/posts`
+   必须分开的原因）；
+4. 重写在**合并之前**逐文件分片做：两个 router 各自注册 `/posts` 时 ID 相同，合并后只剩
+   一个节点，身份就再也分不开；合并后再按"剥旧前缀 + 加新前缀"跑一遍，使增量重建与
+   挂载改动都能收敛（幂等）；
+5. 动态前缀、解析不出的目标、成环 → 保持未加前缀并计入警告，绝不猜路径。
+
 ## 8. 索引与增量
 
 ### 8.1 文件发现
@@ -580,12 +613,21 @@ SQL 解析深度由 `sqlparser` 自带的 recursion limit 兜底（默认 50）�
     "src/lib.rs": {"size": 1234, "mtime_ms": 1795922285082, "hash": "9f2c1b7a43d0e551", "lines": 42}
   },
   "link": {"resolved": 296, "ambiguous": 72, "missing": 307, "pruned_edges": 230},
+  "mounts": {
+    "crates/app/src/lib.rs": [
+      {"prefix": "/api", "target": "routes::public::router", "parent": "app_router", "file": "crates/app/src/lib.rs", "line": 7}
+    ]
+  },
   "stats": {"files": 19, "parsed": 2, "reused": 17, "removed": 0, "failed": 0},
   "warnings": []
 }
 ```
 
 - 清单与图文件同目录（`manifest.json`）；
+- 清单 schema 用独立的 `MANIFEST_SCHEMA_VERSION`（当前 1）：图文件加语义字段时要拒旧图，
+  但清单只要新增字段带默认值就仍兼容，不该跟着一起失效；
+- `mounts` 按文件记录挂载事实：挂载点可能出自一个**没变**的文件（`lib.rs`），而前缀要作用到
+  另一个文件里注册的端点，所以这份事实必须跨增量持久化；
 - 变更判定按 `size + mtime` 短路，mtime 变了再比内容戳（`hash`，64 位 FNV-1a），
   避免 `touch`/`git checkout` 造成无谓重解析；
 - `lines` 持久化真实行数且带 `#[serde(default)]`：旧清单缺省为 0，下一次构建只在
@@ -615,7 +657,8 @@ SQL 解析深度由 `sqlparser` 自带的 recursion limit 兜底（默认 50）�
 契约边留在图里比多解析一遍危险得多。
 
 未解析引用随图文件一起落盘（`GraphFile.unresolved`），这是增量能保持
-`INFERRED` 边不消失的前提。
+`INFERRED` 边不消失的前提；同一轮链接的失败明细写成 `GraphFile.dropped`，供盲区统计使用
+（两者不是一回事，见 §5.3）。
 
 验收：`incremental_rebuild_matches_full_rebuild` 断言"改两个文件后的增量结果"
 与"同目录全量重建"逐边相等。

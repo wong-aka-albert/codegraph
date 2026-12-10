@@ -75,7 +75,7 @@ impl GraphService {
                         manifest: RwLock::new(manifest),
                         failure: RwLock::new(None),
                         stale: RwLock::new(None),
-                        unresolved: RwLock::new(file.unresolved),
+                        unresolved: RwLock::new(file.dropped),
                         last_stale_check: RwLock::new(Some(std::time::Instant::now())),
                     };
                     service.refresh_stale();
@@ -256,7 +256,7 @@ impl GraphService {
             Ok(file) => {
                 let graph = file.to_graph()?;
                 self.write_graph(Some(Arc::new(graph)));
-                self.write_unresolved(file.unresolved);
+                self.write_unresolved(file.dropped);
                 if !file.root.is_empty()
                     && let Ok(mut root) = self.root.write()
                 {
@@ -282,7 +282,9 @@ impl GraphService {
         Ok(self.status())
     }
 
-    /// 列出指定工作区相对文件内的未解析引用(稳定排序，供工具汇报局部盲区)。
+    /// 列出指定工作区相对文件内**没能连上**的引用(稳定排序,供工具汇报局部盲区)。
+    ///
+    /// 数据源是图文件的 `dropped`(链接输出),不是 `unresolved`(链接输入,含已解析)。
     pub fn unresolved_in_file(&self, file: &str) -> Vec<UnresolvedRef> {
         let mut items: Vec<UnresolvedRef> = self
             .unresolved
@@ -524,7 +526,10 @@ fn added() {}
         let path = dir.path().join("graph.json");
         std::fs::write(
             &path,
-            r#"{"schema":1,"root":"/tmp/x","nodes":[{"id":"a","label":"a","kind":"function","file":"x.rs","line":1}],"edges":[{"src":"a","dst":"ghost","relation":"calls","confidence":"EXTRACTED","line":1}]}"#,
+            format!(
+                r#"{{"schema":{},"root":"/tmp/x","nodes":[{{"id":"a","label":"a","kind":"function","file":"x.rs","line":1}}],"edges":[{{"src":"a","dst":"ghost","relation":"calls","confidence":"EXTRACTED","line":1}}]}}"#,
+                karta_core::SCHEMA_VERSION
+            ),
         )
         .unwrap();
         let service = GraphService::open(&path).expect("损坏的图不该阻断启动");

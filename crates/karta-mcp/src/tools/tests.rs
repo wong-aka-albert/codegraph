@@ -1636,7 +1636,8 @@ fn service_with_unresolved() -> (tempfile::TempDir, GraphService) {
     let root = karta_core::display_path(&std::fs::canonicalize(dir.path()).unwrap());
     let graph_path = dir.path().join(".karta/graph.json");
     std::fs::create_dir_all(graph_path.parent().unwrap()).unwrap();
-    GraphFile::from_parts(&graph, &root, unresolved)
+    GraphFile::from_parts(&graph, &root, unresolved.clone())
+        .with_dropped(unresolved)
         .save_atomic(&graph_path)
         .unwrap();
     (dir, GraphService::open(&graph_path).unwrap())

@@ -481,6 +481,7 @@ impl<'a> FragmentBuilder<'a> {
             nodes: self.nodes,
             edges: self.edges,
             unresolved: self.unresolved,
+            mounts: Vec::new(),
         }
     }
 }

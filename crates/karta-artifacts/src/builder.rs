@@ -20,7 +20,7 @@
 use std::collections::BTreeSet;
 
 use karta_core::{
-    Confidence, Edge, FileFragment, Node, NodeKind, Relation, UnresolvedRef, canonical_node,
+    Confidence, Edge, FileFragment, Mount, Node, NodeKind, Relation, UnresolvedRef, canonical_node,
 };
 
 /// 处理方来源。
@@ -55,6 +55,7 @@ pub(crate) struct Builder<'a> {
     foreign_keys: BTreeSet<(String, String, u32)>,
     events: BTreeSet<String>,
     event_uses: BTreeSet<(String, &'static str, String, u32)>,
+    mounts: Vec<Mount>,
 }
 
 impl<'a> Builder<'a> {
@@ -75,7 +76,28 @@ impl<'a> Builder<'a> {
             foreign_keys: BTreeSet::new(),
             events: BTreeSet::new(),
             event_uses: BTreeSet::new(),
+            mounts: Vec::new(),
         }
+    }
+
+    /// 记录一条跨文件路由挂载事实(`.nest("/api", routes::public::router())`)。
+    ///
+    /// 单文件视野只到"目标是一条函数路径"为止;前缀由 `karta_core::mount` 在全图合并后
+    /// 落到该函数产出的端点上。`prefix` 为 `None` 表示动态/多义,链接阶段不猜。
+    pub(crate) fn mount(
+        &mut self,
+        prefix: Option<String>,
+        target: &str,
+        parent: Option<&str>,
+        line: u32,
+    ) {
+        self.mounts.push(Mount {
+            prefix,
+            target: target.to_string(),
+            parent: parent.map(str::to_string),
+            file: self.file.to_string(),
+            line,
+        });
     }
 
     /// 产出端点节点;同一 ID 只留第一次(扫描按行序,故保留最早定义行)。
@@ -386,6 +408,7 @@ impl<'a> Builder<'a> {
             nodes: self.nodes,
             edges: self.edges,
             unresolved: self.unresolved,
+            mounts: self.mounts,
         }
     }
 }

@@ -351,8 +351,8 @@ fn use_and_mod_declarations_become_file_imports() {
 }
 
 #[test]
-fn cross_crate_use_points_at_the_dependency_crate_root() {
-    let source = "use serde::Deserialize;\nuse bevy_ecs::system::Query;\n";
+fn cross_crate_use_points_at_the_dependency_module() {
+    let source = "use serde::Deserialize;\nuse bevy_ecs::system::Query;\nuse bevy_ecs::Plugin;\n";
     let fragment = fragment("crates/bevy_app/src/lib.rs", source);
     let mut imports: Vec<String> = fragment
         .edges
@@ -361,10 +361,9 @@ fn cross_crate_use_points_at_the_dependency_crate_root() {
         .map(|edge| edge.dst.clone())
         .collect();
     imports.sort();
-    // `bevy_ecs` 是同级 crate:候选里要有它的 crate 根和模块文件;
-    // `serde` 是外部库,只会有候选,索引阶段因为文件不存在全部丢弃。
+    // `bevy_ecs::system::Query`:依赖由 `system.rs` 承载,**不再**额外补 crate 根边
+    // (crate 根边会把 7 行的 lib.rs 刷成假枢纽,文件级环/DSM 一起被污染)。
     for expected in [
-        "file:crates/bevy_ecs/src/lib.rs",
         "file:crates/bevy_ecs/src/system.rs",
         "file:crates/bevy_ecs/src/system/mod.rs",
         "file:crates/serde/src/lib.rs",
@@ -374,6 +373,14 @@ fn cross_crate_use_points_at_the_dependency_crate_root() {
             "缺少候选 {expected}:{imports:?}"
         );
     }
+    // 但"根上的条目"(`bevy_ecs::Plugin`,路径里只有 1 段)必须保留 crate 根边:
+    // 那是唯一能表达"依赖这个 crate"的候选。
+    assert!(
+        imports
+            .iter()
+            .any(|import| import == "file:crates/bevy_ecs/src/lib.rs"),
+        "根上的条目必须保留 crate 根边:{imports:?}"
+    );
     assert!(
         imports.iter().all(|import| {
             let path = import.strip_prefix("file:").unwrap_or(import);
@@ -429,7 +436,6 @@ fn hyphenated_crate_directories_are_candidates() {
         .collect();
     imports.sort();
     for expected in [
-        "file:crates/karta-core/src/lib.rs",
         "file:crates/karta-core/src/graph.rs",
         "file:crates/karta-core/src/graph/mod.rs",
     ] {
@@ -438,6 +444,13 @@ fn hyphenated_crate_directories_are_candidates() {
             "缺少候选 {expected}:{imports:?}"
         );
     }
+    // 带模块段的跨 crate `use` 不再额外产出 crate 根边(见 paths 的约定)。
+    assert!(
+        !imports
+            .iter()
+            .any(|import| import == "file:crates/karta-core/src/lib.rs"),
+        "不该再有 crate 根边:{imports:?}"
+    );
 }
 
 #[test]

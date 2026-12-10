@@ -898,7 +898,9 @@ pub(crate) fn run_index(
     // 统一入口:契约/制品提取器由 karta-artifacts 注册(CLI 与 MCP 共用)。
     let result = karta_artifacts::build_index_cached(root, options, &registry, &cache)?;
     let display = display_path(&std::fs::canonicalize(root)?);
-    GraphFile::from_parts(&result.graph, &display, result.unresolved.clone()).save_atomic(out)?;
+    GraphFile::from_parts(&result.graph, &display, result.unresolved.clone())
+        .with_dropped(result.dropped.clone())
+        .save_atomic(out)?;
     result.manifest.save_atomic(&manifest_path)?;
     Ok(result)
 }

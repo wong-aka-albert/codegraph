@@ -59,6 +59,8 @@ struct Walker<'a, 'tree> {
     bodies: Vec<Body<'tree>>,
     /// 是否处在类型作用域内(impl/trait 体)。
     in_type_scope: bool,
+    /// 同文件 inline `mod { … }` 的嵌套层数(`use super::…` 的解析要用)。
+    mod_depth: usize,
 }
 
 impl<'a, 'tree> Walker<'a, 'tree> {
@@ -69,6 +71,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
             builder: FragmentBuilder::new(file, "rust"),
             bodies: Vec::new(),
             in_type_scope: false,
+            mod_depth: 0,
         }
     }
 
@@ -290,7 +293,9 @@ impl<'a, 'tree> Walker<'a, 'tree> {
         self.builder
             .push_edge(parent.clone(), id.clone(), Relation::Contains, line);
         self.builder.push_scope(name);
+        self.mod_depth += 1;
         self.visit_container(body, &id);
+        self.mod_depth -= 1;
         self.builder.pop_scope();
     }
 
@@ -313,7 +318,7 @@ impl<'a, 'tree> Walker<'a, 'tree> {
             if segments.is_empty() {
                 continue;
             }
-            for target in module_files(self.file, &segments, !wildcard) {
+            for target in module_files(self.file, &segments, !wildcard, self.mod_depth) {
                 self.builder.push_file_import(&target, line);
             }
         }

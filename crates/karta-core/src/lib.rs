@@ -22,6 +22,7 @@ pub mod graph;
 pub mod index;
 pub mod link;
 pub mod manifest;
+pub mod mount;
 mod ordered;
 pub mod query;
 pub mod store;
@@ -38,7 +39,7 @@ pub use export::{
 pub use extract::{
     ArtifactExtractor, ArtifactFileKind, ArtifactRegistry, ENDPOINT_ID_PREFIX, EVENT_BROKERS,
     EVENT_ID_PREFIX, Extractor, ExtractorRegistry, FileFragment, IMPLICIT_TABLE_SIGNATURE,
-    Language, SourceFile, TABLE_ID_PREFIX, UNRESOLVED_ENDPOINT_SIGNATURE,
+    Language, Mount, SourceFile, TABLE_ID_PREFIX, UNRESOLVED_ENDPOINT_SIGNATURE,
     UNRESOLVED_EVENT_SIGNATURE, UnresolvedRef, canonical_event_broker, canonical_event_topic,
     canonical_http_path, canonical_label, canonical_node, canonical_placeholder_signature,
     canonical_ref_kind, canonical_table_name, endpoint_label_from_id, event_channel_id,
@@ -56,7 +57,7 @@ pub use index::{
     build_index_cached, build_index_cached_with_artifacts, build_index_with_artifacts,
     detect_stale, scan_files,
 };
-pub use link::{LinkStats, Linker, link_into};
+pub use link::{LinkOutcome, LinkStats, Linker, link_into, link_into_detailed};
 pub use manifest::{
     EXTRACTOR_VERSION, FileStamp, IndexManifest, IndexState, IndexStats, IndexStatus,
     LanguageCoverage, LinkSummary, StaleReport,

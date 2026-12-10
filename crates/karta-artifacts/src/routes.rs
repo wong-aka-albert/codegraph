@@ -142,16 +142,42 @@ fn scan_rust(file: &SourceFile<'_>, builder: &mut Builder<'_>) {
                 let Some(child_arg) = args.get(1) else {
                     continue;
                 };
-                let Some(child) =
-                    text::last_ident_segment(line_text.get(child_arg.0..child_arg.1).unwrap_or(""))
-                else {
+                let child_text = line_text.get(child_arg.0..child_arg.1).unwrap_or("");
+                let Some(child) = text::last_ident_segment(child_text) else {
                     continue;
                 };
                 let prefix = args
                     .first()
                     .and_then(|span| path_literal(&line_text, base, *span))
                     .map_or(Prefix::Unknown, |(path, _)| Prefix::Static(path));
+                // `.nest("/api", routes::public::router())`:子路由是**另一个文件里的函数**,
+                // 单文件解不出前缀,记成挂载事实交给 `karta_core::mount`。
+                if let Some(target_text) = mount_target_path(child_text) {
+                    builder.mount(
+                        prefix.value().map(str::to_string),
+                        &target_text,
+                        current_fn.as_deref(),
+                        base,
+                    );
+                }
                 prefixes.add_nest(&parent, &child, prefix);
+            } else if call.name == "merge" {
+                // `.merge(child::router())`:不加前缀,但前缀要沿 router 树继续往下传。
+                let Some(args) = text::split_args(&line_text, call.open) else {
+                    continue;
+                };
+                let Some(child_arg) = args.first() else {
+                    continue;
+                };
+                let child_text = line_text.get(child_arg.0..child_arg.1).unwrap_or("");
+                if let Some(target_text) = mount_target_path(child_text) {
+                    builder.mount(
+                        Some(String::new()),
+                        &target_text,
+                        current_fn.as_deref(),
+                        base,
+                    );
+                }
             } else if call.name == "route" {
                 let Some(args) = text::split_args(&line_text, call.open) else {
                     continue;
@@ -217,6 +243,26 @@ fn scan_rust(file: &SourceFile<'_>, builder: &mut Builder<'_>) {
     }
     scan_actix(file, builder);
     scan_match_arms(file, builder);
+}
+
+/// `.nest("/api", routes::public::router(…))` 的第二参数 → 挂载目标路径文本。
+///
+/// 只认 `a::b::c` 这种**模块路径**:纯变量名(`let api = …` 后 `.nest("/v1", api)`)由
+/// 同文件的 [`Prefixes`] 处理,不需要跨文件事实。
+fn mount_target_path(text: &str) -> Option<String> {
+    let head = text.split(['(', '<']).next()?.trim();
+    let head = head.trim_start_matches(['&', '*', ' ']).trim();
+    if !head.contains("::") {
+        return None;
+    }
+    let parts: Vec<&str> = head.split("::").map(str::trim).collect();
+    let valid = parts.iter().all(|part| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    });
+    valid.then(|| parts.join("::"))
 }
 
 /// Rust 函数名(`fn name(`);闭包不算。

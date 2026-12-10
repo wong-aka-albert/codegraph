@@ -28,7 +28,7 @@ use crate::extract::UnresolvedRef;
 use crate::graph::{Confidence, Edge, Graph, Node, NodeKind, Relation};
 
 /// 本仓图文件 schema 版本。
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// 当前毫秒时间戳。
 pub fn now_ms() -> u64 {
@@ -63,9 +63,17 @@ pub struct GraphFile {
     /// 边表。
     #[serde(default)]
     pub edges: Vec<Edge>,
-    /// 解析器留下、还没被链接阶段消费的引用(增量重建的输入)。
+    /// 解析器留下的**全部**引用(链接阶段的输入,增量重建要用)。
+    ///
+    /// 它**不是**盲区报告:里面的绝大部分已经被链接成边了。要表示"没连上的引用"
+    /// 用 [`GraphFile::dropped`]。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved: Vec<UnresolvedRef>,
+    /// 链接阶段**没能落成边**的引用(多义 + 无候选 + 源节点缺失)。
+    ///
+    /// 这才是"盲区"的真值:`unresolved` 是输入(含已解析),`dropped` 是输出。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<UnresolvedRef>,
     /// 导入/构建过程中的非致命警告。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -90,8 +98,17 @@ impl GraphFile {
             nodes,
             edges,
             unresolved,
+            dropped: Vec::new(),
             warnings: Vec::new(),
         }
+    }
+
+    /// 记录链接阶段丢弃的引用(盲区真值),按稳定顺序排序。
+    pub fn with_dropped(mut self, dropped: Vec<UnresolvedRef>) -> Self {
+        let mut dropped = dropped;
+        sort_refs(&mut dropped);
+        self.dropped = dropped;
+        self
     }
 
     /// 转成内存图;有悬空边时拒绝(索引损坏要响亮,不静默丢边)。
@@ -257,9 +274,23 @@ impl GraphFile {
             nodes,
             edges,
             unresolved: Vec::new(),
+            dropped: Vec::new(),
             warnings,
         })
     }
+}
+
+/// 引用的稳定排序(文件/行/源/关系/名字/限定符)。
+fn sort_refs(refs: &mut [UnresolvedRef]) {
+    refs.sort_by(|left, right| {
+        left.file
+            .cmp(&right.file)
+            .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.src.cmp(&right.src))
+            .then_with(|| left.relation.as_str().cmp(right.relation.as_str()))
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.qualifier.cmp(&right.qualifier))
+    });
 }
 
 fn sort_edges(edges: &mut [Edge]) {

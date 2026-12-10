@@ -127,7 +127,8 @@ pub fn treemap_view(
     let symbols = symbol_counts(graph, &options.filters);
     let coupling = cross_coupling(graph, options);
     let mut unresolved = OrderedMap::new();
-    for reference in &graph_file.unresolved {
+    // 盲区口径用 `dropped`(链接输出:没连上的),不是 `unresolved`(输入:含已解析)。
+    for reference in &graph_file.dropped {
         if selected.contains(reference.file.as_str()) {
             *unresolved.entry(reference.file.clone()).or_insert(0) += 1;
         }

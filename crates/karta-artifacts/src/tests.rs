@@ -274,6 +274,47 @@ fn openapi_malformed_json_is_an_error() {
 }
 
 #[test]
+fn cross_file_nest_records_a_mount_fact() {
+    // `.nest("/api", routes::public::router())`:被挂载的是**另一个文件里的函数**,
+    // 单文件视野解不出前缀,只能记事实,由 `karta_core::mount` 合并后落到端点上。
+    let source = r#"
+fn app() -> Router {
+    Router::new()
+        .nest("/api", routes::public::router())
+        .nest("/apis/console", routes::console::router())
+        .nest(dynamic_prefix(), routes::other::router())
+        .route("/health", get(health))
+}
+"#;
+    let nodes = vec![function("f::app", "app", "src/lib.rs", 2, 8)];
+    let fragment = enrich(Language::Rust, "src/lib.rs", source, nodes);
+    let mut mounts: Vec<(String, String)> = fragment
+        .mounts
+        .iter()
+        .map(|mount| {
+            (
+                mount.prefix.clone().unwrap_or_else(|| "<dynamic>".into()),
+                mount.target.clone(),
+            )
+        })
+        .collect();
+    mounts.sort();
+    assert_eq!(
+        mounts,
+        vec![
+            ("/api".to_string(), "routes::public::router".to_string()),
+            (
+                "/apis/console".to_string(),
+                "routes::console::router".to_string()
+            ),
+            ("<dynamic>".to_string(), "routes::other::router".to_string()),
+        ]
+    );
+    // 同文件的 `/health` 不受影响,仍按本地路径产出。
+    assert_eq!(endpoint_ids(&fragment), vec!["endpoint:http:GET:/health"]);
+}
+
+#[test]
 fn axum_routes_and_nested_static_prefixes() {
     let source = r#"
 use axum::{routing::{get, post}, Router};

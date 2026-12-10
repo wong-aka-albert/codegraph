@@ -266,7 +266,8 @@ fn fixture() -> (Graph, GraphFile, IndexManifest) {
         file: "crates/dag_a/src/lib.rs".into(),
         line: 13,
     };
-    let graph_file = GraphFile::from_parts(&graph, "", vec![unresolved]);
+    let graph_file =
+        GraphFile::from_parts(&graph, "", vec![unresolved.clone()]).with_dropped(vec![unresolved]);
     let mut manifest = IndexManifest::new(std::path::Path::new(""), "fixture");
     manifest.coverage.insert(
         "ruby".into(),

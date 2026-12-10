@@ -173,6 +173,33 @@ pub struct FileFragment {
     pub edges: Vec<Edge>,
     /// 目标没能在本文件唯一确定的引用;由 [`crate::link`] 在图合并后解析。
     pub unresolved: Vec<UnresolvedRef>,
+    /// 跨文件的**路由挂载**事实(`.nest("/api", routes::public::router())`)。
+    ///
+    /// 只有制品解析器会填:被挂载的 router 函数在别的文件里,单文件视野只能记下
+    /// "谁挂在哪个前缀下",由 [`crate::mount`] 在全图合并后把前缀落到端点上。
+    pub mounts: Vec<Mount>,
+}
+
+/// 一条路由挂载事实:某个 router 函数被挂在某个前缀下。
+///
+/// 只有 `prefix` 是静态字面量时才可能是 `Some`;动态拼接(`nest(cfg.prefix, r)`)
+/// 记 `None`,链接阶段据此**不猜**,只在警告里留痕。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Mount {
+    /// 静态前缀(空串 = 挂在根上,Halo 里 `.merge(…)` 就是这种);`None` = 动态/多义。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// 被挂载的路由函数路径文本,如 `routes::public::router`。
+    pub target: String,
+    /// 挂载动作所在的函数(同一文件内),用于把前缀沿 router 树往下传:
+    /// `lib.rs` 把 `/api` 挂在 `public::router` 上,而 `public::router` 又
+    /// `.merge(posts::router())` —— 前缀要沿着 `merge` 继续传下去。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// 挂载发生处(工作区相对路径)。
+    pub file: String,
+    /// 挂载发生行(1 基)。
+    pub line: u32,
 }
 
 /// 一条"知道名字、不知道身份"的引用。
@@ -485,6 +512,12 @@ pub fn merge_fragment(base: &mut FileFragment, extra: FileFragment) {
     for reference in extra.unresolved {
         if ref_keys.insert(reference.clone()) {
             base.unresolved.push(reference);
+        }
+    }
+    let mut mount_keys: HashSet<Mount> = base.mounts.iter().cloned().collect();
+    for mount in extra.mounts {
+        if mount_keys.insert(mount.clone()) {
+            base.mounts.push(mount);
         }
     }
 }
@@ -1259,6 +1292,7 @@ mod tests {
             }],
             edges: Vec::new(),
             unresolved: Vec::new(),
+            mounts: Vec::new(),
         };
         let shared_node = Node {
             id: "src/a.rs::run".into(),
@@ -1302,6 +1336,7 @@ mod tests {
                 nodes: vec![shared_node, table_node.clone()],
                 edges: vec![read_edge.clone()],
                 unresolved: vec![reference.clone()],
+                mounts: Vec::new(),
             },
         );
         // 重复补充:边与引用不再追加。
@@ -1311,6 +1346,7 @@ mod tests {
                 nodes: vec![table_node],
                 edges: vec![read_edge],
                 unresolved: vec![reference],
+                mounts: Vec::new(),
             },
         );
 

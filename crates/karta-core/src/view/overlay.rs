@@ -36,7 +36,7 @@ pub struct AuditSymbol {
 pub struct AuditOverlay {
     /// 全语言覆盖度，包含 `extracted == 0` 的条目。
     pub coverage: BTreeMap<String, LanguageCoverage>,
-    /// 未解析引用完整清单。
+    /// **没连上**的引用完整清单(图文件 `dropped`;已解析的不在其中)。
     pub unresolved: Vec<UnresolvedRef>,
     /// 可定位的孤立符号。
     pub isolated_symbols: Vec<AuditSymbol>,
@@ -78,7 +78,8 @@ pub fn audit_overlay(
             .then_with(|| left.line.cmp(&right.line))
             .then_with(|| left.id.cmp(&right.id))
     });
-    let mut unresolved = graph_file.unresolved.clone();
+    // 盲区口径:只报**没能连上**的引用(`dropped`),已解析的不进来。
+    let mut unresolved = graph_file.dropped.clone();
     unresolved.sort_by(|left, right| {
         left.file
             .cmp(&right.file)

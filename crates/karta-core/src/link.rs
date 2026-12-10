@@ -26,6 +26,15 @@ use crate::extract::{
 };
 use crate::graph::{Graph, NodeId, NodeKind, Relation, same_scope};
 
+/// 一次链接的完整产出:[`LinkStats`] 计数 + 没连上的引用明细。
+#[derive(Debug, Default, Clone)]
+pub struct LinkOutcome {
+    /// 计数摘要。
+    pub stats: LinkStats,
+    /// 没能落成边的引用(多义/无候选/源节点缺失),按输入顺序。
+    pub dropped: Vec<UnresolvedRef>,
+}
+
 /// 链接结果计数。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LinkStats {
@@ -68,6 +77,11 @@ pub struct Linker {
     by_label: HashMap<String, Vec<Candidate>>,
     /// 文件 → 语言(文件节点没有语言,取该文件里符号节点上的语言)。
     file_languages: HashMap<String, Option<String>>,
+    /// workspace 内 crate 名(`-` 归一成 `_`)→ crate 根目录。
+    ///
+    /// 用来把函数体里的**内联全限定路径**(`halo_plugin::policy::validate_permissions(...)`)
+    /// 锚到 crate 根:这类调用没有 `use`,拿不到"被导入文件"的证据,只能靠 crate 名。
+    crates: Vec<(String, String)>,
 }
 
 impl Linker {
@@ -75,10 +89,17 @@ impl Linker {
     pub fn new(graph: &Graph) -> Self {
         let mut by_label: HashMap<String, Vec<Candidate>> = HashMap::new();
         let mut file_languages: HashMap<String, Option<String>> = HashMap::new();
+        let mut crates: Vec<(String, String)> = Vec::new();
         for node in graph.nodes() {
             // 文件不是候选;规范中间节点按完整 ID 精确汇合,不进名字表,
             // 否则一个 `endpoint:http:GET:/x` 的展示名会污染同名候选。
-            if node.kind == NodeKind::File || node.kind.is_canonical() {
+            if node.kind == NodeKind::File {
+                if let Some((name, src_root)) = crate_root_dir(&node.file) {
+                    crates.push((name, src_root));
+                }
+                continue;
+            }
+            if node.kind.is_canonical() {
                 continue;
             }
             if node.language.is_some() {
@@ -99,10 +120,47 @@ impl Linker {
         for candidates in by_label.values_mut() {
             candidates.sort_by(|left, right| left.id.cmp(&right.id));
         }
+        crates.sort();
+        crates.dedup();
         Self {
             by_label,
             file_languages,
+            crates,
         }
+    }
+
+    /// 限定路径首段是 workspace 内的 crate 名时,把剩余段当模块路径去对候选文件。
+    ///
+    /// 函数体里的内联全限定调用没有 `use`,拿不到"被导入文件"的证据:
+    /// `halo_plugin::policy::validate_permissions(...)` 以前整类落不了边,
+    /// `impact` 会漏掉真实调用方。这里用 crate 名锚定,并要求**模块路径逐段相等**
+    /// (剩余段只允许多出最后一段,那是类型/函数名本身),所以 `std::error::Error`
+    /// 之类的路径不会被错锚到站内同名模块。
+    fn crate_qualified(&self, file: &str, qualifier: &str) -> bool {
+        if self.crates.is_empty() {
+            return false;
+        }
+        let mut segments = qualifier
+            .split("::")
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty());
+        let Some(first) = segments.next() else {
+            return false;
+        };
+        let rest: Vec<&str> = segments.collect();
+        let Some((_, dir)) = self.crates.iter().find(|(name, _)| name == first) else {
+            return false;
+        };
+        let Some(rel) = file.strip_prefix(dir.as_str()) else {
+            return false;
+        };
+        let Some(rel) = rel.strip_prefix('/') else {
+            return false;
+        };
+        let Some(module) = module_segments(rel) else {
+            return false;
+        };
+        rest.len() >= module.len() && rest[..module.len()] == module[..]
     }
 
     /// 解析一条引用:唯一命中返回目标 ID,否则返回 `None` 并计入统计。
@@ -151,7 +209,7 @@ impl Linker {
                 &candidate.file,
                 caller_language.as_deref(),
                 candidate.language.as_deref(),
-            ) || imported.covers(&candidate.file);
+            ) || imported.reaches(&candidate.file);
             if reachable {
                 stats.resolved += 1;
                 return Some(candidate.id.clone());
@@ -169,6 +227,7 @@ impl Linker {
                 &reference.file,
                 caller_language.as_deref(),
                 &imported,
+                self,
             ) {
                 Narrowed::Matched(narrowed) => matches = narrowed,
                 Narrowed::Unreachable => {
@@ -185,8 +244,9 @@ impl Linker {
                         .iter()
                         .copied()
                         .filter(|candidate| {
-                            imported.covers(&candidate.file)
-                                && file_module_matches(&candidate.file, &reference.qualifier)
+                            (imported.covers(&candidate.file)
+                                && file_module_matches(&candidate.file, &reference.qualifier))
+                                || self.crate_qualified(&candidate.file, &reference.qualifier)
                         })
                         .collect();
                     if narrowed.len() == 1 {
@@ -230,13 +290,23 @@ impl Linker {
 /// 是 `endpoint:`/`table:` 完整 ID)按 ID 精确汇合、跳过语言隔离;图里还没有该节点时
 /// 现场物化占位节点(`unresolved_endpoint`/`implicit_table`)再落边。
 pub fn link_into(graph: &mut Graph, references: &[UnresolvedRef]) -> LinkStats {
+    link_into_detailed(graph, references).stats
+}
+
+/// 链接并回传**没连上的引用**([`LinkOutcome::dropped`])。
+///
+/// 为什么不是"引用总数 - 已解析数":调用方要按文件统计盲区,必须知道**哪一条**
+/// 没连上,不能只拿计数去猜。
+pub fn link_into_detailed(graph: &mut Graph, references: &[UnresolvedRef]) -> LinkOutcome {
     let linker = Linker::new(graph);
     let mut stats = LinkStats::default();
+    let mut dropped: Vec<UnresolvedRef> = Vec::new();
     // 事件通道要先物化再连边:订阅引用的 src 就是通道本身,先连后建会让整条边丢。
     materialize_event_channels(graph, references, &mut stats);
     for reference in references {
         if graph.node(&reference.src).is_none() {
             stats.missing += 1;
+            dropped.push(reference.clone());
             continue;
         }
         let resolved = match canonical_reference_kind(reference) {
@@ -251,13 +321,16 @@ pub fn link_into(graph: &mut Graph, references: &[UnresolvedRef]) -> LinkStats {
             }
             None => linker.resolve(graph, reference, &mut stats),
         };
-        if let Some(dst) = resolved
-            && dst != reference.src
-        {
-            graph.add_edge(reference.into_edge(dst));
+        match resolved {
+            Some(dst) if dst != reference.src => {
+                graph.add_edge(reference.into_edge(dst));
+            }
+            // 解析到自己(自递归)不连边,但也**不算**盲区:目标是确定的。
+            Some(_) => {}
+            None => dropped.push(reference.clone()),
         }
     }
-    stats
+    LinkOutcome { stats, dropped }
 }
 
 /// 为源码里出现的事件通道物化占位节点(只补缺失的)。
@@ -423,6 +496,7 @@ fn narrow_by_qualifier<'a>(
     caller: &str,
     caller_language: Option<&str>,
     imported: &Imported<'_>,
+    linker: &Linker,
 ) -> Narrowed<'a> {
     let mut segments: Vec<&str> = qualifier
         .split("::")
@@ -446,13 +520,14 @@ fn narrow_by_qualifier<'a>(
         .iter()
         .copied()
         .filter(|candidate| {
-            imported.covers(&candidate.file)
+            imported.reaches(&candidate.file)
                 || same_scope(
                     caller,
                     &candidate.file,
                     caller_language,
                     candidate.language.as_deref(),
                 )
+                || linker.crate_qualified(&candidate.file, qualifier)
         })
         .collect();
     if reachable.is_empty() {
@@ -485,6 +560,8 @@ fn scope_tail<'a>(id: &'a str, file: &str) -> Option<&'a str> {
 struct Imported<'a> {
     files: Vec<&'a str>,
     directories: Vec<&'a str>,
+    /// 被导入的 `mod.rs` 门面**再导出**的文件(`pub use` 一层)。
+    re_exports: Vec<&'a str>,
 }
 
 impl Imported<'_> {
@@ -500,6 +577,42 @@ impl Imported<'_> {
                     .is_some_and(|rest| rest.starts_with('/'))
             })
     }
+
+    /// 包含**再导出**之后的可达范围:用于"名字唯一 → 至少够得着"的判断。
+    ///
+    /// 只放宽到门面文件的一层 `pub use`,不做传递闭包:传递会把"导入了 `services/mod.rs`"
+    /// 变成"能看见 services 下所有文件",多义引用会被错误地收窄成唯一。
+    fn reaches(&self, file: &str) -> bool {
+        self.covers(file) || self.re_exports.contains(&file)
+    }
+}
+
+/// 文件是 crate 根(`*/src/lib.rs`、`*/src/main.rs`、仓库根 `lib.rs`)时返回
+/// (crate 名, crate 源码根目录)。仓库根的 `lib.rs` 没有 crate 名,返回 `None`。
+///
+/// `crates/halo-plugin/src/lib.rs` → ("halo_plugin", "crates/halo-plugin/src")。
+fn crate_root_dir(file: &str) -> Option<(String, String)> {
+    let dir = file
+        .strip_suffix("/src/lib.rs")
+        .or_else(|| file.strip_suffix("/src/main.rs"))?;
+    let name = dir.rsplit('/').next()?.replace('-', "_");
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, format!("{dir}/src")))
+}
+
+/// 候选文件相对 crate 根的模块路径段(去掉 `mod`/文件名)。
+///
+/// `policy.rs` → ["policy"];`controller/mod.rs` → ["controller"];
+/// `controller/traits.rs` → ["controller", "traits"]。
+fn module_segments(rel: &str) -> Option<Vec<&str>> {
+    let stem = rel.strip_suffix(".rs")?;
+    let mut parts: Vec<&str> = stem.split('/').filter(|part| !part.is_empty()).collect();
+    if matches!(parts.last(), Some(&"mod") | Some(&"lib") | Some(&"main")) {
+        parts.pop();
+    }
+    Some(parts)
 }
 
 /// 文件自己的模块名是不是这个限定段:`src/paths.rs` → `paths`,
@@ -533,11 +646,105 @@ fn imported_files<'a>(graph: &'a Graph, file: &str) -> Imported<'a> {
             files.push(target);
         }
     }
+    // Rust 门面文件(`…/mod.rs`)的 `pub use` 再导出:`use halo_core::controller::Reconciler`
+    // 的落点是 `controller/mod.rs`,名字本身定义在 `controller/traits.rs`。
+    // 只跟**一层**、只跟 `mod.rs`(不跟 crate 根 `lib.rs`,否则一个 `use a::b` 就能
+    // 看到整个 crate) —— 这样既补回 `impl Reconciler for …` 这类实现边,又不至于
+    // 把"够得着"放宽到全仓。
+    let mut re_exports: Vec<&str> = Vec::new();
+    for facade in files
+        .iter()
+        .copied()
+        .filter(|target| target.ends_with("/mod.rs"))
+    {
+        for edge in graph.out_edges(&format!("file:{facade}")) {
+            if edge.relation != Relation::Imports {
+                continue;
+            }
+            if let Some(inner) = edge.dst.strip_prefix("file:")
+                && inner != file
+                && inner != facade
+            {
+                re_exports.push(inner);
+            }
+        }
+    }
     files.sort_unstable();
     files.dedup();
     directories.sort_unstable();
     directories.dedup();
-    Imported { files, directories }
+    re_exports.sort_unstable();
+    re_exports.dedup();
+    Imported {
+        files,
+        directories,
+        re_exports,
+    }
+}
+
+#[cfg(test)]
+mod dropped_tests {
+    use super::*;
+    use crate::graph::{Node, NodeKind};
+
+    fn graph_with_run() -> Graph {
+        let mut graph = Graph::new();
+        graph.add_node(Node {
+            id: "src/lib.rs::run".into(),
+            label: "run".into(),
+            kind: NodeKind::Function,
+            file: "src/lib.rs".into(),
+            line: 1,
+            end_line: 3,
+            signature: None,
+            language: Some("rust".into()),
+        });
+        graph.add_node(Node {
+            id: "src/lib.rs::target".into(),
+            label: "target".into(),
+            kind: NodeKind::Function,
+            file: "src/lib.rs".into(),
+            line: 5,
+            end_line: 7,
+            signature: None,
+            language: Some("rust".into()),
+        });
+        graph
+    }
+
+    fn reference(name: &str, line: u32) -> UnresolvedRef {
+        UnresolvedRef {
+            src: "src/lib.rs::run".into(),
+            relation: Relation::Calls,
+            name: name.into(),
+            qualifier: String::new(),
+            file: "src/lib.rs".into(),
+            line,
+        }
+    }
+
+    #[test]
+    fn dropped_lists_only_references_without_an_edge() {
+        // 同一文件里:一条能连上(`target`),两条连不上(不存在 / 源不在图里)。
+        let mut graph = graph_with_run();
+        let ok = reference("target", 2);
+        let missing = reference("nowhere", 2);
+        let mut orphan = reference("target", 3);
+        orphan.src = "src/lib.rs::ghost".into();
+        let outcome = link_into_detailed(&mut graph, &[ok, missing.clone(), orphan.clone()]);
+        assert_eq!(outcome.stats.resolved, 1);
+        assert_eq!(outcome.stats.missing, 2);
+        assert_eq!(outcome.dropped, vec![missing, orphan]);
+        // 连上的那条确实落成了边(置信度由链接阶段判定,这里只看端点)。
+        assert!(
+            graph
+                .edges()
+                .iter()
+                .any(|edge| edge.src == "src/lib.rs::run"
+                    && edge.dst == "src/lib.rs::target"
+                    && edge.relation == Relation::Calls)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -585,6 +792,157 @@ mod tests {
             ],
             Vec::new(),
         )
+    }
+
+    #[test]
+    fn inline_crate_qualified_call_resolves_without_use() {
+        // 函数体里的 `halo_plugin::policy::validate_permissions(...)`:没有 `use`,
+        // 靠 crate 名锚定 + 模块路径逐段相等落边(以前整类丢失,impact 漏调用方)。
+        let mut graph = Graph::from_parts(
+            vec![
+                Node::file("crates/app/src/x.rs"),
+                Node::file("crates/halo-plugin/src/lib.rs"),
+                Node::file("crates/halo-plugin/src/policy.rs"),
+                symbol(
+                    "crates/app/src/x.rs::caller",
+                    NodeKind::Function,
+                    "crates/app/src/x.rs",
+                    1,
+                ),
+                symbol(
+                    "crates/halo-plugin/src/policy.rs::validate_permissions",
+                    NodeKind::Function,
+                    "crates/halo-plugin/src/policy.rs",
+                    5,
+                ),
+            ],
+            Vec::new(),
+        );
+        let stats = link_into(
+            &mut graph,
+            &[call(
+                "crates/app/src/x.rs::caller",
+                "validate_permissions",
+                "halo_plugin::policy",
+                "crates/app/src/x.rs",
+            )],
+        );
+        assert_eq!(stats.resolved, 1);
+        let targets: Vec<&str> = graph
+            .out_edges("crates/app/src/x.rs::caller")
+            .map(|edge| edge.dst.as_str())
+            .collect();
+        assert_eq!(
+            targets,
+            ["crates/halo-plugin/src/policy.rs::validate_permissions"]
+        );
+    }
+
+    #[test]
+    fn crate_qualified_requires_the_module_path_to_match() {
+        // 首段不是 workspace crate(`std`)、或模块段对不上(`policy` vs `storage`),
+        // 都不能借这条规则落边——否则就是按名字瞎猜。
+        let mut graph = Graph::from_parts(
+            vec![
+                Node::file("crates/app/src/x.rs"),
+                Node::file("crates/halo-plugin/src/lib.rs"),
+                Node::file("crates/halo-plugin/src/policy.rs"),
+                symbol(
+                    "crates/app/src/x.rs::caller",
+                    NodeKind::Function,
+                    "crates/app/src/x.rs",
+                    1,
+                ),
+                symbol(
+                    "crates/halo-plugin/src/policy.rs::validate_permissions",
+                    NodeKind::Function,
+                    "crates/halo-plugin/src/policy.rs",
+                    5,
+                ),
+            ],
+            Vec::new(),
+        );
+        for qualifier in [
+            "std::policy",
+            "halo_plugin::storage",
+            "other_plugin::policy",
+        ] {
+            let stats = link_into(
+                &mut graph,
+                &[call(
+                    "crates/app/src/x.rs::caller",
+                    "validate_permissions",
+                    qualifier,
+                    "crates/app/src/x.rs",
+                )],
+            );
+            assert_eq!(
+                stats.resolved, 0,
+                "限定路径 `{qualifier}` 不该落边:{stats:?}"
+            );
+        }
+        assert_eq!(graph.out_edges("crates/app/src/x.rs::caller").count(), 0);
+    }
+
+    #[test]
+    fn mod_facade_reexport_makes_the_definition_reachable() {
+        // `use halo_core::controller::{Reconciler}` 的落点是 `controller/mod.rs`,
+        // 而 `Reconciler` 定义在 `controller/traits.rs`(mod.rs 里是 `pub use traits::*`)。
+        // 只看直接导入会把 8 个 `impl Reconciler for …` 全部丢掉。
+        let mut graph = Graph::from_parts(
+            vec![
+                Node::file("crates/app/src/controller.rs"),
+                Node::file("crates/core/src/controller/mod.rs"),
+                Node::file("crates/core/src/controller/traits.rs"),
+                symbol(
+                    "crates/app/src/controller.rs::AttachmentReconciler",
+                    NodeKind::Struct,
+                    "crates/app/src/controller.rs",
+                    3,
+                ),
+                symbol(
+                    "crates/core/src/controller/traits.rs::Reconciler",
+                    NodeKind::Trait,
+                    "crates/core/src/controller/traits.rs",
+                    5,
+                ),
+            ],
+            Vec::new(),
+        );
+        graph.add_edge(Edge {
+            src: "file:crates/app/src/controller.rs".into(),
+            dst: "file:crates/core/src/controller/mod.rs".into(),
+            relation: Relation::Imports,
+            confidence: Confidence::Extracted,
+            file: Some("crates/app/src/controller.rs".into()),
+            line: 5,
+        });
+        graph.add_edge(Edge {
+            src: "file:crates/core/src/controller/mod.rs".into(),
+            dst: "file:crates/core/src/controller/traits.rs".into(),
+            relation: Relation::Imports,
+            confidence: Confidence::Extracted,
+            file: Some("crates/core/src/controller/mod.rs".into()),
+            line: 3,
+        });
+        let reference = UnresolvedRef {
+            src: "crates/app/src/controller.rs::AttachmentReconciler".into(),
+            relation: Relation::Implements,
+            name: "Reconciler".into(),
+            qualifier: String::new(),
+            file: "crates/app/src/controller.rs".into(),
+            line: 12,
+        };
+        let stats = link_into(&mut graph, &[reference]);
+        assert_eq!(stats.resolved, 1, "再导出不可见:{stats:?}");
+        let targets: Vec<&str> = graph
+            .out_edges("crates/app/src/controller.rs::AttachmentReconciler")
+            .map(|edge| edge.dst.as_str())
+            .collect();
+        assert_eq!(
+            targets,
+            ["crates/core/src/controller/traits.rs::Reconciler"]
+        );
     }
 
     #[test]

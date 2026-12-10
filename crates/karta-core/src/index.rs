@@ -28,16 +28,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
+use std::collections::BTreeSet;
+
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::error::{KartaError, Result};
 use crate::extract::{
     ArtifactExtractor, ArtifactFileKind, ArtifactRegistry, ExtractorRegistry, FileFragment,
-    Language, SourceFile, UnresolvedRef, merge_fragment,
+    Language, Mount, SourceFile, UnresolvedRef, merge_fragment,
 };
 use crate::graph::{Confidence, Edge, Graph, Node, NodeKind, Relation};
-use crate::link::link_into;
+use crate::link::link_into_detailed;
 use crate::store::{GraphFile, display_path};
 
 pub use crate::manifest::{
@@ -199,8 +201,10 @@ pub struct IndexResult {
     pub graph: Graph,
     /// 新清单。
     pub manifest: IndexManifest,
-    /// 本次参与链接的未解析引用(调用方应随图一起落盘)。
+    /// 本次参与链接的**全部**引用(链接输入;调用方应随图一起落盘)。
     pub unresolved: Vec<UnresolvedRef>,
+    /// 链接阶段**没能落成边**的引用(盲区真值;调用方应随图一起落盘)。
+    pub dropped: Vec<UnresolvedRef>,
 }
 
 /// 文件发现结果。
@@ -699,6 +703,42 @@ pub fn build_index_cached_with_artifacts(
             .or_else(|| Language::code_tag(relative));
         graph.add_node(Node::file_with_meta(relative, lines, language));
     }
+    // 路由挂载 → 端点前缀。必须在**合并之前**逐文件重写分片:
+    // 两个 router 各自注册 `/posts` 时 ID 相同,合并后就只剩一个节点,
+    // `/api/posts` 与 `/apis/console/posts` 再也分不开。
+    // 挂载点常与注册点不同文件(halo-rs:`lib.rs` 挂载、`routes/*/mod.rs` 注册),
+    // 单文件视野只记事实,这里在全图范围内解出前缀。
+    let fragment_mounts: Vec<Mount> = fragments
+        .iter()
+        .flat_map(|(_, fragment)| fragment.mounts.iter().cloned())
+        .collect();
+    let file_set: BTreeSet<String> = files.iter().cloned().collect();
+    let previous_mounts = cache
+        .manifest
+        .as_ref()
+        .map(|manifest| manifest.mounts.clone())
+        .unwrap_or_default();
+    let (mount_map, mounts, mount_warnings) =
+        crate::mount::collect(&fragment_mounts, &previous_mounts, &reused, &file_set);
+    manifest.warnings.extend(mount_warnings);
+    // 上一次的前缀表要按**全部**旧挂载算,不能按"复用文件"过滤:挂载文件
+    // (`lib.rs`)被改了正是需要它的时候,而它自己不算复用文件。
+    let previous_files: HashSet<String> = previous_mounts.keys().cloned().collect();
+    let previous_table = {
+        let (_, table, _) =
+            crate::mount::collect(&[], &previous_mounts, &previous_files, &file_set);
+        table
+    };
+    let mut mount_stats = crate::mount::MountStats::default();
+    for (_, fragment) in fragments.iter_mut() {
+        let stats = crate::mount::apply_fragment(fragment, &previous_table, &mounts);
+        mount_stats.rewritten += stats.rewritten;
+        mount_stats.duplicated += stats.duplicated;
+        mount_stats.unknown += stats.unknown;
+        mount_stats.unresolved_targets += stats.unresolved_targets;
+    }
+    manifest.mounts = mount_map;
+
     if let Some(old_graph) = old_graph {
         for node in &old_graph.nodes {
             if node.kind != NodeKind::File && reused.contains(&node.file) {
@@ -764,6 +804,13 @@ pub fn build_index_cached_with_artifacts(
         }
     }
 
+    // 复用文件里的端点来自旧图(已带旧前缀):再跑一遍"剥旧 + 加新",
+    // 挂载改动后旧前缀能被正确替换,挂载没变时结果不变(幂等)。
+    let (mut graph, graph_stats) = crate::mount::apply(&graph, &previous_table, &mounts);
+    mount_stats.rewritten += graph_stats.rewritten;
+    mount_stats.duplicated += graph_stats.duplicated;
+    mount_stats.unknown += graph_stats.unknown;
+
     // 引用:复用文件的旧引用 + 本次解析出的新引用;链接阶段全量重跑。
     let mut references: Vec<UnresolvedRef> = Vec::new();
     if let Some(old_graph) = old_graph {
@@ -778,7 +825,17 @@ pub fn build_index_cached_with_artifacts(
     for (_, fragment) in &fragments {
         references.extend(fragment.unresolved.iter().cloned());
     }
-    let link_stats = link_into(&mut graph, &references);
+    let outcome = link_into_detailed(&mut graph, &references);
+    let link_stats = outcome.stats;
+    if mount_stats.rewritten > 0 || mount_stats.unknown > 0 {
+        manifest.warnings.push(format!(
+            "路由前缀:{} 个端点按挂载前缀重写(新增 {} 个、前缀不明 {} 个、目标未解析 {} 个)",
+            mount_stats.rewritten,
+            mount_stats.duplicated,
+            mount_stats.unknown,
+            mount_stats.unresolved_targets
+        ));
+    }
     manifest.link = LinkSummary {
         pruned_edges,
         ..LinkSummary::from(link_stats)
@@ -823,6 +880,7 @@ pub fn build_index_cached_with_artifacts(
         graph,
         manifest,
         unresolved: references,
+        dropped: outcome.dropped,
     })
 }
 
@@ -1543,6 +1601,7 @@ mod tests {
                     signature: Some("fn run()".into()),
                     language: Some("rust".into()),
                 }],
+                mounts: Vec::new(),
                 edges: vec![Edge {
                     src: format!("file:{}", file.path),
                     dst: id,
@@ -1887,7 +1946,7 @@ mod tests {
 
         let loaded = IndexManifest::load(&path).unwrap();
         assert_eq!(loaded.files["src/lib.rs"].lines, 0);
-        assert_eq!(loaded.schema, crate::store::SCHEMA_VERSION);
+        assert_eq!(loaded.schema, crate::manifest::MANIFEST_SCHEMA_VERSION);
     }
     // ---- 增量重建 ---------------------------------------------------------
 
