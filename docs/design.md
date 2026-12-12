@@ -970,6 +970,7 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
     `karta.arch.toml` 原文**（`web/src/state/archSpec.ts` 里一份只认
     `version`/`mode`/`[[modules]]`/`[[allow]]`/`[[forbid]]` 的 TOML 子集解析，带行号报错；
     它属于 TypeScript 层，`toml` crate 依旧不进 `viz-web`）；
+
   - 无依赖段级 glob：`**` 跨零或多级目录、`*` 段内任意串、`?` 单字符；
   - 模块归属按 `[[modules]]` 声明顺序最先匹配（先 `exclude` 再 `include`），多模块命中记
     `warnings`；跨模块依赖按（禁止规则 → allowlist 声明）归入 `Convergent` / `Divergent`，
@@ -1128,6 +1129,11 @@ client → tools/call {name, arguments}
 - `karta viz` 默认通过 `karta-viz-server` 启动同步只读服务，仅绑定
   `127.0.0.1`；`--port 0` 自动选端口，`--no-open` 禁止打开浏览器，`--dev-ui <dir>`
   指定只读静态资源目录；没有原生窗口或遗留渲染分支；
+- 服务循环只顺序执行**路由与图读取**，**响应写出在独立线程**，且每个响应带
+  `Connection: close`（排除同连接 pipelining 造成的并发写）。因此「大响应 + 慢/不读客户端」
+  只会占住自己的写线程，不会再把整个只读服务拖到 `/api/status` 都不应答；回归测试
+  `stalled_large_response_does_not_block_other_requests` 用 8 MiB 静态资源 + 读 1 KiB 即停的
+  TCP 客户端钉住这条不变量；
 - HTTP API 为 `/api/status`、`/api/search`、`/api/view/{arch,flow,domain,contracts,data,contributing,butterfly,path,dsm,treemap,cluster,reflexion,events}`、
   `/api/arch/draft`、`/api/export`、`/api/overlay/audit`、`POST /api/overlay/impact`、`/api/git-diff`、
   `/api/source`——共 21 个路由（`karta-artifacts` 自举测试逐条断言「服务端路由 ↔ 前端调用」）；

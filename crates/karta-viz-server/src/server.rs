@@ -102,10 +102,18 @@ fn run_loop(bridge: Bridge, server: Server, stop: Arc<AtomicBool>) {
         } else {
             bridge.handle(&method, &target, &body)
         };
-        if let Err(error) = respond(request, response) {
-            // 库层不打印；客户端断开等单请求 I/O 错误不能终止整个只读服务。
-            let _ = error;
-        }
+        // 写出移出顺序循环：一个读不动的大响应（比如数 MB 的 graph.json）会把 socket
+        // 写阻塞在对端接收窗口上，若在这里同步写，整个只读服务会一起停摆（/api/status 也不应答）。
+        // 路由与图读取仍在当前线程顺序执行，视图口径不变；只把可能阻塞的写出交给独立线程。
+        // 线程实在建不起来时，tiny_http 会在 Request 析构时自动回 500，不会静默丢请求。
+        let _ = std::thread::Builder::new()
+            .name("karta-http-write".into())
+            .spawn(move || {
+                if let Err(error) = respond(request, response) {
+                    // 库层不打印；客户端断开等单请求 I/O 错误不能终止整个只读服务。
+                    let _ = error;
+                }
+            });
     }
 }
 
@@ -119,6 +127,11 @@ fn respond(request: tiny_http::Request, response: ApiResponse) -> std::io::Resul
         outgoing.add_header(header);
     }
     if let Ok(header) = Header::from_bytes("X-Content-Type-Options", "nosniff") {
+        outgoing.add_header(header);
+    }
+    // 每个响应独立写出后关闭连接：同一连接上不会出现两个写线程并发写字节
+    // （HTTP/1.1 pipelining 被排除），回环上新建连接的成本可忽略。
+    if let Ok(header) = Header::from_bytes("Connection", "close") {
         outgoing.add_header(header);
     }
     request.respond(outgoing)

@@ -991,6 +991,10 @@ mod tests {
     use super::*;
 
     fn fixture() -> (TempDir, Bridge) {
+        fixture_with_static(None)
+    }
+
+    fn fixture_with_static(static_dir: Option<PathBuf>) -> (TempDir, Bridge) {
         let dir = tempfile::tempdir().unwrap();
         let main = "crates/a/src/main.rs";
         let lib = "crates/b/src/lib.rs";
@@ -1082,7 +1086,7 @@ mod tests {
                 extracted: 0,
             },
         );
-        let bridge = Bridge::from_parts(graph_file, manifest, None).unwrap();
+        let bridge = Bridge::from_parts(graph_file, manifest, static_dir).unwrap();
         (dir, bridge)
     }
 
@@ -1135,6 +1139,37 @@ mod tests {
             raw_body.to_string()
         };
         (status, serde_json::from_str(&decoded).expect("JSON 响应"))
+    }
+
+    /// 一个读不动的客户端不能把整个只读服务拖死：大响应的写出不得占住顺序服务循环。
+    #[test]
+    fn stalled_large_response_does_not_block_other_requests() {
+        use std::io::{Read as _, Write as _};
+
+        let static_dir = tempfile::tempdir().unwrap();
+        // 远超 socket 缓冲区，服务端必须等对端继续读取才能把响应写完。
+        fs::write(
+            static_dir.path().join("big.json"),
+            vec![b'x'; 8 * 1024 * 1024],
+        )
+        .unwrap();
+        let (_workspace, bridge) = fixture_with_static(Some(static_dir.path().to_path_buf()));
+        let server = bridge.spawn(0).unwrap();
+        let address = server.local_addr();
+
+        let mut stalled = TcpStream::connect(address).unwrap();
+        write!(
+            stalled,
+            "GET /big.json HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut prefix = [0_u8; 1024];
+        stalled.read_exact(&mut prefix).unwrap();
+        // 之后不再读取：接收窗口逐渐归零，写出会阻塞在对端身上。
+
+        let (status, _) = request(address, "GET", "/api/status", "");
+        assert_eq!(status, 200, "慢客户端的大响应不应阻塞其他请求");
+        drop(stalled);
     }
 
     #[test]
