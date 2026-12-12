@@ -39,6 +39,7 @@ import type {
   TreemapView,
   ViewFilters,
 } from "./types";
+import { RemoteSource, normalizeSourceTemplate, unavailableSource } from "./remoteSource";
 
 type QueryValue = string | number | boolean | null | undefined | readonly string[];
 
@@ -508,6 +509,8 @@ export interface WasmLoadOptions {
   wasmUrl?: string | undefined;
   /** 宿主解析好的 `ArchSpec` JSON（离线反射用）；缺省表示没有规则文件。 */
   archSpec?: string | null;
+  /** 远端源码 URL 模板（含 `{path}`，如 raw.githubusercontent 的文件地址）；缺省表示不接源码。 */
+  sourceUrl?: string | null;
 }
 
 function parse<T>(text: string): T {
@@ -516,13 +519,20 @@ function parse<T>(text: string): T {
 
 export class WasmClient implements DataClient {
   readonly mode = "wasm" as const;
-  readonly capabilities: ClientCapabilities = { source: false, gitDiff: false };
+  readonly capabilities: ClientCapabilities;
+  /** 配置了源站模板才具备源码能力：它是部署事实，不是模式标签。 */
+  private readonly remoteSource: RemoteSource | null;
 
   private constructor(
     private readonly engine: WasmEngine,
     /** 宿主提供的 `ArchSpec` JSON；null 表示离线模式没有规则文件。 */
     private readonly archSpec: string | null = null,
-  ) {}
+    sourceUrl: string | null = null,
+  ) {
+    const template = normalizeSourceTemplate(sourceUrl);
+    this.remoteSource = template === null ? null : new RemoteSource(template);
+    this.capabilities = { source: this.remoteSource !== null, gitDiff: false };
+  }
 
   static async load(options: WasmLoadOptions = {}): Promise<WasmClient> {
     const graphUrl = options.graphUrl ?? "/graph.json";
@@ -541,7 +551,7 @@ export class WasmClient implements DataClient {
     const engine = manifest === undefined
       ? new module.VizEngine(graph)
       : new module.VizEngine(graph, manifest);
-    return new WasmClient(engine, options.archSpec ?? null);
+    return new WasmClient(engine, options.archSpec ?? null, options.sourceUrl ?? null);
   }
 
   status(): Promise<IndexStatus> {
@@ -680,17 +690,8 @@ export class WasmClient implements DataClient {
   }
 
   source(file: string, start: number, end: number): Promise<SourceResponse> {
-    void end;
-    return Promise.resolve({
-      available: false,
-      file,
-      start,
-      end: start - 1,
-      total_lines: 0,
-      truncated: false,
-      lines: [],
-      text: "",
-    });
+    if (this.remoteSource) return this.remoteSource.source(file, start, end);
+    return Promise.resolve(unavailableSource(file, start));
   }
 
   dispose(): void {
@@ -721,6 +722,8 @@ export async function clientFromLocation(): Promise<DataClient> {
     graphUrl: params.get("graph") ?? undefined,
     manifestUrl: params.get("manifest") ?? undefined,
     archSpec,
+    // `?src=<含 {path} 的 URL 模板>`：离线 WASM 从源站读源码（需源站允许 CORS）。
+    sourceUrl: params.get("src"),
   });
 }
 

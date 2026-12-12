@@ -281,7 +281,8 @@ export function RightInspector({
     }
   };
 
-  const editorLink = file
+  // `root` 是产图者机器上的绝对路径，离线/WASM 模式下对访客是死链；只有 Bridge 才指向本地工作区。
+  const editorLink = client.mode === "http" && file
     ? `vscode://file/${root.replace(/\\/g, "/").replace(/\/$/, "")}/${file}:${Math.max(1, line)}`
     : null;
   const isComplete = source ? source.start <= 1 && source.end >= source.total_lines : false;
@@ -311,6 +312,9 @@ export function RightInspector({
     {editorLink && <a className="editor-link" href={editorLink}>在 VS Code 中打开 ↗</a>}
     {!client.capabilities.source && file && (
       <div className="wasm-note">纯 WASM 模式不读取磁盘；上方签名与位置仍可直接核实。</div>
+    )}
+    {client.capabilities.source && source && !source.available && !loading && !error && (
+      <div className="wasm-note">未能从源站读取该文件：可能未提交、已移动，或源站不允许跨域。</div>
     )}
     {loading && <div className="source-loading"><span className="spinner" />读取只读源码…</div>}
     {error && <div className="source-error">{error}</div>}

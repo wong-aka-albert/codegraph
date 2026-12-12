@@ -970,6 +970,19 @@ CLI 用同一份排除配置,否则 CLI 建好的图会被 MCP 重建出不同�
     `karta.arch.toml` 原文**（`web/src/state/archSpec.ts` 里一份只认
     `version`/`mode`/`[[modules]]`/`[[allow]]`/`[[forbid]]` 的 TOML 子集解析，带行号报错；
     它属于 TypeScript 层，`toml` crate 依旧不进 `viz-web`）；
+- **离线源码查看**（`web/src/api/remoteSource.ts`）：`?mode=wasm&src=<URL 模板>` 让 WASM 端
+  直接从源站读文件，不需要 Bridge。模板含 `{path}`，例如
+  `https://raw.githubusercontent.com/<owner>/<repo>/refs/heads/main/{path}`；查看器不认识
+  托管商，只做占位符替换，GitLab/自建镜像同理。约束与实现：
+  - 源站必须允许 CORS（`raw.githubusercontent.com` 发 `Access-Control-Allow-Origin: *`）；
+    私有仓不做（要 token 就违背零安装），未提交/已移动/超限文件一律降级为 `available: false`；
+  - **整份读取**：`total_lines` 是「向上/向下加载」与「查看完整文件」的判断依据，必须真实，
+    因此不做流式掐断；超过 2 MB 的文件直接放弃内联，不做「只给窗口但给真实总行数」的半状态
+    （那等于每翻一次窗口重下一遍）；
+  - 当前文件全文留一个槽，翻上下文是纯字符串切片、零网络；另有 32 条窗口切片 LRU；
+    失败结果不进缓存，允许重试；单次窗口与 Bridge 同为 2,000 行；
+  - `capabilities.source` 从类级常量改为**实例派生**（配置了模板才为 `true`），
+    `vscode://` 链接只在 Bridge 模式出现（WASM 下 `root` 是产图者机器路径，对访客是死链）。
 
   - 无依赖段级 glob：`**` 跨零或多级目录、`*` 段内任意串、`?` 单字符；
   - 模块归属按 `[[modules]]` 声明顺序最先匹配（先 `exclude` 再 `include`），多模块命中记
